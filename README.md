@@ -21,7 +21,8 @@ The action appears in the chat composer toolbar:
 
 ![Session cost action in the chat bar](https://raw.githubusercontent.com/kdlbs/kandev-plugin-session-cost/f4c484a3f3f5d84e80baa8950732c98c76ed954a/session-cost-toolbar.png)
 
-Settings are generated from `manifest.yaml`:
+Kandev generates the settings from `manifest.yaml`. This screenshot shows
+the flat form in an earlier Kandev version.
 
 ![Session Cost settings](https://raw.githubusercontent.com/kdlbs/kandev-plugin-session-cost/f4c484a3f3f5d84e80baa8950732c98c76ed954a/session-cost-settings.png)
 
@@ -91,14 +92,17 @@ and retains its existing Button fallback.
 
 ## Settings
 
-Open **Settings → Plugins → Session Cost**:
+Open **Settings → Plugins → Session Cost**.
 
-- `command` sets the tokscale command or path. Empty uses `tokscale` from PATH,
-  then the pinned `npx -y tokscale@4.23.0` fallback.
-- `warn_threshold` is the USD amount at which the displayed total turns amber.
-  Its default is 1.
-- `high_threshold` is the USD amount at which the displayed total turns red.
-  Its default is 10.
+- **Warn threshold (USD)** (`warn_threshold`) sets the amount that turns the
+  total amber. The default is 1 USD.
+- **High threshold (USD)** (`high_threshold`) sets the amount that turns the
+  total red. The default is 10 USD.
+
+Open **Advanced** to set **tokscale command** (`command`). Earlier Kandev
+versions show this field in the main form. If the field is empty, the plugin
+looks for `tokscale` on `PATH`. If the search fails, the plugin runs
+`npx -y tokscale@4.23.0`.
 
 ## Install
 

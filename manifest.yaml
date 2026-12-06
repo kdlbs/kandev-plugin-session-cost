@@ -36,6 +36,9 @@ ui:
 # operator saves, so changes take effect immediately.
 config_schema:
   type: object
+  x-kandev-settings:
+    order: [warn_threshold, high_threshold, command]
+    advanced: [command]
   properties:
     command:
       type: string
