@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0] - 2026-12-06
+
+### Changed
+
+- feat(settings): organize Session Cost thresholds (#20) (ab3f7ca)
+
+
 ## [0.6.0] - 2026-11-25
 
 ### Changed
