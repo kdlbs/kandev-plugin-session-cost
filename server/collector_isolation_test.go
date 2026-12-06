@@ -191,6 +191,7 @@ func TestCollectorIsolationTransientHostErrorAbortsAndKeepsSavedWork(t *testing.
 		},
 	})
 	p.UnimplementedPlugin.SetHost(sourceContextTestHost{host})
+	p.now = func() time.Time { return time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC) }
 	host.sessions = isolationSessions()[:1]
 	host.config[configKeyCollect] = true
 	p.run = observer.run

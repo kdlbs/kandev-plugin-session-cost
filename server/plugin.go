@@ -112,14 +112,15 @@ type sessionCostResponse struct {
 	// empty if the agent hasn't reported one yet.
 	ACPSessionID string `json:"acp_session_id"`
 	// Found is true when tokscale had usage recorded for that transcript.
-	Found      bool    `json:"found"`
-	Cost       float64 `json:"cost"`
-	Input      int64   `json:"input"`
-	Output     int64   `json:"output"`
-	CacheRead  int64   `json:"cache_read"`
-	CacheWrite int64   `json:"cache_write"`
-	Reasoning  int64   `json:"reasoning"`
-	Total      int64   `json:"total"`
+	Found          bool    `json:"found"`
+	CostIsEstimate bool    `json:"cost_is_estimate,omitempty"`
+	Cost           float64 `json:"cost"`
+	Input          int64   `json:"input"`
+	Output         int64   `json:"output"`
+	CacheRead      int64   `json:"cache_read"`
+	CacheWrite     int64   `json:"cache_write"`
+	Reasoning      int64   `json:"reasoning"`
+	Total          int64   `json:"total"`
 	// Turns is populated only by canonical Kandev turn evidence. Tokscale
 	// message counts do not establish Kandev turns.
 	Turns int64 `json:"turns"`
@@ -299,6 +300,7 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 			continue
 		}
 		resp.Found = true
+		resp.CostIsEstimate = resp.CostIsEstimate || e.Client == "devin-cli"
 		resp.sourceEntries = append(resp.sourceEntries, e)
 		resp.Cost += e.Cost
 		resp.Input += e.Input

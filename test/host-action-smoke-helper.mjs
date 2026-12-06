@@ -159,7 +159,7 @@ async function attachBackendDiagnostics(backend, testInfo, testPage) {
 }
 
 async function captureTaskComposerScreenshot(testPage, testInfo, touch) {
-  const filename = touch ? "v0.97.0-phone-task-composer.png" : "v0.97.0-desktop-task-composer.png";
+  const filename = touch ? "session-cost-phone-task-composer.png" : "session-cost-desktop-task-composer.png";
   const screenshot = await testPage.screenshot();
   await testInfo.attach(filename, { body: screenshot, contentType: "image/png" });
   const artifactDir = process.env.SESSION_COST_SMOKE_ARTIFACT_DIR;
@@ -182,6 +182,22 @@ export async function runSessionCostHostSmoke({
 }) {
   const packagePath = process.env.SESSION_COST_PACKAGE_PATH;
   if (!packagePath) throw new Error("Set SESSION_COST_PACKAGE_PATH to a built plugin archive.");
+
+  const healthResponse = await apiClient.rawRequest("GET", "/health");
+  expect(healthResponse.ok, "disposable host health endpoint").toBe(true);
+  const hostHealth = await healthResponse.json();
+  const healthEvidence = JSON.stringify(hostHealth, null, 2);
+  await testInfo.attach("host-health.json", { body: healthEvidence, contentType: "application/json" });
+  const artifactDir = process.env.SESSION_COST_SMOKE_ARTIFACT_DIR;
+  if (artifactDir) {
+    fs.mkdirSync(artifactDir, { recursive: true });
+    fs.writeFileSync(path.join(artifactDir, touch ? "phone-host-health.json" : "desktop-host-health.json"), healthEvidence);
+  }
+  const expectedHostVersion = process.env.SESSION_COST_EXPECT_HOST_VERSION;
+  if (expectedHostVersion) {
+    expect(String(hostHealth.version).replace(/^v/, ""), "actual disposable host version")
+      .toBe(expectedHostVersion.replace(/^v/, ""));
+  }
 
   let installed = false;
   let quickChat;
@@ -293,7 +309,11 @@ export async function runSessionCostHostSmoke({
           response.request().method() === "POST",
         { timeout: 30_000 },
       );
-      await setup.getByTestId("task-description-input").fill("Session Cost action smoke");
+      // Current hosts start a chat by sending the opening prompt; older hosts
+      // use a separate Start control. Both must remain gated before setup.
+      if ((await startButton.getAttribute("data-testid")) === "quick-chat-send") {
+        await setup.getByTestId("task-description-input").fill("Session Cost action smoke");
+      }
       await expect(startButton).toBeEnabled({ timeout: 10_000 });
       if (touch) await startButton.tap();
       else await startButton.click();

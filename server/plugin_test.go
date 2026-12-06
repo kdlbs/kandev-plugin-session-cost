@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -225,7 +226,7 @@ func (h *webhookHostSpy) InvokeUtilityAgent(ctx context.Context, prompt string, 
 func modelsRunner(modelsOut []byte, modelsErr error) runner {
 	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[len(args)-1] == "--version" {
-			return []byte("tokscale 4.15.1\n"), nil
+			return []byte("tokscale 4.23.0\n"), nil
 		}
 		return modelsOut, modelsErr
 	}
@@ -333,6 +334,20 @@ func TestLegacySessionCostWebhookIsStaticAndDoesNotCallHostOrCLI(t *testing.T) {
 	}
 	require.Zero(t, host.calls.Load(), "unknown and nil requests must not call any Host API")
 	require.Zero(t, cliCalls.Load(), "unknown and nil requests must not locate or run a CLI")
+}
+
+func TestSessionUsageActionDevinEstimate(t *testing.T) {
+	report, err := os.ReadFile("testdata/tokscale-devin-4.23.0-sqlite.json")
+	require.NoError(t, err)
+	const sessionID = "devin-session"
+	const transcriptID = "99c4d7b0-934a-4d47-83e4-1bb8a6d42dc1"
+	p := newTestPlugin(nil, []pluginsdk.Session{session(sessionID, transcriptID)}, modelsRunner(report, nil))
+	_, result := callReadySessionUsageAction(t, p, "task_id=task-1&active="+sessionID)
+	require.True(t, result.Found)
+	require.True(t, result.CostIsEstimate)
+	require.Len(t, result.Models, 2)
+	require.InDelta(t, 0.017315, result.Cost, 1e-12)
+	require.Zero(t, result.Turns)
 }
 
 func TestSessionUsageAction_FoundSumsSessionRows(t *testing.T) {

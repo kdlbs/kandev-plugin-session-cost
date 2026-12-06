@@ -53,6 +53,7 @@ var TRANSLATIONS = {
     noRecordedUsage: "No recorded usage for this session yet.",
     turnCount_one: "{{count}} turn",
     turnCount_other: "{{count}} turns",
+    tokscaleEstimate: "Tokscale model cost estimate",
     costPerTurn: "{{amount}} / turn",
     input: "Input",
     output: "Output",
@@ -104,6 +105,7 @@ var TRANSLATIONS = {
     noRecordedUsage: "Ainda não há utilização registada para esta sessão.",
     turnCount_one: "{{count}} turno",
     turnCount_other: "{{count}} turnos",
+    tokscaleEstimate: "Estimativa do Tokscale para o custo do modelo",
     costPerTurn: "{{amount}} / turno",
     input: "Entrada",
     output: "Saída",
@@ -274,16 +276,38 @@ function costCard(h, d, t, status) {
   var color = costKnown ? tierColor(d.cost, d.warn_threshold, d.high_threshold) : undefined;
   var rows = [
     headerRow(h, t),
+  ];
+  if (status) {
+    rows.push(
+      h(
+        "div",
+        {
+          role: "status",
+          style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35, overflowWrap: "anywhere" },
+        },
+        status,
+      ),
+    );
+  }
+  if (d.cost_is_estimate) {
+    rows.push(
+      h(
+        "div",
+        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
+        translate(t, "tokscaleEstimate"),
+      ),
+    );
+  }
+  rows.push(
     // Headline amount, coloured by spend tier.
     h(
       "div",
       { style: { fontSize: "22px", fontWeight: 700, lineHeight: 1.1, color: color, fontVariantNumeric: "tabular-nums" } },
       costText(d, d.cost, undefined, t),
     ),
-  ];
+  );
 
   if (d.cost_basis === "estimated") rows.push(h("div", { style: { fontSize: "11px", opacity: 0.7 } }, translate(t, "estimatedCost")));
-  if (status) rows.push(h("div", {style: {fontSize: "11px"}}, status));
 
   // Cost / turn — the headline secondary metric, computed server-side.
   if (costKnown && d.turns > 0) {
@@ -538,7 +562,7 @@ function inlineCost(h, d) {
         color: tierColor(d.cost, d.warn_threshold, d.high_threshold),
       },
     },
-    fmtUSD(d.cost),
+    (d.cost_is_estimate ? "≈" : "") + fmtUSD(d.cost),
   );
 }
 
@@ -570,6 +594,7 @@ function validateCostResponse(data) {
   }
   if (typeof data.found !== "boolean" || typeof data.acp_session_id !== "string") throw new Error("invalid_response");
   if (data.stale !== undefined && typeof data.stale !== "boolean") throw new Error("invalid_response");
+  if (data.cost_is_estimate !== undefined && typeof data.cost_is_estimate !== "boolean") throw new Error("invalid_response");
   if (data.report_error !== undefined && typeof data.report_error !== "string") throw new Error("invalid_response");
   if (data.tokscale !== undefined) {
     if (!data.tokscale || typeof data.tokscale !== "object" || Array.isArray(data.tokscale)) throw new Error("invalid_response");
@@ -939,7 +964,7 @@ function makeSessionCostAction(host) {
             id: "session-cost-action",
             label: actionLabel,
             icon: coinsIcon(h, 16, iconColor),
-            text: hasInlineCost ? fmtUSD(loaded.cost) : undefined,
+            text: hasInlineCost ? (loaded.cost_is_estimate ? "≈" : "") + fmtUSD(loaded.cost) : undefined,
             tone: actionTone,
             pressed: visiblePinned,
             tooltip: "",

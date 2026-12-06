@@ -23,7 +23,7 @@ copy_fixture() {
 		$0 == "runtime:" { in_runtime = 1; next }
 		in_runtime && $0 == "  executables:" { in_executables = 1; next }
 		in_executables && $0 !~ /^    / { exit }
-		in_executables && /^    [[:alnum:]_-]+: "[^\"]+"$/ {
+		in_executables && /^    [[:alnum:]_-]+: "[^"]+"$/ {
 			path = $2
 			gsub(/"/, "", path)
 			print path
@@ -131,5 +131,22 @@ write_checksums "$test_dir/unmatched-path-quote"
 expect_failure 'an unmatched executable quote' "$test_dir/unmatched-path-quote" full
 
 expect_failure 'an unsupported host platform' "$test_dir/valid" host freebsd-amd64
+
+for quote_side in opening closing; do
+	for field in id executable; do
+		name=unmatched-$quote_side-$field
+		copy_fixture "$name"
+		case "$field:$quote_side" in
+			id:opening) edit='s/^id: "kandev-session-cost"$/id: "kandev-session-cost/' ;;
+			id:closing) edit='s/^id: "kandev-session-cost"$/id: kandev-session-cost"/' ;;
+			executable:opening) edit='s#linux-amd64: "server/plugin-linux-amd64"#linux-amd64: "server/plugin-linux-amd64#' ;;
+			executable:closing) edit='s#linux-amd64: "server/plugin-linux-amd64"#linux-amd64: server/plugin-linux-amd64"#' ;;
+		esac
+		sed "$edit" "$fixture/manifest.yaml" > "$fixture/manifest.next"
+		mv "$fixture/manifest.next" "$fixture/manifest.yaml"
+		write_checksums "$fixture"
+		expect_failure "an unmatched $quote_side quote in $field" "$fixture" full
+	done
+done
 
 printf 'package verifier negative tests passed\n'

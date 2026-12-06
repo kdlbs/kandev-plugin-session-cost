@@ -155,6 +155,7 @@ func sourceDisplay(response *sessionCostResponse) {
 	var rows []tokenDisplay
 	costTotal := new(big.Int)
 	for i, entry := range response.sourceEntries {
+		response.CostIsEstimate = response.CostIsEstimate || entry.Client == "devin-cli"
 		response.Models[i].Provider = singleSourceProvider(response.Models[i].Provider)
 		presence := presenceForEntry(entry)
 		tokens := &pluginsdk.UsageTokenAmountsV1{InputTokens: ptrIf(presence.input, entry.Input), OutputTokens: ptrIf(presence.output, entry.Output), CacheReadTokens: ptrIf(presence.cacheRead, entry.CacheRead), CacheWriteTokens: ptrIf(presence.cacheWrite, entry.CacheWrite), ReasoningTokens: ptrIf(presence.reasoning, entry.Reasoning), TotalTokens: presence.totalValue}

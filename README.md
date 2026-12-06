@@ -5,6 +5,11 @@ session's spend, cost per turn, and per-model usage in the chat composer. The
 backend reads the local agent transcript through the [tokscale](https://github.com/junhoyeo/tokscale)
 CLI.
 
+When Tokscale reports a matching Devin CLI row (`client: "devin-cli"`), Session
+Cost labels its USD model pricing as an estimate and prefixes the toolbar amount
+with `≈`. Devin's own [`/session-stats` command](https://docs.devin.ai/cli/reference/commands#session-statistics)
+reports session credits and ACUs.
+
 ## Screenshots
 
 Session cost details on hover or focus, with the total, cost per turn, token
@@ -16,7 +21,8 @@ The action appears in the chat composer toolbar:
 
 ![Session cost action in the chat bar](https://raw.githubusercontent.com/kdlbs/kandev-plugin-session-cost/f4c484a3f3f5d84e80baa8950732c98c76ed954a/session-cost-toolbar.png)
 
-Settings are generated from `manifest.yaml`:
+Kandev generates the settings from `manifest.yaml`. This screenshot shows
+the flat form in an earlier Kandev version.
 
 ![Session Cost settings](https://raw.githubusercontent.com/kdlbs/kandev-plugin-session-cost/f4c484a3f3f5d84e80baa8950732c98c76ed954a/session-cost-settings.png)
 
@@ -92,19 +98,26 @@ sessions, tasks, and saved usage (`api_read: ["sessions", "tasks", "session_usag
 usage writes (`api_write: ["session_usage"]`), and durable state. It does not
 request credentials. The plugin runs tokscale on the machine that hosts its
 backend, so tokscale must be installed there or available through the configured
-command.
+command. Tokscale also needs read access to that host's local agent history.
+
+Tokscale can read SQLite histories, including the Devin `sessions.db` layout.
+Devin can also use the file-store layout at `sessions/<id>/meta.json` and
+`sessions/<id>/log.jsonl`. The pinned Tokscale 4.23.0 fallback reads the SQLite
+layout but does not yet read isolated file-store sessions; support is tracked
+in [Tokscale PR #1651](https://github.com/junhoyeo/tokscale/pull/1651). A newer
+Tokscale release must be checked against both layouts before updating the
+fallback pin.
 
 The package contains server binaries for Linux amd64 and arm64, macOS amd64 and
 arm64, and Windows amd64. The UI uses the host's React instance and does not
 bundle a second React runtime.
 
 The Go and frontend SDK source pin is public Kandev commit
-`9a751dd7d88a12307ee3a23130651cb6a0b8f2d3`; its Go `pluginsdk` tree is
-`a9a0a09dc8b30ac02876ccc7e46eb18102079600`. The pinned SDK includes caller
+`b074031c8ecd5f38fcdd083e355fa6937cff9fd3`; its Go `pluginsdk` tree is
+`1d3f34886208b4aa0d06951adb6c3a539cb49910`. The pinned SDK includes caller
 context propagation and the retained usage-history APIs used by this plugin.
 This source revision is not a Kandev release number. The UI detects Action and
-retains the Button path for older hosts. The manifest does not declare a minimum
-Kandev version, and this plugin does not claim a release floor. The exact `0.5.0`
+retains the Button path for older hosts. The manifest retains the existing 0.99.0 host floor for the base plugin. That floor does not establish support for retained usage; the floor for that feature is pending a core release. The exact `0.5.0`
 archive was accepted by tagged `v0.97.0` and `v0.86.0` Hosts. Installed browser
 checks received upgrade guidance through the v0.97 POST action and the v0.86
 legacy GET route. These checks do not establish retained-usage support on those
@@ -256,7 +269,7 @@ do not establish retained-usage support or a minimum Kandev version. See the
 
 ## Settings
 
-Open **Settings → Plugins → Session Cost**:
+Open **Settings → Plugins → Session Cost**.
 
 - `command` sets the tokscale command or path. Empty uses `tokscale` from PATH,
   then the pinned `npx -y tokscale@4.15.1` fallback.
@@ -275,32 +288,46 @@ Plugins → Install plugin**. You can also install the local package through the
 plugin API:
 
 ```sh
-curl -F package=@kandev-session-cost-0.5.0.tar.gz http://localhost:8080/api/plugins/install
+curl -F package=@kandev-session-cost-0.7.0.tar.gz http://localhost:8080/api/plugins/install
 ```
 
 ## Develop and verify
 
 Use Go 1.26 and Node.js 24. The Go module resolves the unpublished Kandev SDK
-from the sibling module at `../kandev/pluginsdk`. Package targets run
-`plugin-pack` from `../kandev/apps/backend` with that checkout's dependencies.
-
-The Go module uses the sibling checkout at `../kandev/pluginsdk`.
+from the sibling module at `../kandev/pluginsdk`.
 Keep that checkout at the commit in `.kandev-sdk-ref` for local Go checks.
 GitHub workflows read the same file and use that exact SDK commit.
 
 
 ```sh
 git clone --filter=blob:none https://github.com/kdlbs/kandev.git ../kandev
-git -C ../kandev checkout --detach 9a751dd7d88a12307ee3a23130651cb6a0b8f2d3
+git -C ../kandev checkout --detach b074031c8ecd5f38fcdd083e355fa6937cff9fd3
 ```
 
-Do not point the module replacement at a floating branch. The host checkout is
-outside the plugin tree and can be shared by Go builds, package checks, and the
-disposable host smoke test.
+Keep the exact Go SDK pin and upgrade it deliberately. After an upgrade, run
+`go mod tidy`, inspect the installed SDK's `sdk-release.json`, update the
+manifest floor if needed, and rerun compatibility, tests, packages, and the
+minimum-host smoke. If a frontend SDK dependency is introduced, use the matching
+exact `@kdlbs/plugin-sdk` version and pass its installed path to the checker.
+
+Packaging still needs backend-owned `plugin-pack`. `.kandev-pack-ref` pins its
+source separately from the development SDK. Create a task-owned tooling checkout
+(the root `pluginsdk/` directory is required by the backend module):
+
+```sh
+git clone --filter=blob:none --sparse https://github.com/kdlbs/kandev.git /tmp/session-cost-pack-tools
+git -C /tmp/session-cost-pack-tools sparse-checkout set apps/backend pluginsdk
+git -C /tmp/session-cost-pack-tools checkout --detach "$(cat .kandev-pack-ref)"
+export KANDEV_PACK_ROOT=/tmp/session-cost-pack-tools
+```
+
+`KANDEV_PACK_ROOT` defaults to `../kandev-pack`. It
+must point to the tested tooling revision. The packaging checkout is separate from the SDK checkout.
 
 Run the local checks from the plugin root:
 
 ```sh
+make sdk-check
 make check-format
 go mod tidy
 git diff --exit-code -- go.mod go.sum
@@ -330,7 +357,7 @@ Build the disposable Kandev host and its E2E fixture package:
 ```sh
 PLUGIN_ROOT=$PWD
 HOST_ROOT=$PLUGIN_ROOT/../kandev
-(cd "$HOST_ROOT" && make build-backend build-web-e2e build-e2e-plugin-package)
+(cd "$HOST_ROOT" && make build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture)
 (cd "$HOST_ROOT/apps" && pnpm install --frozen-lockfile)
 ```
 
@@ -348,7 +375,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   NODE_OPTIONS='--import=tsx' \
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.5.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0)
@@ -357,7 +384,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   NODE_OPTIONS='--import=tsx' \
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.5.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 E2E_PORT_OFFSET=23 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=mobile-chrome --workers=1 --retries=0)
@@ -370,7 +397,7 @@ Select the legacy GET upgrade-guidance case with these settings:
 ```sh
 (cd "$HOST_ROOT/apps/web" && \
   NODE_OPTIONS='--import=tsx' KANDEV_HOST_ROOT="$HOST_ROOT" \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.5.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=0 SESSION_COST_EXPECT_UPGRADE_REQUIRED=1 E2E_PORT_OFFSET=24 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0 --grep 'returns upgrade_required')
@@ -387,8 +414,9 @@ full-runtime archive with its `.sha256` file. Set `PLUGIN_ROOT` to this
 checkout, `HOST_ROOT` to a source checkout at that exact commit, `TASK_TMP` to
 a short task-owned temporary directory, and `E2E_RUNTIME` to a subdirectory of
 `TASK_TMP`. Build the release source's E2E web assets and `mock-agent` fixture
-(`pnpm install --frozen-lockfile`, `make build-web-e2e`, and
-`make -C apps/backend build-mock-agent`). `agentctl` looks for `mock-agent`
+(`pnpm install --frozen-lockfile`, `make build-web-e2e`,
+`make build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture`,
+and `make -C apps/backend build-mock-agent`). `agentctl` looks for `mock-agent`
 beside the runtime executable, so copy the verified runtime to a disposable
 directory and add that fixture beside it; do not modify the downloaded
 release archive. For example:
@@ -403,20 +431,23 @@ chmod +x "$E2E_RUNTIME/bin/mock-agent"
 
 Set `KANDEV_E2E_BIN` to `$E2E_RUNTIME/bin/kandev` and `KANDEV_HOST_ROOT` to
 `$HOST_ROOT`. Put `$E2E_RUNTIME/bin` first on `PATH`. Use isolated `HOME`, XDG
-data/config/cache directories, `TMPDIR`, and Playwright port offsets, and run
-the two projects separately with `--workers=1`:
+data/config/cache directories, `TMPDIR`, and Playwright port offsets. Start
+from a sanitized environment so inherited `KANDEV_BUNDLE_DIR`, `KANDEV_VERSION`,
+or service configuration cannot select another installed host. Bind to loopback
+and require `/health` to report the expected release. Run the two projects
+separately with `--workers=1`:
 
 ```sh
 mkdir -p "$TASK_TMP/home" "$TASK_TMP/config" "$TASK_TMP/data" \
   "$TASK_TMP/cache" "$TASK_TMP/tmp" "$TASK_TMP/artifacts"
 
-env HOME="$TASK_TMP/home" XDG_CONFIG_HOME="$TASK_TMP/config" \
+env -i LANG=C.UTF-8 HOME="$TASK_TMP/home" XDG_CONFIG_HOME="$TASK_TMP/config" \
   XDG_DATA_HOME="$TASK_TMP/data" XDG_CACHE_HOME="$TASK_TMP/cache" \
   TMPDIR="$TASK_TMP/tmp" PATH="$E2E_RUNTIME/bin:$PATH" \
   NODE_OPTIONS='--import=tsx' KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_E2E_BIN="$E2E_RUNTIME/bin/kandev" \
   SESSION_COST_SMOKE_ARTIFACT_DIR="$TASK_TMP/artifacts" \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.5.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_UPGRADE_REQUIRED=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0 --grep 'returns upgrade_required'
@@ -424,15 +455,21 @@ env HOME="$TASK_TMP/home" XDG_CONFIG_HOME="$TASK_TMP/config" \
 # Repeat with E2E_PORT_OFFSET=23, --project=mobile-chrome, and the same grep.
 ```
 
-Each successful run attaches and saves a task-composer screenshot under
-`$TASK_TMP/artifacts`.
+Each run records its `/health` response, and each successful run attaches and
+saves a task-composer screenshot under `$TASK_TMP/artifacts`. On NixOS, pass the
+required browser runtime library paths into the sanitized child environment.
 
 ## CI and releases
 
 Pull requests check module tidiness, Go formatting, vet, Go and UI tests, and
-both host-only and full platform packages. CI, package builds, and releases
-read the same immutable SDK source pin from `.kandev-sdk-ref`. Node is set up
-explicitly for the UI tests.
+both host-only and full platform packages. SDK compilation and tests use the checkout pinned in `.kandev-sdk-ref`.
+Build and release workflows retain a packaging-only checkout pinned by
+`.kandev-pack-ref`, including `apps/backend` and root `pluginsdk/`.
+`make sdk-check` runs the installed-dependency compatibility checker before
+build/package. It requires a published SDK. Draft PR builds use
+`make SDK_BUILD_PREREQUISITE=draft-sdk-check` with the pinned SDK checkout.
+Marking the PR ready for review reruns the published SDK check. Release builds
+require the published SDK check to pass. Node is set up explicitly for the UI tests.
 
 Release automation runs from `main`. Select a patch, minor, or major bump, then
 use its dry run before a release. The workflow builds and validates the proposed
