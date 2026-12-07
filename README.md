@@ -112,9 +112,9 @@ The package contains server binaries for Linux amd64 and arm64, macOS amd64 and
 arm64, and Windows amd64. The UI uses the host's React instance and does not
 bundle a second React runtime.
 
-The Go and frontend SDK source pin is public Kandev commit
-`b074031c8ecd5f38fcdd083e355fa6937cff9fd3`; its Go `pluginsdk` tree is
-`1d3f34886208b4aa0d06951adb6c3a539cb49910`. The pinned SDK includes caller
+The Go SDK source pin is public Kandev commit
+`36a8ffc0118985ec315db433835ec5937ac143c9`; its Go `pluginsdk` tree is
+`0a9ecd3845334478e8b4272c52370b2680f44d35`. The pinned SDK includes caller
 context propagation and the retained usage-history APIs used by this plugin.
 This source revision is not a Kandev release number. The UI detects Action and
 retains the Button path for older hosts. The manifest retains the existing 0.99.0 host floor for the base plugin. That floor does not establish support for retained usage; the floor for that feature is pending a core release. The exact `0.5.0`
@@ -272,7 +272,7 @@ do not establish retained-usage support or a minimum Kandev version. See the
 Open **Settings → Plugins → Session Cost**.
 
 - `command` sets the tokscale command or path. Empty uses `tokscale` from PATH,
-  then the pinned `npx -y tokscale@4.15.1` fallback.
+  then the pinned `npx -y tokscale@4.23.0` fallback.
 - `warn_threshold` is the USD amount at which the displayed total turns amber.
   Its default is 1.
 - `high_threshold` is the USD amount at which the displayed total turns red.
@@ -301,7 +301,7 @@ GitHub workflows read the same file and use that exact SDK commit.
 
 ```sh
 git clone --filter=blob:none https://github.com/kdlbs/kandev.git ../kandev
-git -C ../kandev checkout --detach b074031c8ecd5f38fcdd083e355fa6937cff9fd3
+git -C ../kandev checkout --detach 36a8ffc0118985ec315db433835ec5937ac143c9
 ```
 
 Keep the exact Go SDK pin and upgrade it deliberately. After an upgrade, run
@@ -323,6 +323,19 @@ export KANDEV_PACK_ROOT=/tmp/session-cost-pack-tools
 
 `KANDEV_PACK_ROOT` defaults to `../kandev-pack`. It
 must point to the tested tooling revision. The packaging checkout is separate from the SDK checkout.
+
+To test retained usage before the SDK is published, build Kandev from
+`.kandev-sdk-ref` and enable **Usage history** in
+**Settings → System → Feature Toggles**. Restart the host after changing the flag.
+From the plugin checkout, build a host-platform archive:
+
+```sh
+make SDK_BUILD_PREREQUISITE=draft-sdk-check verify-package-host
+```
+
+Install that archive on the development host and enable Session Cost. Enable
+**Collect statistics** in the plugin settings, then start **Import** for the
+workspace you want to test.
 
 Run the local checks from the plugin root:
 
