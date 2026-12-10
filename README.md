@@ -112,16 +112,9 @@ The package contains server binaries for Linux amd64 and arm64, macOS amd64 and
 arm64, and Windows amd64. The UI uses the host's React instance and does not
 bundle a second React runtime.
 
-The Go SDK source pin is public Kandev commit
-`36a8ffc0118985ec315db433835ec5937ac143c9`; its Go `pluginsdk` tree is
-`0a9ecd3845334478e8b4272c52370b2680f44d35`. The pinned SDK includes caller
-context propagation and the retained usage-history APIs used by this plugin.
-This source revision is not a Kandev release number. The UI detects Action and
-retains the Button path for older hosts. The manifest retains the existing 0.99.0 host floor for the base plugin. That floor does not establish support for retained usage; the floor for that feature is pending a core release. The exact `0.5.0`
-archive was accepted by tagged `v0.97.0` and `v0.86.0` Hosts. Installed browser
-checks received upgrade guidance through the v0.97 POST action and the v0.86
-legacy GET route. These checks do not establish retained-usage support on those
-older Hosts.
+This plugin uses the published Go Plugin SDK v0.8.0 and requires
+Kandev v0.108.0 or later. To use retained usage and historical import, enable
+**Usage history** in **Settings → System → Feature Toggles** and restart Kandev.
 
 ## Retained usage development
 
@@ -288,21 +281,14 @@ Plugins → Install plugin**. You can also install the local package through the
 plugin API:
 
 ```sh
-curl -F package=@kandev-session-cost-0.7.0.tar.gz http://localhost:8080/api/plugins/install
+curl -F package=@kandev-session-cost-0.8.0.tar.gz http://localhost:8080/api/plugins/install
 ```
 
 ## Develop and verify
 
-Use Go 1.26 and Node.js 24. The Go module resolves the unpublished Kandev SDK
-from the sibling module at `../kandev/pluginsdk`.
-Keep that checkout at the commit in `.kandev-sdk-ref` for local Go checks.
-GitHub workflows read the same file and use that exact SDK commit.
-
-
-```sh
-git clone --filter=blob:none https://github.com/kdlbs/kandev.git ../kandev
-git -C ../kandev checkout --detach 36a8ffc0118985ec315db433835ec5937ac143c9
-```
+Use Go 1.26 and Node.js 24. Go downloads the published SDK version from
+`go.mod`. A Kandev source checkout is only needed for packaging tools or
+the installed browser smoke.
 
 Keep the exact Go SDK pin and upgrade it deliberately. After an upgrade, run
 `go mod tidy`, inspect the installed SDK's `sdk-release.json`, update the
@@ -311,7 +297,7 @@ minimum-host smoke. If a frontend SDK dependency is introduced, use the matching
 exact `@kdlbs/plugin-sdk` version and pass its installed path to the checker.
 
 Packaging still needs backend-owned `plugin-pack`. `.kandev-pack-ref` pins its
-source separately from the development SDK. Create a task-owned tooling checkout
+source separately from the published SDK. Create a task-owned tooling checkout
 (the root `pluginsdk/` directory is required by the backend module):
 
 ```sh
@@ -323,19 +309,6 @@ export KANDEV_PACK_ROOT=/tmp/session-cost-pack-tools
 
 `KANDEV_PACK_ROOT` defaults to `../kandev-pack`. It
 must point to the tested tooling revision. The packaging checkout is separate from the SDK checkout.
-
-To test retained usage before the SDK is published, build Kandev from
-`.kandev-sdk-ref` and enable **Usage history** in
-**Settings → System → Feature Toggles**. Restart the host after changing the flag.
-From the plugin checkout, build a host-platform archive:
-
-```sh
-make SDK_BUILD_PREREQUISITE=draft-sdk-check verify-package-host
-```
-
-Install that archive on the development host and enable Session Cost. Enable
-**Collect statistics** in the plugin settings, then start **Import** for the
-workspace you want to test.
 
 Run the local checks from the plugin root:
 
@@ -388,7 +361,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   NODE_OPTIONS='--import=tsx' \
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.8.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0)
@@ -397,92 +370,24 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   NODE_OPTIONS='--import=tsx' \
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.8.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 E2E_PORT_OFFSET=23 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=mobile-chrome --workers=1 --retries=0)
 ```
 
-For the Kandev `v0.86.0` reference, set `HOST_ROOT` to its checkout and
-build that Host with the commands above. Build the current plugin archive first.
-Select the legacy GET upgrade-guidance case with these settings:
-
-```sh
-(cd "$HOST_ROOT/apps/web" && \
-  NODE_OPTIONS='--import=tsx' KANDEV_HOST_ROOT="$HOST_ROOT" \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
-  SESSION_COST_EXPECT_ACTION=0 SESSION_COST_EXPECT_UPGRADE_REQUIRED=1 E2E_PORT_OFFSET=24 \
-  pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
-    --project=chromium --workers=1 --retries=0 --grep 'returns upgrade_required')
-
-# Repeat with E2E_PORT_OFFSET=25 and --project=mobile-chrome.
-```
-
-This case checks the fixed GET guidance only. It does not establish retained-usage support on that Host.
-
-To check action upgrade guidance against Kandev `v0.97.0`
-([release](https://github.com/kdlbs/kandev/releases/tag/v0.97.0), source commit
-`e43881c7555372897b57ec51c705f1e05da43c40`). Verify the published Linux x64
-full-runtime archive with its `.sha256` file. Set `PLUGIN_ROOT` to this
-checkout, `HOST_ROOT` to a source checkout at that exact commit, `TASK_TMP` to
-a short task-owned temporary directory, and `E2E_RUNTIME` to a subdirectory of
-`TASK_TMP`. Build the release source's E2E web assets and `mock-agent` fixture
-(`pnpm install --frozen-lockfile`, `make build-web-e2e`,
-`make build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture`,
-and `make -C apps/backend build-mock-agent`). `agentctl` looks for `mock-agent`
-beside the runtime executable, so copy the verified runtime to a disposable
-directory and add that fixture beside it; do not modify the downloaded
-release archive. For example:
-
-```sh
-mkdir -p "$TASK_TMP" "$E2E_RUNTIME"
-tar -xzf /path/to/kandev-linux-x64-full.tar.gz -C "$TASK_TMP"
-cp -a "$TASK_TMP/kandev/." "$E2E_RUNTIME/"
-cp "$HOST_ROOT/apps/backend/bin/mock-agent" "$E2E_RUNTIME/bin/mock-agent"
-chmod +x "$E2E_RUNTIME/bin/mock-agent"
-```
-
-Set `KANDEV_E2E_BIN` to `$E2E_RUNTIME/bin/kandev` and `KANDEV_HOST_ROOT` to
-`$HOST_ROOT`. Put `$E2E_RUNTIME/bin` first on `PATH`. Use isolated `HOME`, XDG
-data/config/cache directories, `TMPDIR`, and Playwright port offsets. Start
-from a sanitized environment so inherited `KANDEV_BUNDLE_DIR`, `KANDEV_VERSION`,
-or service configuration cannot select another installed host. Bind to loopback
-and require `/health` to report the expected release. Run the two projects
-separately with `--workers=1`:
-
-```sh
-mkdir -p "$TASK_TMP/home" "$TASK_TMP/config" "$TASK_TMP/data" \
-  "$TASK_TMP/cache" "$TASK_TMP/tmp" "$TASK_TMP/artifacts"
-
-env -i LANG=C.UTF-8 HOME="$TASK_TMP/home" XDG_CONFIG_HOME="$TASK_TMP/config" \
-  XDG_DATA_HOME="$TASK_TMP/data" XDG_CACHE_HOME="$TASK_TMP/cache" \
-  TMPDIR="$TASK_TMP/tmp" PATH="$E2E_RUNTIME/bin:$PATH" \
-  NODE_OPTIONS='--import=tsx' KANDEV_HOST_ROOT="$HOST_ROOT" \
-  KANDEV_E2E_BIN="$E2E_RUNTIME/bin/kandev" \
-  SESSION_COST_SMOKE_ARTIFACT_DIR="$TASK_TMP/artifacts" \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.7.0.tar.gz" \
-  SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_UPGRADE_REQUIRED=1 E2E_PORT_OFFSET=22 \
-  pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
-    --project=chromium --workers=1 --retries=0 --grep 'returns upgrade_required'
-
-# Repeat with E2E_PORT_OFFSET=23, --project=mobile-chrome, and the same grep.
-```
-
-Each run records its `/health` response, and each successful run attaches and
-saves a task-composer screenshot under `$TASK_TMP/artifacts`. On NixOS, pass the
-required browser runtime library paths into the sanitized child environment.
+The earlier upgrade-guidance smokes for Kandev v0.86.0 and v0.97.0
+used the pre-release plugin packages recorded in the historical evidence.
+The current package declares v0.108.0 as its minimum Host.
 
 ## CI and releases
 
 Pull requests check module tidiness, Go formatting, vet, Go and UI tests, and
-both host-only and full platform packages. SDK compilation and tests use the checkout pinned in `.kandev-sdk-ref`.
+both host-only and full platform packages. SDK compilation and tests use the published Go module.
 Build and release workflows retain a packaging-only checkout pinned by
 `.kandev-pack-ref`, including `apps/backend` and root `pluginsdk/`.
 `make sdk-check` runs the installed-dependency compatibility checker before
-build/package. It requires a published SDK. Draft PR builds use
-`make SDK_BUILD_PREREQUISITE=draft-sdk-check` with the pinned SDK checkout.
-Marking the PR ready for review reruns the published SDK check. Release builds
-require the published SDK check to pass. Node is set up explicitly for the UI tests.
+build and packaging in both draft CI and release workflows. Node is set up explicitly for the UI tests.
 
 Release automation runs from `main`. Select a patch, minor, or major bump, then
 use its dry run before a release. The workflow builds and validates the proposed

@@ -70,25 +70,6 @@ jobs:
         with:
           node-version: 24
 
-      - name: Read pinned Kandev SDK revision
-        id: sdk
-        if: ${{ !inputs.dry_run }}
-        working-directory: plugin
-        run: |
-          set -euo pipefail
-          sdk_ref="$(cat .kandev-sdk-ref)"
-          [[ "$sdk_ref" =~ ^[0-9a-f]{40}$ ]]
-          echo "ref=$sdk_ref" >> "$GITHUB_OUTPUT"
-
-      - name: Check out pinned Kandev SDK
-        if: ${{ !inputs.dry_run }}
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: kdlbs/kandev
-          path: kandev
-          ref: ${{ steps.sdk.outputs.ref }}
-          sparse-checkout: pluginsdk
-
       - name: Read pinned packaging tooling revision
         id: tooling
         if: ${{ !inputs.dry_run }}
@@ -248,25 +229,6 @@ jobs:
           path: plugin
           ref: ${{ github.event_name == 'push' && github.ref || needs.prepare.outputs.tag }}
           persist-credentials: false
-
-      - name: Read pinned Kandev SDK revision
-        id: sdk
-        if: ${{ !inputs.dry_run }}
-        working-directory: plugin
-        run: |
-          set -euo pipefail
-          sdk_ref="$(cat .kandev-sdk-ref)"
-          [[ "$sdk_ref" =~ ^[0-9a-f]{40}$ ]]
-          echo "ref=$sdk_ref" >> "$GITHUB_OUTPUT"
-
-      - name: Check out pinned Kandev SDK
-        if: ${{ !inputs.dry_run }}
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: kdlbs/kandev
-          path: kandev
-          ref: ${{ steps.sdk.outputs.ref }}
-          sparse-checkout: pluginsdk
 
       - name: Read pinned packaging tooling revision
         id: tooling

@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/hashicorp/go-plugin v1.8.0
-	github.com/kdlbs/kandev/pluginsdk v0.0.0-00010101000000-000000000000
+	github.com/kdlbs/kandev/pluginsdk v0.8.0
 	github.com/stretchr/testify v1.11.1
 	google.golang.org/grpc v1.83.2
 )
@@ -27,6 +27,3 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-// The SDK is built from the standalone module in the sibling Kandev checkout.
-replace github.com/kdlbs/kandev/pluginsdk => ../kandev/pluginsdk

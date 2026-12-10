@@ -1,26 +1,20 @@
-.PHONY: build test fmt check-format vet package package-host package-file verify-package verify-package-host sdk-check draft-sdk-check clean
-
-SDK_BUILD_PREREQUISITE ?= sdk-check
+.PHONY: build test fmt check-format vet package package-host package-file verify-package verify-package-host sdk-check clean
 
 BIN := bin/kandev-session-cost
-VERSION := 0.7.0
+VERSION := 0.8.0
 STAGE := .build/stage
 PKG_OUT := kandev-session-cost-$(VERSION).tar.gz
 KANDEV_PACK_ROOT ?= ../kandev-pack
 KANDEV_PACK_BACKEND = $(abspath $(KANDEV_PACK_ROOT))/apps/backend
 
 ## Build the plugin binary for this machine during development.
-build: $(SDK_BUILD_PREREQUISITE)
+build: sdk-check
 	mkdir -p bin
 	go build -o $(BIN) ./server
 
 ## Check installed SDK metadata against the manifest host floor and API version.
 sdk-check:
-	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.1.0 --manifest manifest.yaml
-
-## Verify that draft builds use the recorded SDK source revision.
-draft-sdk-check:
-	@test "$$(git -C ../kandev rev-parse HEAD)" = "$$(cat .kandev-sdk-ref)"
+	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.8.0 --manifest manifest.yaml
 
 ## Run Go, browser-bundle, package-verifier, and release-version checks.
 test:
@@ -41,7 +35,7 @@ vet:
 
 ## Build every platform declared by manifest.yaml and package the plugin with
 ## backend-owned plugin-pack from the separately pinned tooling checkout.
-package: $(SDK_BUILD_PREREQUISITE)
+package: sdk-check
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
 	cp manifest.yaml $(STAGE)/manifest.yaml
@@ -56,7 +50,7 @@ package: $(SDK_BUILD_PREREQUISITE)
 	@echo "Wrote $(PKG_OUT)"
 
 ## Package only the current platform for faster local iteration.
-package-host: $(SDK_BUILD_PREREQUISITE)
+package-host: sdk-check
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
 	cp manifest.yaml $(STAGE)/manifest.yaml
