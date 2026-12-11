@@ -3,8 +3,10 @@ module kandev-plugin-session-cost
 go 1.26.0
 
 require (
-	github.com/kdlbs/kandev/pluginsdk v0.1.0
+	github.com/hashicorp/go-plugin v1.8.0
+	github.com/kdlbs/kandev/pluginsdk v0.8.1-0.20261211184506-ff924a26ffae
 	github.com/stretchr/testify v1.11.1
+	google.golang.org/grpc v1.83.2
 )
 
 require (
@@ -13,7 +15,6 @@ require (
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/go-hclog v1.6.3 // indirect
-	github.com/hashicorp/go-plugin v1.8.0 // indirect
 	github.com/hashicorp/yamux v0.1.2 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect
 	github.com/mattn/go-isatty v0.0.19 // indirect
@@ -22,8 +23,7 @@ require (
 	golang.org/x/net v0.58.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
-	google.golang.org/grpc v1.83.2 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260803160001-6ac0973c030d // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

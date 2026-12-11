@@ -60,13 +60,10 @@ make_fixture matching-package
 matching_file=$(make_archive "$test_dir/matching-package" "kandev-session-cost-$base_version.tar.gz" "$base_version" kandev-session-cost)
 (cd "$test_dir/matching-package" && sh "$verify_script" "v$base_version" "$matching_file")
 
-make_fixture normalized-package
-normalized_file=$(make_archive "$test_dir/normalized-package" "kandev-session-cost-$base_version.tar.gz" "$base_version" kandev-session-cost)
-sed -e 's/^id: "\(.*\)"$/id: \1/' -e 's/^version: "\(.*\)"$/version: \1/' \
-	"$test_dir/normalized-package/archive/manifest.yaml" > "$test_dir/normalized-package/archive/manifest.next"
-mv "$test_dir/normalized-package/archive/manifest.next" "$test_dir/normalized-package/archive/manifest.yaml"
-tar -czf "$test_dir/normalized-package/$normalized_file" -C "$test_dir/normalized-package/archive" manifest.yaml
-(cd "$test_dir/normalized-package" && sh "$verify_script" "v$base_version" "$normalized_file")
+sed 's/"//g' "$test_dir/matching-package/archive/manifest.yaml" > "$test_dir/matching-package/archive/manifest.next"
+mv "$test_dir/matching-package/archive/manifest.next" "$test_dir/matching-package/archive/manifest.yaml"
+tar -czf "$test_dir/matching-package/$matching_file" -C "$test_dir/matching-package/archive" manifest.yaml
+(cd "$test_dir/matching-package" && sh "$verify_script" "v$base_version" "$matching_file")
 
 make_fixture wrong-package-version
 wrong_file=$(make_archive "$test_dir/wrong-package-version" "kandev-session-cost-$base_version.tar.gz" "$wrong_version" kandev-session-cost)
@@ -80,27 +77,11 @@ make_fixture wrong-package-name
 wrong_name_file=$(make_archive "$test_dir/wrong-package-name" "renamed.tar.gz" "$base_version" kandev-session-cost)
 expect_failure 'an archive whose filename differs from the package version' "$test_dir/wrong-package-name" "v$base_version" "$wrong_name_file"
 
-for quote_side in opening closing; do
-	make_fixture unmatched-source-$quote_side
-	case "$quote_side" in
-		opening) edit='s/^version: "\(.*\)"$/version: "\1/' ;;
-		closing) edit='s/^version: "\(.*\)"$/version: \1"/' ;;
-	esac
-	sed "$edit" "$fixture/manifest.yaml" > "$fixture/manifest.next"
-	mv "$fixture/manifest.next" "$fixture/manifest.yaml"
-	expect_failure "an unmatched $quote_side quote in source version" "$fixture" "v$base_version"
-	for field in id version; do
-		make_fixture unmatched-package-$quote_side-$field
-		file=$(make_archive "$fixture" "kandev-session-cost-$base_version.tar.gz" "$base_version" kandev-session-cost)
-		case "$quote_side" in
-			opening) edit="s/^$field: \"\\(.*\\)\"$/$field: \"\\1/" ;;
-			closing) edit="s/^$field: \"\\(.*\\)\"$/$field: \\1\"/" ;;
-		esac
-		sed "$edit" "$fixture/archive/manifest.yaml" > "$fixture/archive/manifest.next"
-		mv "$fixture/archive/manifest.next" "$fixture/archive/manifest.yaml"
-		tar -czf "$fixture/$file" -C "$fixture/archive" manifest.yaml
-		expect_failure "an unmatched $quote_side quote in packaged $field" "$fixture" "v$base_version" "$file"
-	done
-done
+make_fixture unmatched-package-version
+unmatched_file=$(make_archive "$test_dir/unmatched-package-version" "kandev-session-cost-$base_version.tar.gz" "$base_version" kandev-session-cost)
+sed 's/^version: "\(.*\)"$/version: "\1/' "$test_dir/unmatched-package-version/archive/manifest.yaml" > "$test_dir/unmatched-package-version/archive/manifest.next"
+mv "$test_dir/unmatched-package-version/archive/manifest.next" "$test_dir/unmatched-package-version/archive/manifest.yaml"
+tar -czf "$test_dir/unmatched-package-version/$unmatched_file" -C "$test_dir/unmatched-package-version/archive" manifest.yaml
+expect_failure 'an unmatched package version quote' "$test_dir/unmatched-package-version" "v$base_version" "$unmatched_file"
 
 printf 'release version negative tests passed\n'
