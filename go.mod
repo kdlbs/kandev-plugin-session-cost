@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/hashicorp/go-plugin v1.8.0
-	github.com/kdlbs/kandev/pluginsdk v0.8.0
+	github.com/kdlbs/kandev/pluginsdk v0.8.1-0.20261211184506-ff924a26ffae
 	github.com/stretchr/testify v1.11.1
 	google.golang.org/grpc v1.83.2
 )

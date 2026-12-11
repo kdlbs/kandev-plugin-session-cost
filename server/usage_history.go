@@ -420,7 +420,7 @@ func (p *plugin) persistTargetUsage(ctx context.Context, target pluginsdk.UsageC
 	defer p.usageMu.Unlock()
 	switch adapter.(type) {
 	case tokscaleUsageAdapter, *tokscaleUsageAdapter:
-		if err := p.guardTokscaleMembershipLocked(ctx, response, coverage, true); err != nil {
+		if err := p.guardTokscaleMembershipLocked(ctx, response, coverage, reserveRetainedMembership); err != nil {
 			return err
 		}
 	}

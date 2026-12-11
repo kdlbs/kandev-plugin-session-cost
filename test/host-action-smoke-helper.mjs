@@ -175,6 +175,7 @@ export async function runSessionCostHostSmoke({
   seedData,
   expectAction,
   expectUpgradeRequired = false,
+  liveWithoutHistory = false,
   touch,
   expect,
   backend,
@@ -211,7 +212,7 @@ export async function runSessionCostHostSmoke({
     fixture = createTokscaleFixture();
     if (expectUpgradeRequired) fixture.release("release-first");
     const configResponse = await apiClient.rawRequest("PATCH", "/api/plugins/kandev-session-cost", {
-      config: { command: `/bin/sh ${fixture.scriptPath}` },
+      config: { command: `/bin/sh ${fixture.scriptPath}`, ...(liveWithoutHistory && { collect_statistics: true }) },
     });
     if (!configResponse.ok) {
       throw new Error(`Could not configure the packaged plugin fixture (${configResponse.status}): ${await configResponse.text()}`);
@@ -530,6 +531,15 @@ export async function runSessionCostHostSmoke({
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(beforeInitialPoll);
     expect(requests.slice(beforeInitialPoll).every((request) => !request.refresh)).toBe(true);
     await expect(action).toContainText(/123.*456.*789/);
+    if (liveWithoutHistory) {
+      const read = await apiClient.rawRequest("POST", "/api/plugins/kandev-session-cost/actions/session-usage", {
+        taskId: quickChat.task_id,
+        sessionId: quickChat.session_id,
+        body: {},
+      });
+      expect(read.ok).toBe(true);
+      expect(await read.json()).toMatchObject({ found: true, saved: false, cost: 123456789.12, input: 1200 });
+    }
     await expect(action).toHaveAttribute("aria-label", "Session cost");
     await expectComposerGeometry(action);
 

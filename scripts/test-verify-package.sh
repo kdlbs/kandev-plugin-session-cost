@@ -82,6 +82,12 @@ write_checksums "$test_dir/normalized-host"
 sh "$verify_script" "$test_dir/normalized-host" host linux-amd64 >/dev/null
 expect_failure 'a host-only manifest presented as a full package' "$test_dir/normalized-host" full
 
+copy_fixture missing-live-source
+sed '/^ *live_usage_source: true$/d' "$fixture/manifest.yaml" > "$fixture/manifest.next"
+mv "$fixture/manifest.next" "$fixture/manifest.yaml"
+write_checksums "$fixture"
+expect_failure 'a packer dropping the session-usage live source option' "$fixture" full
+
 copy_fixture missing-binary
 rm "$test_dir/missing-binary/server/plugin-linux-amd64"
 write_checksums "$test_dir/missing-binary"

@@ -36,6 +36,17 @@ test.describe("Session Cost packaged action on a desktop host", () => {
     },
   );
 
+  test("opens and refreshes live cost on desktop with Usage History off", async ({ testPage, apiClient, seedData, backend }, testInfo) => {
+    test.skip(process.env.SESSION_COST_EXPECT_LIVE_SOURCE !== "1", "Requires Host live source context.");
+    test.setTimeout(240_000);
+    await backend.restart({ KANDEV_FEATURES_USAGE_HISTORY: "false" });
+    try {
+      await runSessionCostHostSmoke({ testPage, apiClient, seedData, backend, testInfo, expectAction: true, liveWithoutHistory: true, touch: false, expect });
+    } finally {
+      await backend.restart();
+    }
+  });
+
   test("retains real Host admitted usage through restart, archive, deletion and uninstall", async ({ testPage, apiClient, seedData, backend }, testInfo) => {
     test.skip(expectUpgradeRequired, "The selected older Host is expected to require retained-usage support.");
     test.setTimeout(360_000);

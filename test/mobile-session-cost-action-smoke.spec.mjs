@@ -36,6 +36,17 @@ test.describe("Session Cost packaged action on a phone host", () => {
     },
   );
 
+  test("opens and refreshes live cost on phone with Usage History off", async ({ testPage, apiClient, seedData, backend }, testInfo) => {
+    test.skip(process.env.SESSION_COST_EXPECT_LIVE_SOURCE !== "1", "Requires Host live source context.");
+    test.setTimeout(240_000);
+    await backend.restart({ KANDEV_FEATURES_USAGE_HISTORY: "false" });
+    try {
+      await runSessionCostHostSmoke({ testPage, apiClient, seedData, backend, testInfo, expectAction: true, liveWithoutHistory: true, touch: true, expect });
+    } finally {
+      await backend.restart();
+    }
+  });
+
   test("retains real Host admitted usage through restart, archive, deletion and uninstall on a phone", async ({ testPage, apiClient, seedData, backend }, testInfo) => {
     test.skip(expectUpgradeRequired || !expectAction, "The selected Host does not use the authenticated retained-usage action path.");
     test.setTimeout(360_000);

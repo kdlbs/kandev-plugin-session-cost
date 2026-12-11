@@ -81,10 +81,18 @@ func tokscaleMembershipKey(transcript string, coverage usageCoverage) string {
 	return stableUsageID(tokscaleSessionModelDecomposition, transcript, coverage.Date, coverage.Timezone)
 }
 
+type membershipCheck uint8
+
+const (
+	inspectRetainedMembership membershipCheck = iota
+	inspectLiveMembership
+	reserveRetainedMembership
+)
+
 // Caller holds usageMu through this reservation and all resulting reports.
 // Reserve before any write: lost/partial receipts cannot erase pending members.
 // The fixed-size set contains hashes only, never amounts or transcript content.
-func (p *plugin) guardTokscaleMembershipLocked(ctx context.Context, response *sessionCostResponse, coverage usageCoverage, reserve bool) error {
+func (p *plugin) guardTokscaleMembershipLocked(ctx context.Context, response *sessionCostResponse, coverage usageCoverage, check membershipCheck) error {
 	ctx, cancel := p.canonicalReadContext(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -114,7 +122,7 @@ func (p *plugin) guardTokscaleMembershipLocked(ctx context.Context, response *se
 		if !present[old] {
 			// Do not add rejected new names: restoring the previous set must
 			// recover, including when an alias was changed and then restored.
-			if !state.Quarantined {
+			if check != inspectLiveMembership && !state.Quarantined {
 				state.Quarantined = true
 				if err := p.writeUsageState(ctx, tokscaleMembershipStateID, key, state); err != nil {
 					return err
@@ -123,7 +131,7 @@ func (p *plugin) guardTokscaleMembershipLocked(ctx context.Context, response *se
 			return errTokscaleMembership
 		}
 	}
-	if reserve && len(members) > 0 {
+	if check == reserveRetainedMembership && len(members) > 0 {
 		return p.writeUsageState(ctx, tokscaleMembershipStateID, key, tokscaleMembershipCheckpoint{Version: 1, Members: members})
 	}
 	return nil
@@ -134,6 +142,10 @@ func (p *plugin) checkTokscaleSnapshot(ctx context.Context, response *sessionCos
 }
 
 func (p *plugin) checkTokscaleSnapshotCoverage(ctx context.Context, response *sessionCostResponse, coverage usageCoverage) error {
+	return p.checkTokscaleMembership(ctx, response, coverage, inspectRetainedMembership)
+}
+
+func (p *plugin) checkTokscaleMembership(ctx context.Context, response *sessionCostResponse, coverage usageCoverage, check membershipCheck) error {
 	if p.adapter != nil {
 		switch p.adapter.(type) {
 		case tokscaleUsageAdapter, *tokscaleUsageAdapter:
@@ -143,7 +155,7 @@ func (p *plugin) checkTokscaleSnapshotCoverage(ctx context.Context, response *se
 	}
 	p.usageMu.Lock()
 	defer p.usageMu.Unlock()
-	return p.guardTokscaleMembershipLocked(ctx, response, coverage, false)
+	return p.guardTokscaleMembershipLocked(ctx, response, coverage, check)
 }
 
 func singleSourceProvider(raw string) string {

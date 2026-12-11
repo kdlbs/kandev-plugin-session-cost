@@ -202,14 +202,13 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 			return &pluginsdk.PluginActionResponse{Status: 400, Headers: jsonHeaders(), Body: []byte(`{"error":"invalid request"}`)}, nil
 		}
 	}
+	if req.Context.LiveUsageSource != nil {
+		return p.liveUsageAction(ctx, req.Context, body.Refresh)
+	}
 	if err := p.authorizeSessionUsageActionScope(ctx, req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID); err != nil {
 		if errors.Is(err, errUsageHistoryUnsupported) {
 			response := p.unavailableSource(nil, req.Context.SessionID, defaultWarnThreshold, defaultHighThreshold, errUsageHistoryUnsupported)
-			encoded, encodeErr := json.Marshal(response)
-			if encodeErr != nil {
-				return nil, encodeErr
-			}
-			return &pluginsdk.PluginActionResponse{Status: 200, Headers: jsonHeaders(), Body: encoded}, nil
+			return sessionCostActionResponse(response)
 		}
 		switch status.Code(err) {
 		case codes.PermissionDenied, codes.FailedPrecondition:
@@ -228,6 +227,10 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		}
 		return nil, err
 	}
+	return sessionCostActionResponse(response)
+}
+
+func sessionCostActionResponse(response *sessionCostResponse) (*pluginsdk.PluginActionResponse, error) {
 	encoded, err := json.Marshal(response)
 	if err != nil {
 		return nil, err
@@ -611,7 +614,10 @@ func (p *plugin) configuredCommand(ctx context.Context) string {
 // configuredThresholds reads the amber/red USD cutoffs from operator config,
 // falling back to sane defaults. A configured value only wins when positive.
 func (p *plugin) configuredThresholds(ctx context.Context) (warn, high float64) {
-	cfg := p.config(ctx)
+	return usageThresholds(p.config(ctx))
+}
+
+func usageThresholds(cfg map[string]any) (warn, high float64) {
 	warn = positiveFloatOr(cfg[configKeyWarnThreshold], defaultWarnThreshold)
 	high = positiveFloatOr(cfg[configKeyHighThreshold], defaultHighThreshold)
 	if high < warn {

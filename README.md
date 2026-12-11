@@ -112,9 +112,14 @@ The package contains server binaries for Linux amd64 and arm64, macOS amd64 and
 arm64, and Windows amd64. The UI uses the host's React instance and does not
 bundle a second React runtime.
 
-This plugin uses the published Go Plugin SDK v0.8.0 and requires
-Kandev v0.108.0 or later. To use retained usage and historical import, enable
+The retained usage integration requires Kandev v0.108.0 or later. To use
+retained usage and historical import, enable
 **Usage history** in **Settings → System → Feature Toggles** and restart Kandev.
+
+On a Kandev build with verified live source support, the Session Cost button
+can show and refresh the current session's local estimate with Usage History
+off. These requests leave saved usage intact. On Kandev v0.108.0, the retained
+integration needs Usage History enabled to show the estimate.
 
 ## Retained usage development
 
@@ -139,9 +144,11 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
+With Usage History off, the action can receive a verified live transcript instead of a retained binding.
+It uses that transcript only for the composer estimate and refresh.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.
 It matches the task, session, and any saved subject binding.
-If the history interface or point-query acknowledgement is absent, the action returns upgrade guidance before reads or source commands.
+If neither the live source context nor the retained interface and point-query acknowledgement is available, the action returns compatibility guidance.
 Denied or malformed scope fails closed.
 
 ### Legacy webhook behavior
@@ -343,8 +350,8 @@ Build the disposable Kandev host and its E2E fixture package:
 ```sh
 PLUGIN_ROOT=$PWD
 HOST_ROOT=$PLUGIN_ROOT/../kandev
-(cd "$HOST_ROOT" && make build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture)
 (cd "$HOST_ROOT/apps" && pnpm install --frozen-lockfile)
+(cd "$HOST_ROOT" && make build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture)
 ```
 
 Run both projects separately against the rebuilt package, after core integration is available.
@@ -354,24 +361,29 @@ The historical import smoke uses non-empty synthetic reports and verifies legacy
 visible progress, a queued workspace, recovery after a plugin restart, and the Token Usage result on
 desktop and phone. It also checks that a different plugin's source-owned read cannot expose Session
 Cost observations.
+The live cost cases restart the disposable Host with Usage History off and check the composer
+with Collect statistics on. Set `SESSION_COST_EXPECT_LIVE_SOURCE=1` for a Host that provides
+verified live source context.
 The Host binaries, web build, and E2E fixture package must come from the same core source.
 
 ```sh
 (cd "$HOST_ROOT/apps/web" && \
-  NODE_OPTIONS='--import=tsx' \
+  NODE_OPTIONS='--import=tsx' TSX_TSCONFIG_PATH="$PWD/tsconfig.json" \
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
+  KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
   SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.8.0.tar.gz" \
-  SESSION_COST_EXPECT_ACTION=1 E2E_PORT_OFFSET=22 \
+  SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0)
 
 (cd "$HOST_ROOT/apps/web" && \
-  NODE_OPTIONS='--import=tsx' \
+  NODE_OPTIONS='--import=tsx' TSX_TSCONFIG_PATH="$PWD/tsconfig.json" \
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
+  KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
   SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.8.0.tar.gz" \
-  SESSION_COST_EXPECT_ACTION=1 E2E_PORT_OFFSET=23 \
+  SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=23 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=mobile-chrome --workers=1 --retries=0)
 ```
@@ -383,11 +395,14 @@ The current package declares v0.108.0 as its minimum Host.
 ## CI and releases
 
 Pull requests check module tidiness, Go formatting, vet, Go and UI tests, and
-both host-only and full platform packages. SDK compilation and tests use the published Go module.
+both host-only and full platform packages. SDK compilation and tests use the version pinned in `go.mod`.
 Build and release workflows retain a packaging-only checkout pinned by
 `.kandev-pack-ref`, including `apps/backend` and root `pluginsdk/`.
-`make sdk-check` runs the installed-dependency compatibility checker before
-build and packaging in both draft CI and release workflows. Node is set up explicitly for the UI tests.
+`make sdk-check` validates the released SDK before regular builds and release packaging.
+For a draft PR, CI uses `make draft-sdk-check` to match the pinned SDK commit to the packer
+commit. To build the draft package locally with `jq` installed, run
+`make verify-package-host SDK_BUILD_PREREQUISITE=draft-sdk-check KANDEV_PACK_ROOT=/path/to/kandev`
+with that core checkout. Node is set up explicitly for the UI tests.
 
 Release automation runs from `main`. Select a patch, minor, or major bump, then
 use its dry run before a release. The workflow builds and validates the proposed

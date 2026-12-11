@@ -53,11 +53,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	if err != nil {
 		return nil, fmt.Errorf("host unavailable")
 	}
-	warn := positiveFloatOr(cfg[configKeyWarnThreshold], defaultWarnThreshold)
-	high := positiveFloatOr(cfg[configKeyHighThreshold], defaultHighThreshold)
-	if high < warn {
-		high = warn
-	}
+	warn, high := usageThresholds(cfg)
 	saved, hasSaved, err := p.loadSavedSessionUsage(ctx, workspaceID, taskID, sessionID, warn, high)
 	if err != nil {
 		return nil, err

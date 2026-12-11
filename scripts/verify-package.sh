@@ -25,6 +25,17 @@ manifest_api=$(sed -nE 's/^api_version: ([0-9]+)$/\1/p' "$package_dir/manifest.y
 [ "$manifest_api" = "1" ] || fail "unexpected plugin API version: ${manifest_api:-missing}"
 [ -s "$package_dir/ui/bundle.js" ] || fail 'UI bundle is empty'
 
+awk '
+	$0 == "actions:" { in_actions = 1; next }
+	/^[^ ]/ { in_actions = 0 }
+	in_actions && $1 == "-" && $2 == "key:" {
+		action = $3
+		gsub(/"/, "", action)
+	}
+	in_actions && action == "session-usage" && $1 == "live_usage_source:" && $2 == "true" { found = 1 }
+	END { exit !found }
+' "$package_dir/manifest.yaml" || fail 'session-usage action must declare live_usage_source: true'
+
 manifest_executables=$(awk '
 	$0 == "runtime:" { in_runtime = 1; next }
 	in_runtime && $0 ~ /^ +executables:$/ { in_executables = 1; next }

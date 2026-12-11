@@ -31,6 +31,7 @@ actions:
     scope: "task"
     access: "authenticated"
     max_body_bytes: 4096
+    live_usage_source: true
   - key: "historical-import-start"
     scope: "workspace"
     access: "authenticated"
