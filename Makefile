@@ -1,10 +1,10 @@
 .PHONY: build test fmt check-format vet package package-host package-file verify-package verify-package-host sdk-check clean
 
 BIN := bin/kandev-session-cost
-VERSION := 0.7.0
+VERSION := 0.8.0
 STAGE := .build/stage
 PKG_OUT := kandev-session-cost-$(VERSION).tar.gz
-KANDEV_PACK_ROOT ?= ../kandev
+KANDEV_PACK_ROOT ?= ../kandev-pack
 KANDEV_PACK_BACKEND = $(abspath $(KANDEV_PACK_ROOT))/apps/backend
 
 ## Build the plugin binary for this machine during development.
@@ -14,12 +14,12 @@ build: sdk-check
 
 ## Check installed SDK metadata against the manifest host floor and API version.
 sdk-check:
-	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.1.0 --manifest manifest.yaml
+	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.9.0 --manifest manifest.yaml
 
 ## Run Go, browser-bundle, package-verifier, and release-version checks.
 test:
 	go test ./server/...
-	node --test test/bundle.test.mjs
+	node --test test/*.test.mjs
 	node --check ui/bundle.js
 	sh scripts/test-verify-package.sh
 	sh scripts/test-verify-release-version.sh
