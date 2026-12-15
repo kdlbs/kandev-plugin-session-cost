@@ -39,10 +39,12 @@ export async function runSessionCostRetentionSmoke({ testPage, apiClient, seedDa
     });
     expect(response.status, await response.clone().text()).toBe(200);
   };
-  const sessionUsage = async (refresh = false) => {
-    const response = await apiClient.rawRequest("POST", `/api/plugins/${pluginId}/actions/session-usage`, {
+  const requestSessionUsage = (refresh) =>
+    apiClient.rawRequest("POST", `/api/plugins/${pluginId}/actions/session-usage`, {
       taskId: chat.task_id, sessionId: chat.session_id, body: { refresh },
     });
+  const sessionUsage = async (refresh = false) => {
+    const response = await requestSessionUsage(refresh);
     expect(response.status, await response.clone().text()).toBe(200);
     return response.json();
   };
@@ -380,6 +382,16 @@ export async function runSessionCostRetentionSmoke({ testPage, apiClient, seedDa
     await waitForAction(metricExpectation());
     await configure(false);
     await backend.restart();
+    // The Host accepts requests before it finishes starting enabled plugins.
+    await expect.poll(async () => {
+      const response = await requestSessionUsage(false);
+      if (response.status === 503) {
+        expect(await response.json()).toEqual({ error: "plugin action unavailable" });
+        return false;
+      }
+      expect(response.status, await response.text()).toBe(200);
+      return true;
+    }, { timeout: 30_000, message: "Session Cost must start after Host restart" }).toBe(true);
     await waitForAction(metricExpectation());
     await exactReport();
     inspectInstalledPluginState();

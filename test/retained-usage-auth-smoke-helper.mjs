@@ -445,8 +445,10 @@ export async function runSessionCostAuthenticatedRetentionSmoke({ backend, brows
       transferredNative.task_id,
       transferredTarget.SessionID,
     );
-    expect([200, 404]).toContain(newOwnerAction.status());
-    if (newOwnerAction.status() === 200) {
+    if (newOwnerAction.status() === 403) {
+      expect(await newOwnerAction.json()).toEqual({ error: "saved usage is no longer accessible" });
+    } else if (newOwnerAction.status() !== 404) {
+      expect(newOwnerAction.status()).toBe(200);
       const noTransferredUsage = await newOwnerAction.json();
       expect(noTransferredUsage.found).toBe(false);
       expect(noTransferredUsage.cost_known).toBe(false);
