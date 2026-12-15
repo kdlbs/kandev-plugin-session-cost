@@ -100,6 +100,14 @@ request credentials. The plugin runs tokscale on the machine that hosts its
 backend, so tokscale must be installed there or available through the configured
 command. Tokscale also needs read access to that host's local agent history.
 
+**Windows time zones.** Daily collection and historical import need the same
+time zone as Tokscale. If you use standalone Tokscale without Node.js, set
+`TZ` in the environment that starts the Kandev backend. Use an IANA name that
+matches the machine's time zone, such as `Europe/Lisbon`, then restart Kandev.
+The plugin checks `TZ` first. If it cannot identify the zone, it tries Node.js
+on `PATH`. Without a valid zone, the plugin cannot save dated results. Live
+estimates still work with standalone Tokscale.
+
 Tokscale can read SQLite histories, including the Devin `sessions.db` layout.
 Devin can also use the file-store layout at `sessions/<id>/meta.json` and
 `sessions/<id>/log.jsonl`. The pinned Tokscale 4.23.0 fallback reads the SQLite
