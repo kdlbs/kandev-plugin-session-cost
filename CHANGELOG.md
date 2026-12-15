@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0] - 2026-12-15
+
+### Changed
+
+- feat: collect token usage statistics (#10) (ffd772f)
+
+
 ## [0.7.0] - 2026-12-06
 
 ### Changed
