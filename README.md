@@ -67,7 +67,7 @@ the flat form in an earlier Kandev version.
 The action label and details are registered with Kandev's plugin translation
 API. English is the fallback; Portuguese (Portugal) is also included.
 
-## Current verification (2026-11-01)
+## Historical verification (2026-11-01)
 
 `make test` passed with the Go suite and 76 Node tests. Bundle syntax, package
 checks, release-version checks, formatting, vet, and `go mod tidy -diff` passed.
@@ -112,14 +112,12 @@ The package contains server binaries for Linux amd64 and arm64, macOS amd64 and
 arm64, and Windows amd64. The UI uses the host's React instance and does not
 bundle a second React runtime.
 
-The retained usage integration requires Kandev v0.108.0 or later. To use
-retained usage and historical import, enable
-**Usage history** in **Settings → System → Feature Toggles** and restart Kandev.
+Session Cost v0.8.0 requires Kandev v0.109.0 or later. You can view and
+refresh the current session’s estimate with Usage History off when Kandev
+can verify its local transcript. These requests leave saved usage intact.
 
-On a Kandev build with verified live source support, the Session Cost button
-can show and refresh the current session's local estimate with Usage History
-off. These requests leave saved usage intact. On Kandev v0.108.0, the retained
-integration needs Usage History enabled to show the estimate.
+For saved usage, background collection, and historical import, enable
+**Usage history** in **Settings → System → Feature Toggles** and restart Kandev.
 
 ## Retained usage development
 
@@ -354,7 +352,7 @@ HOST_ROOT=$PLUGIN_ROOT/../kandev
 (cd "$HOST_ROOT" && make build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture)
 ```
 
-Run both projects separately against the rebuilt package, after core integration is available.
+Run both projects separately against the rebuilt package.
 The tests install the archive through the host UI and replace only the external tokscale command.
 The retained flow uses real Host admission, canonical reads, and lifecycle operations.
 The historical import smoke uses non-empty synthetic reports and verifies legacy-session adoption,
@@ -390,7 +388,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
 
 The earlier upgrade-guidance smokes for Kandev v0.86.0 and v0.97.0
 used the pre-release plugin packages recorded in the historical evidence.
-The current package declares v0.108.0 as its minimum Host.
+The current package declares v0.109.0 as its minimum Host.
 
 ## CI and releases
 
@@ -399,12 +397,11 @@ both host-only and full platform packages. SDK compilation and tests use the ver
 Build and release workflows retain a packaging-only checkout pinned by
 `.kandev-pack-ref`, including `apps/backend` and root `pluginsdk/`.
 `make sdk-check` validates the released SDK before regular builds and release packaging.
-For a draft PR, CI uses `make draft-sdk-check` to match the pinned SDK commit to the packer
-commit. To build the draft package locally with `jq` installed, run
-`make verify-package-host SDK_BUILD_PREREQUISITE=draft-sdk-check KANDEV_PACK_ROOT=/path/to/kandev`
-with that core checkout. Node is set up explicitly for the UI tests.
+Node is set up explicitly for the UI tests.
 
-Release automation runs from `main`. Select a patch, minor, or major bump, then
+For a version already recorded in the manifest and Makefile, push its matching
+tag on the merged commit to publish it. For a new version, run the release
+workflow from `main`. Select a patch, minor, or major bump, then
 use its dry run before a release. The workflow builds and validates the proposed
 version before it pushes release metadata or a tag. A pushed tag must match the
 manifest, Makefile, and packaged manifest before the workflow publishes a

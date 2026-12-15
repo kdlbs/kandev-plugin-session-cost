@@ -1,6 +1,4 @@
-.PHONY: build test fmt check-format vet package package-host package-file verify-package verify-package-host sdk-check draft-sdk-check clean
-
-SDK_BUILD_PREREQUISITE ?= sdk-check
+.PHONY: build test fmt check-format vet package package-host package-file verify-package verify-package-host sdk-check clean
 
 BIN := bin/kandev-session-cost
 VERSION := 0.8.0
@@ -10,24 +8,13 @@ KANDEV_PACK_ROOT ?= ../kandev-pack
 KANDEV_PACK_BACKEND = $(abspath $(KANDEV_PACK_ROOT))/apps/backend
 
 ## Build the plugin binary for this machine during development.
-build: $(SDK_BUILD_PREREQUISITE)
+build: sdk-check
 	mkdir -p bin
 	go build -o $(BIN) ./server
 
 ## Check installed SDK metadata against the manifest host floor and API version.
 sdk-check:
-	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.8.0 --manifest manifest.yaml
-
-## Draft packages use the SDK and packer from the same commit.
-draft-sdk-check:
-	@set -eu; \
-		sdk=github.com/kdlbs/kandev/pluginsdk; \
-		version=$$(go list -m -f '{{if not .Replace}}{{.Version}}{{end}}' "$$sdk"); \
-		test -n "$$version"; \
-		metadata=$$(go mod download -json "$$sdk@$$version"); \
-		info=$$(printf '%s\n' "$$metadata" | jq -er '.Info'); \
-		revision=$$(jq -er '.Origin | select(.Subdir == "pluginsdk") | .Hash' "$$info"); \
-		test "$$revision" = "$$(cat .kandev-pack-ref)" || { printf '%s\n' 'Draft SDK and packer revisions must match' >&2; exit 1; }
+	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.9.0 --manifest manifest.yaml
 
 ## Run Go, browser-bundle, package-verifier, and release-version checks.
 test:
@@ -48,7 +35,7 @@ vet:
 
 ## Build every platform declared by manifest.yaml and package the plugin with
 ## backend-owned plugin-pack from the separately pinned tooling checkout.
-package: $(SDK_BUILD_PREREQUISITE)
+package: sdk-check
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
 	cp manifest.yaml $(STAGE)/manifest.yaml
@@ -63,7 +50,7 @@ package: $(SDK_BUILD_PREREQUISITE)
 	@echo "Wrote $(PKG_OUT)"
 
 ## Package only the current platform for faster local iteration.
-package-host: $(SDK_BUILD_PREREQUISITE)
+package-host: sdk-check
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
 	cp manifest.yaml $(STAGE)/manifest.yaml
