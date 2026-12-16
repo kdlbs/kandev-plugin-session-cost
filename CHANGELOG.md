@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0] - 2026-12-16
+
+### Changed
+
+- fix(chat): hide session cost when no session exists (#21) (422cfc3)
+
+
 ## [0.9.0] - 2026-12-15
 
 ### Changed
