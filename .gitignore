@@ -1,3 +1,5 @@
 bin/
 .build/
 *.tar.gz
+server/reader_assets/source-reader.bin
+*.tar.gz.sha256

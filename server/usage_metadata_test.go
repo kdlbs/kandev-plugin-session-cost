@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kdlbs/kandev/pluginsdk"
 	"github.com/stretchr/testify/require"
@@ -13,7 +15,7 @@ import (
 )
 
 func canonicalFixture(input int64) []pluginsdk.SessionUsageMeasurement {
-	return []pluginsdk.SessionUsageMeasurement{{WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1", InputTokens: ptr(input), CostSubcents: ptr(input * 100), Currency: "USD", Coverage: "complete"}}
+	return []pluginsdk.SessionUsageMeasurement{{WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001", InputTokens: ptr(input), CostSubcents: ptr(input * 100), Currency: "USD", Coverage: "complete"}}
 }
 
 func TestUsageHistoryProjectionRetainsHostLastCompleteDuringPending(t *testing.T) {
@@ -66,10 +68,14 @@ func TestHistoricalTrustedRetainedDatesWithoutLiveSession(t *testing.T) {
 	target := testTarget()
 	target.SessionStartedAt = optionalString("2026-10-25T12:00:00Z")
 	target.SessionEndedAt = optionalString("2026-10-26T12:00:00Z")
-	var dates []string
+	var reads int
 	var writes []pluginsdk.UsageObservationV1
-	p, host := historyPlugin(t, retainedProtocolFixture{list: func(context.Context, pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
-		return pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "fixed", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}, nil
+	p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		page := pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "fixed", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}
+		if query.CurrentTarget != nil {
+			page = pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true, Targets: []pluginsdk.UsageCollectionTargetV1{target}}
+		}
+		return fixtureCurrentTargetPage(query, page), nil
 	}, report: func(_ context.Context, b pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
 		writes = append(writes, b.Observations...)
 		return acceptedBatch(b), nil
@@ -79,28 +85,37 @@ func TestHistoricalTrustedRetainedDatesWithoutLiveSession(t *testing.T) {
 		t.Fatal("trusted retained dates required live session lookup")
 		return nil, nil
 	}
-	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		date := "lifetime"
-		for i, arg := range args {
-			if arg == "--since" {
-				date = args[i+1]
+	p.run = importSourceReportRunner(t, []sessionModelEntry{
+		{SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Input: 1, SourceRecordID: "day-25"},
+		{SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Input: 1, SourceRecordID: "day-26"},
+	}, []sessionModelEntry{
+		{SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", SourceDate: "2026-10-25", Input: 1, SourceRecordID: "day-25"},
+		{SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", SourceDate: "2026-10-26", Input: 1, SourceRecordID: "day-26"},
+	})
+	baseRunner := p.run
+	p.run = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+		if len(args) == 1 {
+			data, readErr := os.ReadFile(args[0])
+			require.NoError(t, readErr)
+			var request sourceReaderRequest
+			require.NoError(t, json.Unmarshal(data, &request))
+			if !request.MetadataOnly {
+				reads++
 			}
 		}
-		dates = append(dates, date)
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":1}]}`), nil
+		return baseRunner(ctx, command, args...)
 	}
 	require.NoError(t, p.saveHistoricalImportState(context.Background(), "ws", historicalImportState{SchemaVersion: importSchemaVersion, Status: importStatusRunning, RunID: "run-1"}))
 	p.runHistoricalImport(context.Background(), "ws")
-	require.Equal(t, []string{"lifetime", "2026-10-25", "2026-10-26"}, dates)
-	require.Len(t, writes, 3)
-	require.Nil(t, writes[0].Coverage, "the all-time step saves undated lifetime usage first")
-	for i, item := range writes[1:] {
-		require.Equal(t, dates[i+1], *item.Coverage.SourceDate)
+	require.Equal(t, 1, reads, "one bounded source pass supplies lifetime and both covered dates")
+	require.Len(t, writes, 2, "dated source claims retain lifetime totals without a duplicate lifetime summary row")
+	for i, item := range writes {
+		require.Equal(t, []string{"2026-10-25", "2026-10-26"}[i], *item.Coverage.SourceDate)
 	}
 }
 
 func TestUsageHistoryTokscaleMessageCountIsNotKandevTurns(t *testing.T) {
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":1,"cost":1,"messageCount":9}]}`)
+	response := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":1,"cost":1,"messageCount":9}]}`)
 	require.Zero(t, response.Turns)
 	require.Zero(t, response.CostPerTurn)
 	require.Nil(t, response.TokenAmounts["turns"])
@@ -223,9 +238,26 @@ func TestUsageHistoryProjectionRefreshWaitsForCompletedReadback(t *testing.T) {
 		return canonicalFixture(2), &pluginsdk.PageInfo{ProjectionStatus: "ready", ProjectionGeneration: "g1"}, nil
 	}
 	var calls atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
+	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		requestBytes, err := os.ReadFile(args[0])
+		require.NoError(t, err)
+		var request sourceReaderRequest
+		require.NoError(t, json.Unmarshal(requestBytes, &request))
+		if request.MetadataOnly {
+			targets := make(map[string]sourceTargetResult, len(request.Targets))
+			for _, target := range request.Targets {
+				targets[target.Key] = sourceTargetResult{Status: sourceTargetReady, Fingerprint: "stable-source"}
+			}
+			return json.Marshal(combinedSourceReport{Lifetime: []sessionModelEntry{}, Daily: []sessionModelEntry{}, Targets: targets})
+		}
 		calls.Add(1)
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"messageCount":19}]}`), nil
+		targets := make(map[string]sourceTargetResult, len(request.Targets))
+		entries := make([]sessionModelEntry, 0, len(request.Targets))
+		for _, target := range request.Targets {
+			targets[target.Key] = sourceTargetResult{Status: sourceTargetReady, Fingerprint: "stable-source"}
+			entries = append(entries, sessionModelEntry{SessionID: target.TranscriptID, Model: "m", Input: 999, MessageCount: 19})
+		}
+		return json.Marshal(combinedSourceReport{Lifetime: entries, Daily: []sessionModelEntry{}, Targets: targets})
 	}
 	first, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)
@@ -301,7 +333,7 @@ func TestHistoricalTrustedRangesPreserveUnknownAndCoverageEnd(t *testing.T) {
 	}
 }
 
-func TestHistoricalTrustedLongIntervalQueuesOneDay(t *testing.T) {
+func TestHistoricalTrustedLongIntervalCancelsDuringBoundedRead(t *testing.T) {
 	t.Setenv("TZ", "UTC")
 	target := testTarget()
 	target.CoverageStart = optionalString("2000-01-01T00:00:00Z")
@@ -310,10 +342,36 @@ func TestHistoricalTrustedLongIntervalQueuesOneDay(t *testing.T) {
 		return pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "fixed", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}, nil
 	}})
 	host.sessions = nil
-	p.importWait = func(context.Context) bool { return false }
-	p.run = modelsRunner([]byte(`{"entries":[]}`), nil)
-	require.NoError(t, p.saveHistoricalImportState(context.Background(), "ws", historicalImportState{SchemaVersion: importSchemaVersion, Status: importStatusRunning, RunID: "run-1"}))
-	p.runHistoricalImport(context.Background(), "ws")
+	enableCollectorSourceReader(t)
+	started := make(chan struct{})
+	p.run = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	intervals := []historicalImportInterval{{Start: "2000-01-01", End: "2098-12-31"}}
+	require.NoError(t, p.writeHistoricalImportState(context.Background(), "ws", historicalImportState{
+		SchemaVersion: importSchemaVersion, Status: importStatusRunning, RunID: "run-1",
+		SnapshotID: "fixed", SnapshotUpperBound: 1, Phase: importPhaseDaily, Intervals: intervals,
+		DaysTotal: importIntervalDays(intervals), NextDay: "2000-01-01",
+	}, true))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		p.runHistoricalImport(ctx, "ws")
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the bounded source read never started")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not stop the bounded source read")
+	}
 	state, _, err := p.loadHistoricalImportState(context.Background(), "ws")
 	require.NoError(t, err)
 	require.Equal(t, importStatusCancelled, state.Status)
@@ -333,7 +391,7 @@ func TestUsageHistoryProjectionReadyEmptyAllowsManualCalculationWhenDisabled(t *
 	var calls atomic.Int32
 	p.run = func(context.Context, string, ...string) ([]byte, error) {
 		calls.Add(1)
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","cost":1,"messageCount":9}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","cost":1,"messageCount":9}]}`), nil
 	}
 	first, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)

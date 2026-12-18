@@ -1,26 +1,99 @@
 name: Build
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Preview version (X.Y.Z-preview.N)
+        required: true
+        type: string
+        default: 0.11.0-preview.1
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  source-reader:
+    name: Build source reader (${{ matrix.platform }})
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            os: ubuntu-24.04
+            binary: session-cost-source-reader
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            binary: session-cost-source-reader
+          - platform: darwin-amd64
+            os: macos-15-intel
+            binary: session-cost-source-reader
+          - platform: darwin-arm64
+            os: macos-15
+            binary: session-cost-source-reader
+          - platform: windows-amd64
+            os: windows-latest
+            binary: session-cost-source-reader.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          path: plugin
+
+      - name: Install pinned Rust toolchain
+        working-directory: plugin/reader-rs
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Build pinned Tokscale source reader
+        working-directory: plugin/reader-rs
+        env:
+          TARGET_DIR: ${{ runner.temp }}/session-cost-reader-target
+          READER_BINARY: ${{ matrix.binary }}
+          READER_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          cargo +1.88.0 build --release --locked --target-dir "$TARGET_DIR"
+          mkdir -p "$RUNNER_TEMP/source-reader-artifact"
+          cp "$TARGET_DIR/release/$READER_BINARY" "$RUNNER_TEMP/source-reader-artifact/source-reader-$READER_PLATFORM.bin"
+
+      - name: Upload source reader
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-reader-${{ matrix.platform }}
+          path: ${{ runner.temp }}/source-reader-artifact/source-reader-${{ matrix.platform }}.bin
+          if-no-files-found: error
+          compression-level: 0
+
   package:
     name: Build and verify plugin packages
+    needs: source-reader
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
+      core: ${{ steps.package.outputs.core }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out plugin
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           path: plugin
+
+      - name: Download native source readers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: source-reader-*
+          path: plugin/.build/readers
+          merge-multiple: true
 
       - name: Read pinned packaging tooling revision
         id: tooling
@@ -47,14 +120,76 @@ jobs:
           go-version-file: plugin/go.mod
           cache-dependency-path: plugin/go.sum
 
-      - name: Build plugin binary
+      - name: Run preview tests for manual releases
+        if: github.event_name == 'workflow_dispatch'
         working-directory: plugin
-        run: make build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make check-format preview-check
 
-      - name: Verify host-platform package
+      - name: Verify host and multi-platform packages
+        id: package
         working-directory: plugin
-        run: make verify-package-host
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_VERSION: ${{ inputs.version || '0.11.0-preview.1' }}
+        run: |
+          set -euo pipefail
+          sh scripts/test-preview-release.sh
+          sh scripts/preview-release.sh validate "$PREVIEW_VERSION"
+          make preview-package-host READER_ARTIFACTS=.build/host-readers
+          make preview-verify-package
+          file="kandev-session-cost-$PREVIEW_VERSION.tar.gz"
+          echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "core=$(cat .kandev-preview-ref)" >> "$GITHUB_OUTPUT"
 
-      - name: Verify all supported platforms
-        working-directory: plugin
-        run: make verify-package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-preview
+          path: |
+            plugin/kandev-session-cost-*-preview.*.tar.gz
+            plugin/kandev-session-cost-*-preview.*.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: plugin-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-preview
+      - name: Publish verified preview without changing latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ needs.package.outputs.digest }}
+          CORE: ${{ needs.package.outputs.core }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[1-9][0-9]*$ ]]
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$CORE" =~ ^[a-f0-9]{40}$ ]]
+          tag="v$VERSION"
+          file="kandev-session-cost-$VERSION.tar.gz"
+          url="https://github.com/$GH_REPO/releases/download/$tag/$file"
+          echo "$DIGEST  $file" | sha256sum --check
+          echo "$DIGEST  $file" | cmp - "$file.sha256"
+          test "$(gh api repos/kdlbs/kandev/releases/latest --jq .tag_name)" = v0.109.0
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test -z "$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          notes="For development builds containing Kandev $CORE. Older builds may lack ownership APIs. Plugin commit $GITHUB_SHA. [Install archive]($url). SHA-256 $DIGEST."
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false --title "Session Cost $VERSION" --notes "$notes" "$file" "$file.sha256"
+          gh release download "$tag" --dir verify
+          cmp "$file" "verify/$file"
+          cmp "$file.sha256" "verify/$file.sha256"
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$latest"
+          echo "$url" >> "$GITHUB_STEP_SUMMARY"

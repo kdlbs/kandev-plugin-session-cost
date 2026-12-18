@@ -50,7 +50,7 @@ func TestCurrentSourceTargetTreatsMissingTaskAsIneligibleAndBoundsLookup(t *test
 					return tc.get()
 				}},
 			})
-			_, err := p.currentSourceTarget(context.Background(), "", "task-1", "session-1", "transcript-1")
+			_, err := p.currentSourceTarget(context.Background(), "", "task-1", "session-1", "00000000-0000-7000-8000-000000000001")
 			require.ErrorIs(t, err, errUsageSourceUnavailable)
 		})
 	}
@@ -69,7 +69,7 @@ func TestCurrentSourceTargetStopsStalledTaskLookupAtHostReadDeadline(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, err := p.currentSourceTarget(ctx, "", "task-1", "session-1", "transcript-1")
+	_, err := p.currentSourceTarget(ctx, "", "task-1", "session-1", "00000000-0000-7000-8000-000000000001")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(started), 450*time.Millisecond, "the plugin Host-read budget must bound the task lookup")
 }
@@ -84,7 +84,7 @@ func TestComposerIneligibleSessionUsesSafeAttributionCopy(t *testing.T) {
 		return pluginsdk.UsageObservationBatchResultV1{}, nil
 	}})
 	host.usage.items = []pluginsdk.SessionUsageMeasurement{{
-		WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
+		WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
 		Model: "model-a", InputTokens: ptr(7), CostSubcents: ptr(250), Coverage: "complete",
 	}}
 	p.run = func(context.Context, string, ...string) ([]byte, error) {
@@ -136,7 +136,7 @@ func TestComposerSynchronousPathPreservesIneligibleClassification(t *testing.T) 
 		return pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "composer", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}, nil
 	}})
 	host.usage.items = []pluginsdk.SessionUsageMeasurement{{
-		WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
+		WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
 		Model: "model-a", InputTokens: ptr(3), Coverage: "complete",
 	}}
 	p.run = func(context.Context, string, ...string) ([]byte, error) {

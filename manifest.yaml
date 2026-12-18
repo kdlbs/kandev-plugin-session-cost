@@ -44,6 +44,14 @@ actions:
     scope: "workspace"
     access: "authenticated"
     max_body_bytes: 1024
+  - key: "usage-reconcile-now"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 1024
+  - key: "usage-reconcile-rebuild"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 1024
 
 webhooks:
   - key: "session-cost"

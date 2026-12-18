@@ -43,20 +43,35 @@ func TestReportDoesNotJoinCancelledProcess(t *testing.T) {
 }
 
 func TestRejectedBatchIncludesEveryAcceptedModel(t *testing.T) {
-	usage := &usageRecordingReader{writeStatus: "conflict", items: []pluginsdk.SessionUsageMeasurement{
-		{SourceRecordID: "transcript", UsageIdentity: "lifetime:transcript", Model: "a", CostSubcents: ptr(int64(100))},
-		{SourceRecordID: "transcript", UsageIdentity: "lifetime:transcript", Model: "b", CostSubcents: ptr(int64(200))},
-	}}
-	p := newPlugin()
-	p.SetHost(&usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{{ID: "session", TaskID: "task", ACPSessionID: "transcript"}}}, usage: usage})
-	response := sessionCostResponse{ACPSessionID: "transcript", Models: []sessionModel{{Model: "a", Cost: 9}, {Model: "b", Cost: 9}}, sourceEntries: []sessionModelEntry{{SessionID: "transcript", Model: "a", Cost: 9}, {SessionID: "transcript", Model: "b", Cost: 9}}}
-	err := p.persistSessionUsage(context.Background(), "ws", "task", "session", &response)
+	p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		target := testTarget()
+		return pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "rejected-generation", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}, nil
+	}})
+	api := host.ownershipAPI.(*protocolOwnershipFixture)
+	api.sealStatus = pluginsdk.UsageOwnershipStatusConflictV1
+	transcript := *testTarget().ExternalSessionID
+	p.run = importSourceReportRunner(t,
+		[]sessionModelEntry{{SessionID: transcript, Model: "a", Cost: 1}, {SessionID: transcript, Model: "b", Cost: 2}},
+		[]sessionModelEntry{},
+	)
+	response := sessionCostResponse{ACPSessionID: transcript}
+	err := p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", &response)
 	var rejected *usageWriteRejectedError
 	require.ErrorAs(t, err, &rejected)
-	require.Len(t, rejected.results, 2)
-	for _, result := range rejected.results {
-		require.Equal(t, "conflict", result.Status)
+	require.Equal(t, pluginsdk.UsageOwnershipStatusConflictV1, rejected.status)
+	api.mu.Lock()
+	var models []string
+	previousClaims := len(api.previous)
+	for _, chunk := range api.chunks {
+		for _, claim := range chunk.Claims {
+			if claim.RawModelID != "" {
+				models = append(models, claim.RawModelID)
+			}
+		}
 	}
+	api.mu.Unlock()
+	require.ElementsMatch(t, []string{"a", "b"}, models, "a generation includes every accepted model before its atomic seal is rejected")
+	require.Zero(t, previousClaims, "a rejected ownership generation publishes no partial claims")
 }
 
 func TestDatedCollectionRotatesTerminalWork(t *testing.T) {
@@ -82,12 +97,29 @@ func TestImportCancellationCannotBecomeFailure(t *testing.T) {
 }
 
 func TestHistoricalImportResumesPendingDate(t *testing.T) {
+	transcript := "00000000-0000-7000-8000-000000000001"
 	usage := &usageRecordingReader{}
-	host := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{
-		{ID: "session", TaskID: "task", ACPSessionID: "transcript", StartedAt: "2026-09-30T10:00:00Z", UpdatedAt: "2026-10-01T10:00:00Z", State: "COMPLETED"},
+	baseHost := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{
+		{ID: "session", TaskID: "task", ACPSessionID: transcript, StartedAt: "2026-09-30T10:00:00Z", UpdatedAt: "2026-10-01T10:00:00Z", State: "COMPLETED"},
 	}}, usage: usage}
+	target := testTarget()
+	target.TaskID, target.SessionID, target.ExternalSessionID = "task", optionalString("session"), optionalString(transcript)
+	target.SessionStartedAt, target.SessionEndedAt = optionalString("2026-10-01T00:00:00Z"), optionalString("2026-10-01T23:59:59Z")
+	var writes []pluginsdk.UsageObservationV1
+	reader := retainedProtocolFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		if query.CurrentTarget != nil {
+			return pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true, Targets: []pluginsdk.UsageCollectionTargetV1{target}}, nil
+		}
+		return fixtureCurrentTargetPage(query, pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "fixture-snapshot", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}), nil
+	}, report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
+		writes = append(writes, batch.Observations...)
+		return acceptedBatch(batch), nil
+	}}
+	host := &retainedFixtureHost{usageRecordingHost: baseHost, reader: reader}
 	p := newPlugin()
+	attachProtocolOwnershipFixture(t, p, host)
 	p.SetHost(host)
+	p.importWait = func(context.Context) bool { return true }
 	defer stopPluginWorkers(p)
 	require.NoError(t, p.saveHistoricalImportState(context.Background(), "ws", historicalImportState{
 		SchemaVersion: importSchemaVersion, Status: importStatusRunning, RunID: "run-1",
@@ -95,19 +127,15 @@ func TestHistoricalImportResumesPendingDate(t *testing.T) {
 		Intervals: []historicalImportInterval{{Start: "2026-10-01", End: "2026-10-01"}}, DaysTotal: 1, NextDay: "2026-10-01",
 		SessionsFound: 1, SessionsImported: 1,
 	}))
-	var dates []string
-	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		for i, arg := range args {
-			if arg == "--since" {
-				dates = append(dates, args[i+1])
-			}
-		}
-		return []byte(`{"entries":[{"sessionId":"transcript","model":"a","cost":1}]}`), nil
-	}
+	p.run = importSourceReportRunner(t, nil, []sessionModelEntry{{
+		SessionID: transcript, Model: "a", SourceDate: "2026-10-01", Cost: 1,
+	}})
 	p.runHistoricalImport(context.Background(), "ws")
-	require.Equal(t, []string{"2026-10-01"}, dates)
-	require.Len(t, usage.items, 1)
-	require.Equal(t, "2026-10-01", usage.items[0].SourceDate)
+	state := importStateOf(t, p, "ws")
+	require.Equal(t, importStatusCompleted, state.Status, state.LastError)
+	require.Len(t, writes, 1)
+	require.NotNil(t, writes[0].Coverage)
+	require.Equal(t, "2026-10-01", *writes[0].Coverage.SourceDate)
 }
 
 func TestImportWaitHonorsPreviousReportDurationAndCancellation(t *testing.T) {
@@ -122,6 +150,7 @@ func TestImportWaitHonorsPreviousReportDurationAndCancellation(t *testing.T) {
 }
 
 func TestSourceDateAndTimezoneShareTZOverride(t *testing.T) {
+	useTokscaleUnpinnedBucketForTest(t)
 	t.Setenv("TZ", "Asia/Tokyo")
 	require.Equal(t, "Asia/Tokyo", sourceTimezone())
 	require.Equal(t, "2026-10-01", collectionDate(time.Date(2026, 9, 30, 16, 0, 0, 0, time.UTC)))

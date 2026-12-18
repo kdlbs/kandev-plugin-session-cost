@@ -251,16 +251,51 @@ func decode(t *testing.T, body []byte) sessionCostResponse {
 
 func waitForReport(t *testing.T, p *plugin) {
 	t.Helper()
-	p.toolbar.mu.Lock()
-	done := p.toolbar.activeDone
-	p.toolbar.mu.Unlock()
-	if done == nil {
-		return
-	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("report worker did not finish")
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		var done <-chan struct{}
+		p.toolbar.mu.Lock()
+		if p.toolbar.activeDone != nil {
+			done = p.toolbar.activeDone
+		}
+		p.toolbar.mu.Unlock()
+		if done == nil {
+			p.reportMu.Lock()
+			reports := p.reports
+			p.reportMu.Unlock()
+			if reports != nil {
+				reports.mu.Lock()
+				if reports.inFlight != nil {
+					done = reports.inFlight.done
+				}
+				reports.mu.Unlock()
+			}
+		}
+		if done == nil {
+			p.ownershipMu.Lock()
+			ownership := p.ownershipReports
+			p.ownershipMu.Unlock()
+			if ownership != nil {
+				ownership.mu.Lock()
+				if ownership.inFlight != nil {
+					done = ownership.inFlight.done
+				} else if len(ownership.queued) != 0 {
+					ownership.mu.Unlock()
+					t.Fatal("ownership report is queued without an active worker")
+				}
+				ownership.mu.Unlock()
+			}
+		}
+		if done == nil {
+			return
+		}
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("report worker did not finish")
+			return
+		}
 	}
 }
 

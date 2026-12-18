@@ -10,49 +10,71 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type collectorOwnershipHost struct {
+	*collectorHost
+	retained *retainedFixtureHost
+}
+
+func (h *collectorOwnershipHost) UsageHistory() pluginsdk.UsageHistoryReader {
+	return h.retained.UsageHistory()
+}
+
+func (h *collectorOwnershipHost) UsageOwnership() pluginsdk.UsageOwnershipAPI {
+	return h.retained.UsageOwnership()
+}
+
 func TestReviewCollectorRolloverStabilizesObservedDayAcrossRestart(t *testing.T) {
 	for _, terminal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("terminal=%v", terminal), func(t *testing.T) {
 			t.Setenv("TZ", "UTC")
+			enableCollectorSourceReader(t)
 			now := time.Date(2026, 12, 31, 23, 58, 0, 0, time.UTC)
 			usage := &usageRecordingReader{}
-			host := &collectorHost{&usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "transcript-1", State: "RUNNING", UpdatedAt: now.Format(time.RFC3339)}}}, usage: usage}}
-			var dates []string
+			baseHost := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "RUNNING", UpdatedAt: now.Format(time.RFC3339)}}}, usage: usage}
+			host := &collectorHost{baseHost}
+			retained := &retainedFixtureHost{usageRecordingHost: baseHost, reader: retainedProtocolFixture{list: targetPage}}
+			ownershipHost := &collectorOwnershipHost{collectorHost: host, retained: retained}
+			var oldCalls int
 			current := 5
+			sourceRevision := 0
 			makePlugin := func() *plugin {
 				p := newPlugin()
-				p.UnimplementedPlugin.SetHost(host)
+				attachProtocolOwnershipFixture(t, p, retained)
+				p.UnimplementedPlugin.SetHost(ownershipHost)
 				p.lookPath = noLookPath
 				p.now = func() time.Time { return now }
-				p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-					date := ""
-					for i, arg := range args {
-						if arg == "--since" {
-							date = args[i+1]
+				p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+					checkpoint, err := p.loadCollectorCheckpoint(context.Background(), host)
+					require.NoError(t, err)
+					if !request.MetadataOnly && containsDate(checkpoint.Pending["session-1"].Dates, "2026-12-31") {
+						oldCalls++
+					}
+					lifetime, daily := []sessionModelEntry{}, []sessionModelEntry{}
+					if !request.MetadataOnly {
+						lifetimeInput := int64(10)
+						previousDateInput := int64(10)
+						todayInput := int64(current)
+						if now.Year() == 2027 {
+							lifetimeInput = int64(20 + current)
+							previousDateInput = 20
+						}
+						for _, target := range request.Targets {
+							lifetime = append(lifetime, sessionModelEntry{SessionID: target.TranscriptID, Model: "m", Input: lifetimeInput, SourceRecordID: "lifetime-record"})
+							daily = append(daily,
+								sessionModelEntry{SessionID: target.TranscriptID, Model: "m", Input: previousDateInput, SourceDate: "2026-12-31", SourceRecordID: "record-2026-12-31"},
+								sessionModelEntry{SessionID: target.TranscriptID, Model: "m", Input: todayInput, SourceDate: "2027-01-01", SourceRecordID: "record-2027-01-01"},
+							)
 						}
 					}
-					input := 10
-					if date != "" {
-						dates = append(dates, date)
-					}
-					if now.Year() == 2027 {
-						input = 20 + current
-						if date == "2026-12-31" {
-							input = 20
-						}
-						if date == "2027-01-01" {
-							input = current
-						}
-					}
-					return []byte(fmt.Sprintf(`{"entries":[{"sessionId":"transcript-1","model":"m","input":%d,"total":%d}]}`, input, input)), nil
-				}
+					return readyCollectorSourceReport(request, fmt.Sprintf("stable-file-%d", sourceRevision), lifetime, daily)
+				})
 				t.Cleanup(p.Close)
 				return p
 			}
 			p := makePlugin()
 			require.NoError(t, p.collectOnce(context.Background()))
-			require.Equal(t, []string{"2026-12-31"}, dates)
 			now = time.Date(2027, 1, 1, 0, 3, 0, 0, time.UTC)
+			sourceRevision++
 			if terminal {
 				host.sessions[0].State = "COMPLETED"
 			}
@@ -69,10 +91,12 @@ func TestReviewCollectorRolloverStabilizesObservedDayAcrossRestart(t *testing.T)
 					current++
 					host.sessions[0].UpdatedAt = now.Format(time.RFC3339)
 				}
+				sourceRevision++
 				require.NoError(t, p.collectOnce(context.Background()))
 			}
 			usage.mu.Lock()
 			defer usage.mu.Unlock()
+			require.Equal(t, 1+maxFinalCollectionAttempts, oldCalls, "observed rollover work must finish after bounded stabilization")
 			var previous, today *pluginsdk.SessionUsageMeasurement
 			for i := range usage.items {
 				item := &usage.items[i]
@@ -90,14 +114,6 @@ func TestReviewCollectorRolloverStabilizesObservedDayAcrossRestart(t *testing.T)
 			if !terminal {
 				require.Greater(t, *today.InputTokens, int64(5), "current-day amounts must progress while the previous day finalizes")
 			}
-			oldCalls := 0
-			for _, date := range dates {
-				require.Contains(t, []string{"2026-12-31", "2027-01-01"}, date)
-				if date == "2026-12-31" {
-					oldCalls++
-				}
-			}
-			require.Equal(t, 1+maxFinalCollectionAttempts, oldCalls, "observed rollover work must finish after bounded stabilization")
 		})
 	}
 }

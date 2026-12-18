@@ -13,7 +13,8 @@ func TestImportStatusPublicView(t *testing.T) {
 	state := historicalImportState{
 		WorkspaceID: "ws-1", Status: importStatusRunning, Phase: importPhaseDaily,
 		DaysTotal: 10, DaysDone: 4, DaySecondsTotal: 120, NextDay: "2026-03-12",
-		SessionsFound: 20, SessionsImported: 15, SessionsMissing: 3, SessionsSkipped: 2,
+		SessionsFound: 20, SessionsImported: 15, SessionsMissing: 3, SessionsSkipped: 1,
+		SessionsChanged: 1, SessionsUnverified: 1,
 		LastSuccessfulAt: "2026-03-11T10:00:00Z", Undated: true,
 	}
 	view := publicImportView(state)
@@ -23,7 +24,9 @@ func TestImportStatusPublicView(t *testing.T) {
 	require.Equal(t, 20, view.SessionsFound)
 	require.Equal(t, 15, view.SessionsImported)
 	require.Equal(t, 3, view.SessionsMissing)
-	require.Equal(t, 2, view.SessionsSkipped)
+	require.Equal(t, 1, view.SessionsSkipped)
+	require.Equal(t, 1, view.SessionsChanged)
+	require.Equal(t, 1, view.SessionsUnverified)
 	require.Equal(t, 10, view.DaysTotal)
 	require.Equal(t, 4, view.DaysDone)
 	require.Equal(t, "2026-03-12", view.CurrentDay)
@@ -49,14 +52,17 @@ func TestImportStatusHidesEstimateBeforeThreeDays(t *testing.T) {
 func TestImportStatusCompletedKeepsLabelledCounts(t *testing.T) {
 	view := publicImportView(historicalImportState{
 		WorkspaceID: "ws-1", Status: importStatusCompleted, Phase: importPhaseCompleted,
-		SessionsFound: 312, SessionsImported: 287, SessionsMissing: 21, SessionsSkipped: 4,
+		SessionsFound: 312, SessionsImported: 287, SessionsMissing: 21, SessionsSkipped: 2,
+		SessionsChanged: 1, SessionsUnverified: 1,
 		FinishedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	require.Equal(t, importStatusCompleted, view.Status)
 	require.Equal(t, 312, view.SessionsFound)
 	require.Equal(t, 287, view.SessionsImported)
 	require.Equal(t, 21, view.SessionsMissing)
-	require.Equal(t, 4, view.SessionsSkipped)
+	require.Equal(t, 2, view.SessionsSkipped)
+	require.Equal(t, 1, view.SessionsChanged)
+	require.Equal(t, 1, view.SessionsUnverified)
 	require.Empty(t, view.CurrentDay)
 	require.Zero(t, view.ETASeconds)
 }
@@ -67,10 +73,21 @@ func TestImportStatusFixedPublicError(t *testing.T) {
 	require.NotContains(t, view.LastError, "private")
 }
 
+func TestImportStatusExposesLegacyReconstructionRequirement(t *testing.T) {
+	view := publicImportView(historicalImportState{
+		WorkspaceID: "ws-1", Status: importStatusIncomplete, Phase: importPhaseCompleted,
+		LegacyReconstructionRequired: true,
+	})
+	require.True(t, view.LegacyReconstructionRequired)
+	encoded, err := json.Marshal(view)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"legacy_reconstruction_required":true`)
+}
+
 func TestImportStatusDiscreteStatuses(t *testing.T) {
 	for _, status := range []string{
 		importStatusNotStarted, importStatusPreparing, importStatusQueued, importStatusRunning,
-		importStatusCompleted, importStatusFailed, importStatusCancelled, importStatusDisabled, importStatusUnsupported,
+		importStatusCompleted, importStatusIncomplete, importStatusFailed, importStatusCancelled, importStatusDisabled, importStatusUnsupported,
 	} {
 		view := publicImportView(historicalImportState{WorkspaceID: "ws-1", Status: status})
 		require.Equal(t, status, view.Status)

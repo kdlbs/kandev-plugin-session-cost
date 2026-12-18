@@ -1,0 +1,2584 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use tokscale_core::pricing::PricingService;
+use tokscale_core::sessions::{CostSource, UnifiedMessage};
+use tokscale_core::{BucketTimezone, ClientId, ScannerSettings, TokenBreakdown};
+use walkdir::WalkDir;
+
+const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CLAIM_SPOOL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_JSONL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TARGETS: usize = 128;
+const MAX_MANIFEST_TARGETS: usize = 8_192;
+const MAX_KEYLESS_GROUPS_PER_SOURCE: usize = 1_000_000;
+const CLAIM_STREAM_VERSION: u32 = 1;
+const PARSER_SEMANTICS: &str =
+    "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11";
+const SOURCE_HANDLE_DOMAIN: &[u8] = b"kandev.session_cost.source_handle.v1";
+const DEDUP_KEY_DOMAIN: &[u8] = b"kandev.session_cost.dedup_key.v1";
+
+#[cfg(test)]
+static PARSED_SOURCE_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Request {
+    #[serde(default)]
+    metadata_only: bool,
+    #[serde(default)]
+    claim_stream_version: Option<u32>,
+    #[serde(default)]
+    namespace_key: Vec<u8>,
+    #[serde(default)]
+    claim_output_path: Option<PathBuf>,
+    targets: Vec<Target>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Target {
+    key: String,
+    transcript_id: String,
+    #[serde(default)]
+    subject_bindings: Vec<String>,
+    #[serde(default)]
+    ownership_source_handle: Vec<u8>,
+    #[serde(default)]
+    source_order_rank: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Response {
+    lifetime: Vec<Entry>,
+    daily: Vec<Entry>,
+    targets: BTreeMap<String, TargetResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_stream_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetResult {
+    status: TargetStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ownership_source_handle: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_order_rank: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_order_key: Option<SourceOrderKey>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceOrderKey {
+    root_order: usize,
+    path_order_key: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
+enum TargetStatus {
+    Ready,
+    Missing,
+    Unsupported,
+    ReadFailed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    session_id: String,
+    model: String,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
+    message_count: i64,
+    provider: String,
+    client: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    cost: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceClaim {
+    ownership_source_handle: Vec<u8>,
+    subject_binding: String,
+    source_order_rank: u64,
+    source_ordinal: u64,
+    key_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_digest: Option<Vec<u8>>,
+    model: String,
+    model_id: String,
+    provider_id: String,
+    client: String,
+    timezone: Option<String>,
+    date: Option<String>,
+    undated: bool,
+    tokens: TokenBreakdown,
+    message_count: i64,
+    cost_contribution: Option<f64>,
+    cost_source: CostSource,
+    price_coverage_complete: bool,
+    service_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct KeylessClaimGroup {
+    source_handle: Vec<u8>,
+    subject_binding: String,
+    source_order_rank: u64,
+    model: String,
+    model_id: String,
+    provider_id: String,
+    client: String,
+    timezone: Option<String>,
+    date: Option<String>,
+    cost_source: String,
+    price_coverage_complete: bool,
+    cost_contribution_present: bool,
+    service_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct GroupKey {
+    session_id: String,
+    model: String,
+    date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    canonical_path: PathBuf,
+    path_order_key: String,
+    compressed: bool,
+    root_order: usize,
+}
+
+enum JsonlValidationError {
+    Io,
+    Empty,
+    MalformedRecord,
+    OversizedRecord,
+}
+
+enum BoundedRecordRead {
+    Eof,
+    Line,
+    Oversized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct Aggregate {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
+    message_count: i64,
+    provider_ids: HashSet<String>,
+    first_client: String,
+    cost: f64,
+    token_overflowed: bool,
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("source reader failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let request_path = std::env::args_os().nth(1).ok_or("request file required")?;
+    let mut input = Vec::new();
+    fs::File::open(request_path)?
+        .take(MAX_REQUEST_BYTES + 1)
+        .read_to_end(&mut input)?;
+    if input.len() as u64 > MAX_REQUEST_BYTES {
+        return Err("source request exceeds its size limit".into());
+    }
+    let request: Request = serde_json::from_slice(&input)?;
+    validate_request(&request)?;
+    let claim_spool_path =
+        if request.claim_stream_version == Some(CLAIM_STREAM_VERSION) && !request.metadata_only {
+            request.claim_output_path.clone()
+        } else {
+            None
+        };
+    let claim_spool = match claim_spool_path.as_ref() {
+        Some(path) => Some(open_claim_spool(path)?),
+        None => None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let response = match runtime.block_on(read_sources_with_spool(request, claim_spool)) {
+        Ok(response) => response,
+        Err(error) => {
+            if let Some(path) = claim_spool_path {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+    };
+    let output = serde_json::to_vec(&response)?;
+    if output.len() > MAX_RESPONSE_BYTES {
+        if let Some(path) = claim_spool_path {
+            let _ = fs::remove_file(path);
+        }
+        return Err("source reader response exceeds its size limit".into());
+    }
+    io::stdout().lock().write_all(&output)?;
+    Ok(())
+}
+
+fn open_claim_spool(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn validate_request(request: &Request) -> Result<(), Box<dyn std::error::Error>> {
+    let claim_stream = match request.claim_stream_version {
+        None => false,
+        Some(CLAIM_STREAM_VERSION) => true,
+        Some(_) => return Err("unsupported source claim stream version".into()),
+    };
+    let target_limit = if claim_stream && request.metadata_only {
+        MAX_MANIFEST_TARGETS
+    } else if claim_stream {
+        1
+    } else {
+        MAX_TARGETS
+    };
+    if request.targets.len() > target_limit {
+        return Err("source request exceeds its target limit".into());
+    }
+    if claim_stream {
+        if request.namespace_key.len() != 32 {
+            return Err("source claim namespace key must be 32 bytes".into());
+        }
+        if !request.metadata_only
+            && request.targets.iter().any(|target| {
+                normalize_uuid(&target.transcript_id).is_some()
+                    && target.source_order_rank.is_none()
+            })
+        {
+            return Err("source claim request is missing a source rank".into());
+        }
+        if !request.metadata_only
+            && !request.targets.is_empty()
+            && (request.claim_output_path.is_none()
+                || request
+                    .targets
+                    .iter()
+                    .any(|target| target.subject_bindings.is_empty()))
+        {
+            return Err("source claim request is missing its output path or Host bindings".into());
+        }
+    }
+    Ok(())
+}
+
+async fn read_sources(request: Request) -> Result<Response, Box<dyn std::error::Error>> {
+    read_sources_with_spool(request, None).await
+}
+
+async fn read_sources_with_spool(
+    request: Request,
+    claim_spool: Option<File>,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    validate_request(&request)?;
+    tokscale_core::network::go_offline();
+    let claim_stream = request.claim_stream_version == Some(CLAIM_STREAM_VERSION);
+    let namespace_key = request.namespace_key.clone();
+    let metadata_only = request.metadata_only;
+    let config = load_config();
+    let settings = scanner_settings(&config);
+    if let Some(raw_aliases) = config.get("modelAliases") {
+        if let Ok(aliases) = serde_json::from_value(raw_aliases.clone()) {
+            tokscale_core::model_alias::set_global(&aliases);
+        }
+    }
+    let pricing = if metadata_only {
+        None
+    } else {
+        Some(
+            PricingService::get_or_init()
+                .await
+                .map_err(io::Error::other)?,
+        )
+    };
+    let timezone = BucketTimezone::from_scanner_settings(&settings);
+    let source_timezone = effective_source_timezone(&timezone);
+    let mut targets = BTreeMap::new();
+    let mut ids = HashMap::<String, Vec<String>>::new();
+    let mut target_by_key = BTreeMap::<String, Target>::new();
+
+    for target in request.targets {
+        if target.key.is_empty() || targets.contains_key(&target.key) {
+            continue;
+        }
+        let Some(id) = normalize_uuid(&target.transcript_id) else {
+            targets.insert(
+                target.key,
+                TargetResult {
+                    status: TargetStatus::Unsupported,
+                    fingerprint: None,
+                    ownership_source_handle: (!target.ownership_source_handle.is_empty())
+                        .then_some(target.ownership_source_handle),
+                    source_order_rank: target.source_order_rank,
+                    source_order_key: None,
+                },
+            );
+            continue;
+        };
+        ids.entry(id).or_default().push(target.key.clone());
+        target_by_key.insert(target.key.clone(), target.clone());
+        targets.insert(
+            target.key,
+            TargetResult {
+                status: TargetStatus::Missing,
+                fingerprint: None,
+                ownership_source_handle: None,
+                source_order_rank: None,
+                source_order_key: None,
+            },
+        );
+    }
+
+    if ids.is_empty() {
+        return Ok(Response {
+            lifetime: Vec::new(),
+            daily: Vec::new(),
+            targets,
+            claim_stream_version: claim_stream.then_some(CLAIM_STREAM_VERSION),
+            claim_count: claim_stream.then_some(0),
+            claim_bytes: claim_stream.then_some(0),
+        });
+    }
+
+    let (scan_roots, canonical_roots) = codex_roots(&settings)?;
+    let (candidates, scan_failed) = discover_candidates(&scan_roots, &canonical_roots, &ids);
+    let mut source_rank_by_id = source_ranks(&candidates);
+    if claim_stream && !metadata_only {
+        source_rank_by_id.clear();
+        for (id, keys) in &ids {
+            let mut ranks = keys
+                .iter()
+                .filter_map(|key| target_by_key.get(key))
+                .filter_map(|target| target.source_order_rank);
+            let Some(rank) = ranks.next() else {
+                return Err("source claim request is missing a source rank".into());
+            };
+            if ranks.any(|other| other != rank) {
+                return Err("source claim request has conflicting source ranks".into());
+            }
+            source_rank_by_id.insert(id.clone(), rank);
+        }
+    }
+
+    let mut source_handle_by_id = HashMap::<String, Vec<u8>>::new();
+    if claim_stream {
+        for (id, keys) in &ids {
+            let handle = source_handle(&namespace_key, id);
+            for key in keys {
+                let expected = target_by_key
+                    .get(key)
+                    .map(|target| target.ownership_source_handle.as_slice())
+                    .unwrap_or_default();
+                if !expected.is_empty() && expected != handle.as_slice() {
+                    return Err("source handle does not match the authorized transcript".into());
+                }
+                if let Some(result) = targets.get_mut(key) {
+                    result.ownership_source_handle = Some(handle.clone());
+                    result.source_order_rank = source_rank_by_id.get(id).copied();
+                }
+            }
+            source_handle_by_id.insert(id.clone(), handle);
+        }
+    }
+
+    let mut lifetime = HashMap::<GroupKey, Aggregate>::new();
+    let mut daily = HashMap::<GroupKey, Aggregate>::new();
+    let mut claim_count = 0u64;
+    let mut claim_bytes = 0u64;
+    let mut claim_spool = claim_spool.map(io::BufWriter::new);
+
+    let mut candidate_ids = candidates.keys().cloned().collect::<Vec<_>>();
+    if claim_stream {
+        candidate_ids.sort_by(|left, right| {
+            source_rank_by_id
+                .get(left)
+                .cmp(&source_rank_by_id.get(right))
+                .then_with(|| left.cmp(right))
+        });
+    }
+
+    for id in candidate_ids {
+        let mut matches = candidates.get(&id).cloned().unwrap_or_default();
+        matches = canonical_candidates(matches);
+        let keys = ids.get(&id).ok_or("candidate target disappeared")?;
+        if claim_stream && metadata_only {
+            if let Some(candidate) = matches.first() {
+                set_target_order_key(&mut targets, keys, source_order_key(candidate));
+            }
+        }
+        if matches.len() != 1 {
+            set_target_status(&mut targets, keys, TargetStatus::Unsupported);
+            continue;
+        }
+        let candidate = &matches[0];
+        if candidate.compressed {
+            set_target_status(&mut targets, keys, TargetStatus::Unsupported);
+            continue;
+        }
+        let metadata = match fs::metadata(&candidate.canonical_path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
+                continue;
+            }
+        };
+        if !metadata.is_file() {
+            set_target_status(&mut targets, keys, TargetStatus::Unsupported);
+            continue;
+        }
+        if metadata_only {
+            set_target_status(&mut targets, keys, TargetStatus::Ready);
+            set_target_fingerprint(&mut targets, keys, metadata_fingerprint(&metadata));
+            if claim_stream {
+                set_target_order_key(&mut targets, keys, source_order_key(candidate));
+                let handle = source_handle_by_id
+                    .get(&id)
+                    .ok_or("source claim handle disappeared")?
+                    .clone();
+                for key in keys {
+                    if let Some(result) = targets.get_mut(key) {
+                        result.ownership_source_handle = Some(handle.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let before = fingerprint(&metadata);
+        // Validate bounded records before Tokscale parsing so malformed or
+        // oversized trailing content cannot turn partial usage into a report.
+        match validate_codex_jsonl(&candidate.canonical_path) {
+            Ok(()) => {}
+            Err(JsonlValidationError::OversizedRecord) => {
+                set_target_status(&mut targets, keys, TargetStatus::Unsupported);
+                continue;
+            }
+            Err(
+                JsonlValidationError::Io
+                | JsonlValidationError::Empty
+                | JsonlValidationError::MalformedRecord,
+            ) => {
+                set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
+                continue;
+            }
+        }
+
+        let parsed = parse_codex_file(&candidate.canonical_path);
+        let after = match fs::metadata(&candidate.canonical_path) {
+            Ok(metadata) => fingerprint(&metadata),
+            Err(_) => {
+                set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
+                continue;
+            }
+        };
+        if before != after {
+            set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
+            continue;
+        }
+        if parsed.is_empty() {
+            set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
+            continue;
+        }
+        if !parsed.iter().all(|message| valid_message(message, &id)) {
+            set_target_status(&mut targets, keys, TargetStatus::Unsupported);
+            continue;
+        }
+
+        let mut binding_contexts = Vec::new();
+        if claim_stream {
+            for key in keys {
+                let Some(target) = target_by_key.get(key) else {
+                    return Err("source claim target disappeared".into());
+                };
+                for subject_binding in &target.subject_bindings {
+                    if subject_binding.is_empty() {
+                        return Err("source claim target is missing its Host binding".into());
+                    }
+                    binding_contexts.push(subject_binding.clone());
+                }
+            }
+            binding_contexts.sort();
+            binding_contexts.dedup();
+        }
+
+        let mut enriched = parsed;
+        let mut price_coverage = Vec::with_capacity(enriched.len());
+        for message in &mut enriched {
+            let price_coverage_complete = if message.cost_source == CostSource::ProviderReported {
+                true
+            } else {
+                let estimate = pricing
+                    .as_ref()
+                    .expect("full source reads initialize pricing")
+                    .estimate_message(&message);
+                message.cost = estimate.cost;
+                message.cost_source = CostSource::Estimated;
+                estimate.coverage
+            };
+            if message.timestamp > 0 {
+                let date = timezone.day_key(message.timestamp);
+                if !date.is_empty() {
+                    message.date = date.into();
+                }
+            }
+            price_coverage.push(price_coverage_complete);
+        }
+        if claim_stream {
+            let source_order_rank = source_rank_by_id
+                .get(&id)
+                .copied()
+                .ok_or("source claim rank disappeared")?;
+            let source_handle = source_handle_by_id
+                .get(&id)
+                .ok_or("source claim handle disappeared")?;
+            for subject_binding in binding_contexts {
+                let mut keyless_claims = BTreeMap::<KeylessClaimGroup, SourceClaim>::new();
+                for (source_ordinal, message) in enriched.iter().enumerate() {
+                    let source_ordinal = u64::try_from(source_ordinal)
+                        .map_err(|_| "source ordinal exceeds its integer range")?;
+                    let claim = source_claim(
+                        message,
+                        &namespace_key,
+                        &subject_binding,
+                        source_handle,
+                        source_order_rank,
+                        source_ordinal,
+                        price_coverage[source_ordinal as usize],
+                        source_timezone.clone(),
+                    );
+                    if claim.date.is_some() && claim.timezone.is_none() {
+                        return Err("source calendar timezone is unavailable".into());
+                    }
+                    if claim.key_present {
+                        write_claim(
+                            claim_spool
+                                .as_mut()
+                                .ok_or("source claim spool is missing")?,
+                            &claim,
+                            &mut claim_count,
+                            &mut claim_bytes,
+                        )?;
+                    } else {
+                        merge_keyless_claim(&mut keyless_claims, claim)?;
+                        if keyless_claims.len() > MAX_KEYLESS_GROUPS_PER_SOURCE {
+                            return Err("source keyless claim groups exceed their limit".into());
+                        }
+                    }
+                }
+                for claim in keyless_claims.into_values() {
+                    write_claim(
+                        claim_spool
+                            .as_mut()
+                            .ok_or("source claim spool is missing")?,
+                        &claim,
+                        &mut claim_count,
+                        &mut claim_bytes,
+                    )?;
+                }
+            }
+        } else {
+            for message in &enriched {
+                add_message(&mut lifetime, message, None);
+                if valid_day(&message.date) {
+                    add_message(&mut daily, message, Some(message.date.to_string()));
+                }
+            }
+        }
+        set_target_status(&mut targets, keys, TargetStatus::Ready);
+        set_target_fingerprint(&mut targets, keys, metadata_fingerprint(&metadata));
+    }
+
+    for keys in ids.values() {
+        if scan_failed {
+            for key in keys {
+                if let Some(result) = targets.get_mut(key) {
+                    if matches!(result.status, TargetStatus::Missing) {
+                        result.status = TargetStatus::ReadFailed;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(mut spool) = claim_spool {
+        spool.flush()?;
+    }
+    Ok(Response {
+        lifetime: if claim_stream {
+            Vec::new()
+        } else {
+            finish(lifetime)
+        },
+        daily: if claim_stream {
+            Vec::new()
+        } else {
+            finish(daily)
+        },
+        targets,
+        claim_stream_version: claim_stream.then_some(CLAIM_STREAM_VERSION),
+        claim_count: claim_stream.then_some(claim_count),
+        claim_bytes: claim_stream.then_some(claim_bytes),
+    })
+}
+
+fn set_target_status(
+    targets: &mut BTreeMap<String, TargetResult>,
+    keys: &[String],
+    status: TargetStatus,
+) {
+    for key in keys {
+        if let Some(result) = targets.get_mut(key) {
+            result.status = match status {
+                TargetStatus::Ready => TargetStatus::Ready,
+                TargetStatus::Missing => TargetStatus::Missing,
+                TargetStatus::Unsupported => TargetStatus::Unsupported,
+                TargetStatus::ReadFailed => TargetStatus::ReadFailed,
+            };
+        }
+    }
+}
+
+fn set_target_fingerprint(
+    targets: &mut BTreeMap<String, TargetResult>,
+    keys: &[String],
+    fingerprint: Option<String>,
+) {
+    for key in keys {
+        if let Some(result) = targets.get_mut(key) {
+            result.fingerprint = fingerprint.clone();
+        }
+    }
+}
+
+fn set_target_order_key(
+    targets: &mut BTreeMap<String, TargetResult>,
+    keys: &[String],
+    source_order_key: SourceOrderKey,
+) {
+    for key in keys {
+        if let Some(result) = targets.get_mut(key) {
+            result.source_order_key = Some(source_order_key.clone());
+        }
+    }
+}
+
+fn source_order_key(candidate: &Candidate) -> SourceOrderKey {
+    SourceOrderKey {
+        root_order: candidate.root_order,
+        path_order_key: candidate.path_order_key.clone(),
+    }
+}
+
+fn write_claim(
+    spool: &mut io::BufWriter<File>,
+    claim: &SourceClaim,
+    count: &mut u64,
+    bytes_written: &mut u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let encoded = serde_json::to_vec(claim)?;
+    let row_bytes = u64::try_from(encoded.len())
+        .map_err(|_| "source claim row exceeds its integer range")?
+        .checked_add(1)
+        .ok_or("source claim spool byte count overflow")?;
+    let next_bytes = bytes_written
+        .checked_add(row_bytes)
+        .ok_or("source claim spool byte count overflow")?;
+    if next_bytes > MAX_CLAIM_SPOOL_BYTES {
+        return Err("source claim spool exceeds its 512 MiB limit".into());
+    }
+    spool.write_all(&encoded)?;
+    spool.write_all(b"\n")?;
+    *count = count.checked_add(1).ok_or("source claim count overflow")?;
+    *bytes_written = next_bytes;
+    Ok(())
+}
+
+fn canonical_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    candidates.sort_by(|left, right| {
+        (left.root_order, &left.path_order_key, &left.canonical_path).cmp(&(
+            right.root_order,
+            &right.path_order_key,
+            &right.canonical_path,
+        ))
+    });
+    candidates.dedup_by(|left, right| left.canonical_path == right.canonical_path);
+    candidates
+}
+
+fn source_ranks(candidates: &HashMap<String, Vec<Candidate>>) -> HashMap<String, u64> {
+    let mut ordered = Vec::<(usize, String, String)>::new();
+    for (id, matches) in candidates {
+        let matches = canonical_candidates(matches.clone());
+        if let Some(candidate) = matches.first() {
+            ordered.push((
+                candidate.root_order,
+                candidate.path_order_key.clone(),
+                id.clone(),
+            ));
+        }
+    }
+    ordered.sort_by(|left, right| left.cmp(right));
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (_, _, id))| (id, rank as u64))
+        .collect()
+}
+
+fn framed_hmac(namespace_key: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(namespace_key)
+        .expect("HMAC accepts a 32-byte namespace key");
+    for field in fields {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field);
+    }
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn source_handle(namespace_key: &[u8], normalized_transcript_id: &str) -> Vec<u8> {
+    framed_hmac(
+        namespace_key,
+        &[SOURCE_HANDLE_DOMAIN, normalized_transcript_id.as_bytes()],
+    )
+}
+
+fn dedup_key_digest(namespace_key: &[u8], dedup_key: &[u8]) -> Vec<u8> {
+    framed_hmac(
+        namespace_key,
+        &[DEDUP_KEY_DOMAIN, PARSER_SEMANTICS.as_bytes(), dedup_key],
+    )
+}
+
+fn source_claim(
+    message: &UnifiedMessage,
+    namespace_key: &[u8],
+    subject_binding: &str,
+    ownership_source_handle: &[u8],
+    source_order_rank: u64,
+    source_ordinal: u64,
+    price_coverage_complete: bool,
+    timezone: Option<String>,
+) -> SourceClaim {
+    let key_digest = message
+        .dedup_key
+        .as_deref()
+        .map(|key| dedup_key_digest(namespace_key, key.as_bytes()));
+    source_claim_with_digest(
+        message,
+        subject_binding,
+        ownership_source_handle,
+        source_order_rank,
+        source_ordinal,
+        price_coverage_complete,
+        timezone,
+        key_digest,
+    )
+}
+
+fn source_claim_with_digest(
+    message: &UnifiedMessage,
+    subject_binding: &str,
+    ownership_source_handle: &[u8],
+    source_order_rank: u64,
+    source_ordinal: u64,
+    price_coverage_complete: bool,
+    timezone: Option<String>,
+    key_digest: Option<Vec<u8>>,
+) -> SourceClaim {
+    let date = valid_day(&message.date).then(|| message.date.to_string());
+    let cost_contribution = (message.cost.is_finite()
+        && (message.cost_source == CostSource::ProviderReported
+            || price_coverage_complete
+            || message.cost > 0.0))
+        .then_some(message.cost);
+    SourceClaim {
+        ownership_source_handle: ownership_source_handle.to_vec(),
+        subject_binding: subject_binding.to_string(),
+        source_order_rank,
+        source_ordinal,
+        key_present: message.dedup_key.is_some(),
+        key_digest,
+        model: tokscale_core::model_name_for_grouping(
+            &message.client,
+            &message.provider_id,
+            &message.model_id,
+        ),
+        model_id: message.model_id.to_string(),
+        provider_id: message.provider_id.to_string(),
+        client: message.client.to_string(),
+        timezone,
+        undated: date.is_none(),
+        date,
+        tokens: TokenBreakdown {
+            input: message.tokens.input,
+            output: message.tokens.output,
+            cache_read: message.tokens.cache_read,
+            cache_write: message.tokens.cache_write,
+            cache_write_1h: message.tokens.cache_write_1h,
+            reasoning: message.tokens.reasoning,
+        },
+        message_count: i64::from(message.message_count),
+        cost_contribution,
+        cost_source: message.cost_source,
+        price_coverage_complete,
+        service_tier: message.service_tier.as_ref().map(ToString::to_string),
+    }
+}
+
+fn merge_keyless_claim(
+    claims: &mut BTreeMap<KeylessClaimGroup, SourceClaim>,
+    incoming: SourceClaim,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let group = KeylessClaimGroup {
+        source_handle: incoming.ownership_source_handle.clone(),
+        subject_binding: incoming.subject_binding.clone(),
+        source_order_rank: incoming.source_order_rank,
+        model: incoming.model.clone(),
+        model_id: incoming.model_id.clone(),
+        provider_id: incoming.provider_id.clone(),
+        client: incoming.client.clone(),
+        timezone: incoming.timezone.clone(),
+        date: incoming.date.clone(),
+        cost_source: cost_source_key(incoming.cost_source).to_string(),
+        price_coverage_complete: incoming.price_coverage_complete,
+        cost_contribution_present: incoming.cost_contribution.is_some(),
+        service_tier: incoming.service_tier.clone(),
+    };
+    let Some(current) = claims.get_mut(&group) else {
+        claims.insert(group, incoming);
+        return Ok(());
+    };
+    current.source_ordinal = current.source_ordinal.min(incoming.source_ordinal);
+    current.tokens.input = current
+        .tokens
+        .input
+        .checked_add(incoming.tokens.input)
+        .ok_or("keyless input token sum overflow")?;
+    current.tokens.output = current
+        .tokens
+        .output
+        .checked_add(incoming.tokens.output)
+        .ok_or("keyless output token sum overflow")?;
+    current.tokens.cache_read = current
+        .tokens
+        .cache_read
+        .checked_add(incoming.tokens.cache_read)
+        .ok_or("keyless cache-read token sum overflow")?;
+    current.tokens.cache_write = current
+        .tokens
+        .cache_write
+        .checked_add(incoming.tokens.cache_write)
+        .ok_or("keyless cache-write token sum overflow")?;
+    current.tokens.cache_write_1h = current
+        .tokens
+        .cache_write_1h
+        .checked_add(incoming.tokens.cache_write_1h)
+        .ok_or("keyless cache-write-1h token sum overflow")?;
+    current.tokens.reasoning = current
+        .tokens
+        .reasoning
+        .checked_add(incoming.tokens.reasoning)
+        .ok_or("keyless reasoning token sum overflow")?;
+    current.message_count = current
+        .message_count
+        .checked_add(incoming.message_count)
+        .ok_or("keyless message count overflow")?;
+    current.cost_contribution = match (current.cost_contribution, incoming.cost_contribution) {
+        (Some(left), Some(right)) => {
+            let total = left + right;
+            if !total.is_finite() {
+                return Err("keyless cost sum overflow".into());
+            }
+            Some(total)
+        }
+        (None, None) => None,
+        _ => return Err("keyless cost coverage changed within an aggregate".into()),
+    };
+    Ok(())
+}
+
+fn cost_source_key(source: CostSource) -> &'static str {
+    match source {
+        CostSource::Unknown => "unknown",
+        CostSource::ProviderReported => "providerReported",
+        CostSource::Estimated => "estimated",
+    }
+}
+
+fn parse_codex_file(path: &Path) -> Vec<UnifiedMessage> {
+    #[cfg(test)]
+    PARSED_SOURCE_FILES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("parse counter lock poisoned")
+        .push(path.to_path_buf());
+    tokscale_core::sessions::codex::parse_codex_file(path)
+}
+
+fn validate_codex_jsonl(path: &Path) -> Result<(), JsonlValidationError> {
+    let file = fs::File::open(path).map_err(|_| JsonlValidationError::Io)?;
+    let mut reader = BufReader::new(file);
+    let mut record = Vec::with_capacity(8 * 1024);
+    let mut valid_records = 0_u64;
+
+    loop {
+        match read_bounded_jsonl_record(&mut reader, &mut record, MAX_JSONL_RECORD_BYTES)
+            .map_err(|_| JsonlValidationError::Io)?
+        {
+            BoundedRecordRead::Eof => break,
+            BoundedRecordRead::Oversized => {
+                return Err(JsonlValidationError::OversizedRecord);
+            }
+            BoundedRecordRead::Line => {
+                if record.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                if serde_json::from_slice::<serde::de::IgnoredAny>(&record).is_err() {
+                    return Err(JsonlValidationError::MalformedRecord);
+                }
+                valid_records += 1;
+            }
+        }
+    }
+
+    if valid_records == 0 {
+        return Err(JsonlValidationError::Empty);
+    }
+    Ok(())
+}
+
+fn read_bounded_jsonl_record<R: BufRead>(
+    reader: &mut R,
+    record: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedRecordRead> {
+    record.clear();
+    let mut consumed_any = false;
+
+    loop {
+        let (take, has_newline) = {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                return Ok(if consumed_any {
+                    BoundedRecordRead::Line
+                } else {
+                    BoundedRecordRead::Eof
+                });
+            }
+            let take = available
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(available.len(), |index| index + 1);
+            if record.len().saturating_add(take) > max_bytes {
+                return Ok(BoundedRecordRead::Oversized);
+            }
+            record.try_reserve(take).map_err(io::Error::other)?;
+            record.extend_from_slice(&available[..take]);
+            (take, available[take - 1] == b'\n')
+        };
+        reader.consume(take);
+        consumed_any = true;
+        if has_newline {
+            return Ok(BoundedRecordRead::Line);
+        }
+    }
+}
+
+fn load_config() -> serde_json::Value {
+    let path = tokscale_core::paths::get_config_dir().join("settings.json");
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn scanner_settings(config: &serde_json::Value) -> ScannerSettings {
+    config
+        .get("scanner")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+fn effective_source_timezone(timezone: &BucketTimezone) -> Option<String> {
+    timezone
+        .pinned_name()
+        .map(ToString::to_string)
+        .or_else(tokscale_core::bucket_tz::detect_local_iana_name)
+}
+
+fn codex_roots(
+    settings: &ScannerSettings,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Box<dyn std::error::Error>> {
+    let home = tokscale_core::paths::home_dir().ok_or("home directory unavailable")?;
+    let home = home.to_string_lossy().to_string();
+    let client = ClientId::Codex.data();
+    let codex_home = PathBuf::from(client.root.resolve_with_env_strategy(&home, true));
+    let mut roots = vec![PathBuf::from(
+        client.resolve_path_with_env_strategy(&home, true),
+    )];
+    roots.push(codex_home.join("archived_sessions"));
+    roots.extend(
+        tokscale_core::scanner::headless_roots_with_env_strategy(&home, true)
+            .into_iter()
+            .map(|root| root.join("codex")),
+    );
+    if let Some(extra) = settings.extra_scan_paths.get("codex") {
+        roots.extend(extra.iter().cloned());
+    }
+    if let Ok(extra_dirs) = std::env::var("TOKSCALE_EXTRA_DIRS") {
+        let enabled = HashSet::from([ClientId::Codex]);
+        roots.extend(
+            tokscale_core::scanner::parse_extra_dirs(&extra_dirs, &enabled)
+                .into_iter()
+                .map(|(_, path)| PathBuf::from(path)),
+        );
+    }
+    let mut canonical = Vec::new();
+    for root in &roots {
+        if let Ok(path) = fs::canonicalize(root) {
+            if !canonical.contains(&path) {
+                canonical.push(path);
+            }
+        }
+    }
+    Ok((roots, canonical))
+}
+
+fn discover_candidates(
+    scan_roots: &[PathBuf],
+    canonical_roots: &[PathBuf],
+    targets: &HashMap<String, Vec<String>>,
+) -> (HashMap<String, Vec<Candidate>>, bool) {
+    let mut candidates = HashMap::<String, Vec<Candidate>>::new();
+    let mut scan_failed = false;
+    for (root_order, root) in scan_roots.iter().enumerate() {
+        let Ok(canonical_root) = fs::canonicalize(root) else {
+            if root.exists() {
+                scan_failed = true;
+            }
+            continue;
+        };
+        if !canonical_roots.contains(&canonical_root) {
+            continue;
+        }
+        for entry in WalkDir::new(root).follow_links(false).max_open(16) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if error
+                        .io_error()
+                        .is_some_and(|io_error| io_error.kind() != std::io::ErrorKind::NotFound)
+                    {
+                        scan_failed = true;
+                    }
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+                continue;
+            }
+            let Some((id, compressed)) = rollout_uuid(entry.path()) else {
+                continue;
+            };
+            if !targets.contains_key(&id) {
+                continue;
+            }
+            let Ok(canonical_path) = fs::canonicalize(entry.path()) else {
+                scan_failed = true;
+                continue;
+            };
+            if !canonical_roots
+                .iter()
+                .any(|allowed| canonical_path.starts_with(allowed))
+            {
+                continue;
+            }
+            let path_order_key = canonical_path
+                .strip_prefix(&canonical_root)
+                .unwrap_or(&canonical_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            candidates.entry(id).or_default().push(Candidate {
+                canonical_path,
+                path_order_key,
+                compressed,
+                root_order,
+            });
+        }
+    }
+    (candidates, scan_failed)
+}
+
+fn rollout_uuid(path: &Path) -> Option<(String, bool)> {
+    let name = path.file_name()?.to_str()?;
+    let (base, compressed) = if let Some(base) = name.strip_suffix(".jsonl.zst") {
+        (base, true)
+    } else if let Some(base) = name.strip_suffix(".jsonl") {
+        (base, false)
+    } else {
+        return None;
+    };
+    let stem = base.strip_prefix("rollout-")?;
+    let timestamp = stem.get(..20)?;
+    if !timestamp
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b'-',
+            19 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    let id = normalize_uuid(stem.get(20..)?)?;
+    Some((id, compressed))
+}
+
+fn normalize_uuid(value: &str) -> Option<String> {
+    if value.len() != 36
+        || !value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+    {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
+fn valid_message(message: &UnifiedMessage, target_id: &str) -> bool {
+    if message.client != "codex" && message.client != "openclaw" {
+        return false;
+    }
+    let id = message.session_id.as_str();
+    let Some((parsed_id, _)) = rollout_uuid(Path::new(&format!("{id}.jsonl"))) else {
+        return false;
+    };
+    parsed_id == target_id
+}
+
+fn fingerprint(metadata: &fs::Metadata) -> Fingerprint {
+    Fingerprint {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    }
+}
+
+fn metadata_fingerprint(metadata: &fs::Metadata) -> Option<String> {
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{}:{modified}", metadata.len()))
+}
+
+fn add_message(
+    aggregates: &mut HashMap<GroupKey, Aggregate>,
+    message: &UnifiedMessage,
+    date: Option<String>,
+) {
+    let key = GroupKey {
+        session_id: message.session_id.to_string(),
+        model: tokscale_core::model_name_for_grouping(
+            &message.client,
+            &message.provider_id,
+            &message.model_id,
+        ),
+        date,
+    };
+    let entry = aggregates.entry(key).or_default();
+    add_token_category(
+        &mut entry.input,
+        message.tokens.input,
+        &mut entry.token_overflowed,
+    );
+    add_token_category(
+        &mut entry.output,
+        message.tokens.output,
+        &mut entry.token_overflowed,
+    );
+    add_token_category(
+        &mut entry.cache_read,
+        message.tokens.cache_read,
+        &mut entry.token_overflowed,
+    );
+    add_token_category(
+        &mut entry.cache_write,
+        message.tokens.cache_write,
+        &mut entry.token_overflowed,
+    );
+    add_token_category(
+        &mut entry.reasoning,
+        message.tokens.reasoning,
+        &mut entry.token_overflowed,
+    );
+    entry.message_count = entry
+        .message_count
+        .saturating_add(message.message_count.max(0) as i64);
+    if entry.first_client.is_empty() {
+        entry.first_client = message.client.to_string();
+    }
+    entry.provider_ids.insert(message.provider_id.to_string());
+    if message.cost.is_finite() && message.cost >= 0.0 {
+        entry.cost += message.cost;
+    }
+}
+
+fn add_token_category(total: &mut i64, amount: i64, overflowed: &mut bool) {
+    match total.checked_add(amount.max(0)) {
+        Some(sum) => *total = sum,
+        None => {
+            *total = i64::MAX;
+            *overflowed = true;
+        }
+    }
+}
+
+fn checked_total(
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
+) -> Option<i64> {
+    [input, output, cache_read, cache_write, reasoning]
+        .into_iter()
+        .try_fold(0_i64, i64::checked_add)
+}
+
+fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = aggregates
+        .into_iter()
+        .map(|(key, value)| {
+            let total = if value.token_overflowed {
+                None
+            } else {
+                checked_total(
+                    value.input,
+                    value.output,
+                    value.cache_read,
+                    value.cache_write,
+                    value.reasoning,
+                )
+            };
+            let mut providers: Vec<String> = value.provider_ids.into_iter().collect();
+            providers.sort_unstable();
+            Entry {
+                session_id: key.session_id,
+                model: key.model,
+                input: value.input,
+                output: value.output,
+                cache_read: value.cache_read,
+                cache_write: value.cache_write,
+                reasoning: value.reasoning,
+                message_count: value.message_count,
+                provider: providers.join(", "),
+                client: value.first_client,
+                total,
+                date: key.date,
+                cost: value.cost,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        (&a.session_id, &a.model, &a.date, &a.provider).cmp(&(
+            &b.session_id,
+            &b.model,
+            &b.date,
+            &b.provider,
+        ))
+    });
+    entries
+}
+
+fn valid_day(value: &str) -> bool {
+    value.len() == 10
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Aggregate, Entry, GroupKey, PARSED_SOURCE_FILES, Request, SourceClaim, Target,
+        add_token_category, checked_total, finish, merge_keyless_claim, open_claim_spool,
+        read_sources, read_sources_with_spool, rollout_uuid,
+    };
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const ID: &str = "00000000-0000-7000-8000-000000000001";
+
+    #[test]
+    fn ownership_request_returns_a_versioned_empty_claim_stream() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "claimStreamVersion": 1,
+            "namespaceKey": vec![0; 32],
+            "targets": []
+        }))
+        .expect("decode ownership request");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let response = runtime
+            .block_on(read_sources(request))
+            .expect("read empty ownership inventory");
+        let wire = serde_json::to_value(response).expect("serialize ownership response");
+        assert_eq!(wire["claimStreamVersion"], 1);
+        assert_eq!(wire["claimCount"], 0);
+        assert_eq!(wire["claimBytes"], 0);
+        assert!(wire.get("claims").is_none());
+    }
+
+    #[test]
+    fn ownership_digests_match_the_host_framing_vectors() {
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        assert_eq!(
+            hex(&super::source_handle(
+                &namespace_key,
+                "550e8400-e29b-41d4-a716-446655440000"
+            )),
+            "d9fda0aa46ff692159914b821a2dc895750813315fdd1fc27c19570310fda366"
+        );
+        assert_eq!(
+            hex(&super::dedup_key_digest(&namespace_key, b"dedup-key\0\xff")),
+            "f64edea832ee5f19ff0c98fe3dd7a8249479ceba2df594d599a3727e5e01a989"
+        );
+        assert_eq!(
+            hex(&super::dedup_key_digest(&namespace_key, b"")),
+            "012b0d0c3cfd45fc88ec08096e01d1e86ff8a2388cd7fae2d3c393e678fc7927"
+        );
+    }
+
+    #[test]
+    fn ownership_claim_read_preserves_source_order_and_all_bindings() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("UTC").as_os_str());
+        fs::write(
+            config.join("settings.json"),
+            r#"{"scanner":{"bucketTimezone":"UTC"}}"#,
+        )
+        .expect("write isolated Tokscale settings");
+
+        let path = write_rollout(
+            &sessions,
+            ID,
+            "10-00-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"originator\":\"codex_vscode\",\"cli_version\":\"0.153.0\",\"source\":\"vscode\",\"model_provider\":\"openai\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-1\"}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"gpt-4o-mini\"}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:02Z\",\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"00000000-0000-7000-8000-000000000001\",\"turn_id\":\"turn-1\",\"response_id\":\"resp-1\",\"usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":3,\"reasoning_output_tokens\":0,\"total_tokens\":15}}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:02.005Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":3,\"reasoning_output_tokens\":0,\"total_tokens\":15},\"last_token_usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":3,\"reasoning_output_tokens\":0,\"total_tokens\":15}}}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-2\"}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:03Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-2\",\"model\":\"gpt-4o-mini\"}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:04Z\",\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"00000000-0000-7000-8000-000000000001\",\"turn_id\":\"turn-2\",\"response_id\":\"resp-2\",\"usage\":{\"input_tokens\":5,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0,\"total_tokens\":6}}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:04.005Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":17,\"cached_input_tokens\":0,\"output_tokens\":4,\"reasoning_output_tokens\":0,\"total_tokens\":21},\"last_token_usage\":{\"input_tokens\":5,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0,\"total_tokens\":6}}}}\n",
+            ),
+        );
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        let metadata_request = Request {
+            metadata_only: true,
+            claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+            namespace_key: namespace_key.clone(),
+            claim_output_path: None,
+            targets: vec![target("source-0", ID)],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clear();
+        let metadata = runtime
+            .block_on(read_sources(metadata_request))
+            .expect("read source order metadata");
+        let source_key = metadata.targets["source-0"]
+            .source_order_key
+            .as_ref()
+            .expect("ready source has a local ordering key");
+        assert_eq!(source_key.root_order, 0);
+        assert_eq!(
+            source_key.path_order_key,
+            "2026/03/08/rollout-2026-03-08T10-00-00-00000000-0000-7000-8000-000000000001.jsonl"
+        );
+        assert!(
+            PARSED_SOURCE_FILES
+                .get_or_init(Default::default)
+                .lock()
+                .expect("parse counter lock poisoned")
+                .is_empty(),
+            "ordering metadata does not parse source files"
+        );
+
+        let spool_path = root.path.join("claims.ndjson");
+        let spool = open_claim_spool(&spool_path).expect("create protected claim spool");
+        let mut source_target = target("source-0", ID);
+        source_target.subject_bindings = vec!["binding-a".into(), "binding-b".into()];
+        source_target.ownership_source_handle = super::source_handle(&namespace_key, ID);
+        source_target.source_order_rank = Some(7);
+        let claim_request = Request {
+            metadata_only: false,
+            claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+            namespace_key,
+            claim_output_path: Some(spool_path.clone()),
+            targets: vec![source_target],
+        };
+        let claims = runtime
+            .block_on(read_sources_with_spool(claim_request, Some(spool)))
+            .expect("read source claims");
+        assert_eq!(
+            claims.targets["source-0"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(claims.targets["source-0"].source_order_rank, Some(7));
+        assert_eq!(claims.claim_count, Some(4));
+        assert!(claims.claim_bytes.unwrap_or_default() > 0);
+        let spool_rows: Vec<SourceClaim> = fs::read_to_string(&spool_path)
+            .expect("read private claim spool")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("decode claim row"))
+            .collect();
+        assert_eq!(spool_rows.len(), 4);
+        for binding in ["binding-a", "binding-b"] {
+            let rows = spool_rows
+                .iter()
+                .filter(|claim| claim.subject_binding == binding)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|claim| claim.source_order_rank == 7));
+            assert!(
+                rows.iter()
+                    .all(|claim| claim.timezone.as_deref() == Some("UTC"))
+            );
+            assert!(rows.iter().all(|claim| claim.key_present));
+            assert!(
+                rows.iter()
+                    .all(|claim| claim.key_digest.as_ref().is_some_and(|key| key.len() == 32))
+            );
+            assert_eq!(rows.iter().map(|claim| claim.tokens.input).sum::<i64>(), 17);
+        }
+        let parsed_files = PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clone();
+        assert_eq!(parsed_files, vec![path.clone()]);
+
+        let appended_record = concat!(
+            "{\"timestamp\":\"2026-03-08T10:00:05Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-3\"}}\n",
+            "{\"timestamp\":\"2026-03-08T10:00:05Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-3\",\"model\":\"gpt-4o-mini\"}}\n",
+            "{\"timestamp\":\"2026-03-08T10:00:06Z\",\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"00000000-0000-7000-8000-000000000001\",\"turn_id\":\"turn-3\",\"response_id\":\"resp-3\",\"usage\":{\"input_tokens\":8,\"cached_input_tokens\":0,\"output_tokens\":2,\"reasoning_output_tokens\":0,\"total_tokens\":10}}}\n",
+            "{\"timestamp\":\"2026-03-08T10:00:06.005Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":25,\"cached_input_tokens\":0,\"output_tokens\":6,\"reasoning_output_tokens\":0,\"total_tokens\":31},\"last_token_usage\":{\"input_tokens\":8,\"cached_input_tokens\":0,\"output_tokens\":2,\"reasoning_output_tokens\":0,\"total_tokens\":10}}}}\n",
+        );
+        let mut rollout = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open rollout to append a real usage turn");
+        rollout
+            .write_all(appended_record.as_bytes())
+            .expect("append a real usage turn");
+        rollout.sync_all().expect("flush appended usage turn");
+
+        let updated_metadata = runtime
+            .block_on(read_sources(Request {
+                metadata_only: true,
+                claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+                namespace_key: (0_u8..32).collect(),
+                claim_output_path: None,
+                targets: vec![target("source-0", ID)],
+            }))
+            .expect("refresh metadata for appended transcript");
+        assert_ne!(
+            metadata.targets["source-0"].fingerprint,
+            updated_metadata.targets["source-0"].fingerprint,
+            "appending a usage turn changes the source fingerprint"
+        );
+        assert_eq!(
+            updated_metadata.targets["source-0"].ownership_source_handle,
+            Some(super::source_handle(&(0_u8..32).collect::<Vec<_>>(), ID)),
+            "the same transcript ID retains its opaque source handle after append"
+        );
+        PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clear();
+        let appended_spool_path = root.path.join("claims-appended.ndjson");
+        let appended_spool =
+            open_claim_spool(&appended_spool_path).expect("create appended claim spool");
+        let mut appended_target = target("source-0", ID);
+        appended_target.subject_bindings = vec!["binding-a".into(), "binding-b".into()];
+        appended_target.ownership_source_handle =
+            super::source_handle(&(0_u8..32).collect::<Vec<_>>(), ID);
+        appended_target.source_order_rank = Some(7);
+        let appended_claims = runtime
+            .block_on(read_sources_with_spool(
+                Request {
+                    metadata_only: false,
+                    claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+                    namespace_key: (0_u8..32).collect(),
+                    claim_output_path: Some(appended_spool_path.clone()),
+                    targets: vec![appended_target],
+                },
+                Some(appended_spool),
+            ))
+            .expect("read claims from appended transcript");
+        assert_eq!(appended_claims.claim_count, Some(6));
+        assert_eq!(
+            appended_claims.targets["source-0"].ownership_source_handle,
+            Some(super::source_handle(&(0_u8..32).collect::<Vec<_>>(), ID))
+        );
+        let appended_rows: Vec<SourceClaim> = fs::read_to_string(&appended_spool_path)
+            .expect("read appended private claim spool")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("decode appended claim row"))
+            .collect();
+        for binding in ["binding-a", "binding-b"] {
+            let rows = appended_rows
+                .iter()
+                .filter(|claim| claim.subject_binding == binding)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 3, "appended usage is retained for {binding}");
+            assert!(rows.iter().any(|claim| claim.tokens.input == 8));
+        }
+        let appended_parse_count = PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clone();
+        assert_eq!(appended_parse_count, vec![path]);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&spool_path)
+                .expect("stat claim spool")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "claim spool must be owner-only"
+        );
+        let _ = env;
+    }
+
+    #[test]
+    fn ownership_claims_include_local_timezone_when_bucket_timezone_is_unpinned() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("America/Los_Angeles").as_os_str());
+        fs::write(config.join("settings.json"), r#"{"scanner":{}}"#)
+            .expect("write unpinned Tokscale settings");
+
+        write_rollout(
+            &sessions,
+            ID,
+            "07-30-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T07:30:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"originator\":\"codex_vscode\",\"cli_version\":\"0.153.0\",\"source\":\"vscode\",\"model_provider\":\"openai\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T07:30:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-1\"}}\n",
+                "{\"timestamp\":\"2026-03-08T07:30:01Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"gpt-4o-mini\"}}\n",
+                "{\"timestamp\":\"2026-03-08T07:30:02Z\",\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"00000000-0000-7000-8000-000000000001\",\"turn_id\":\"turn-1\",\"response_id\":\"resp-1\",\"usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":3,\"reasoning_output_tokens\":0,\"total_tokens\":15}}}\n",
+                "{\"timestamp\":\"2026-03-08T07:30:02.005Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":3,\"reasoning_output_tokens\":0,\"total_tokens\":15},\"last_token_usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":3,\"reasoning_output_tokens\":0,\"total_tokens\":15}}}}\n"
+            ),
+        );
+
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        let spool_path = root.path.join("claims.ndjson");
+        let spool = open_claim_spool(&spool_path).expect("create protected claim spool");
+        let mut source_target = target("source-0", ID);
+        source_target.subject_bindings = vec!["binding-a".into()];
+        source_target.ownership_source_handle = super::source_handle(&namespace_key, ID);
+        source_target.source_order_rank = Some(0);
+        let request = Request {
+            metadata_only: false,
+            claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+            namespace_key,
+            claim_output_path: Some(spool_path.clone()),
+            targets: vec![source_target],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let response = runtime
+            .block_on(read_sources_with_spool(request, Some(spool)))
+            .expect("read local-calendar source claims");
+        assert_eq!(
+            response.targets["source-0"].status,
+            super::TargetStatus::Ready
+        );
+        let claim: SourceClaim = fs::read_to_string(&spool_path)
+            .expect("read private claim spool")
+            .lines()
+            .next()
+            .map(|line| serde_json::from_str(line).expect("decode claim row"))
+            .expect("one source claim");
+        assert_eq!(claim.date.as_deref(), Some("2026-03-07"));
+        assert_eq!(claim.timezone.as_deref(), Some("America/Los_Angeles"));
+        let _ = env;
+    }
+
+    #[test]
+    fn keyless_claims_merge_checked_tokens_cost_and_message_count() {
+        let mut groups = BTreeMap::new();
+        let claim = |ordinal, input, cost| SourceClaim {
+            ownership_source_handle: vec![7; 32],
+            subject_binding: "binding-a".into(),
+            source_order_rank: 4,
+            source_ordinal: ordinal,
+            key_present: false,
+            key_digest: None,
+            model: "gpt-4o".into(),
+            model_id: "gpt-4o".into(),
+            provider_id: "openai".into(),
+            client: "codex".into(),
+            timezone: Some("UTC".into()),
+            date: Some("2026-03-08".into()),
+            undated: false,
+            tokens: super::TokenBreakdown {
+                input,
+                output: input / 10,
+                cache_read: 0,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+            },
+            message_count: 1,
+            cost_contribution: Some(cost),
+            cost_source: super::CostSource::Estimated,
+            price_coverage_complete: true,
+            service_tier: None,
+        };
+        merge_keyless_claim(&mut groups, claim(5, 20, 0.0002)).expect("merge first keyless row");
+        merge_keyless_claim(&mut groups, claim(8, 30, 0.0003)).expect("merge second keyless row");
+        assert_eq!(groups.len(), 1);
+        let aggregate = groups.values().next().expect("keyless aggregate");
+        assert_eq!(aggregate.source_ordinal, 5);
+        assert_eq!(aggregate.tokens.input, 50);
+        assert_eq!(aggregate.tokens.output, 5);
+        assert_eq!(aggregate.message_count, 2);
+        assert_eq!(aggregate.cost_contribution, Some(0.0005));
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn rollout_filename_extracts_uuid_from_codex_timestamp() {
+        assert_eq!(
+            rollout_uuid(Path::new(&format!(
+                "rollout-2026-12-16T12-00-00-{ID}.jsonl"
+            ))),
+            Some((ID.to_string(), false))
+        );
+    }
+
+    #[test]
+    fn rollout_filename_marks_compressed_files_as_unsupported_input() {
+        assert_eq!(
+            rollout_uuid(Path::new(&format!(
+                "rollout-2026-12-16T12-00-00-{ID}.jsonl.zst"
+            ))),
+            Some((ID.to_string(), true))
+        );
+    }
+
+    #[test]
+    fn rollout_filename_rejects_non_codex_and_malformed_names() {
+        assert_eq!(
+            rollout_uuid(Path::new(&format!("session-{ID}.jsonl"))),
+            None
+        );
+        assert_eq!(
+            rollout_uuid(Path::new(&format!(
+                "rollout-2026-12-16T12-00-00X{ID}.jsonl"
+            ))),
+            None
+        );
+        assert_eq!(
+            rollout_uuid(Path::new("rollout-2026-12-16T12-00-00-not-a-uuid.jsonl")),
+            None
+        );
+    }
+
+    #[test]
+    fn token_total_uses_additive_categories_and_omits_overflow() {
+        assert_eq!(checked_total(1_200, 370, 50, 0, 0), Some(1_620));
+        assert_eq!(checked_total(i64::MAX, 1, 0, 0, 0), None);
+
+        let mut aggregate = Aggregate::default();
+        add_token_category(
+            &mut aggregate.input,
+            i64::MAX,
+            &mut aggregate.token_overflowed,
+        );
+        add_token_category(&mut aggregate.input, 1, &mut aggregate.token_overflowed);
+        let mut aggregates = HashMap::new();
+        aggregates.insert(
+            GroupKey {
+                session_id: "synthetic-session".to_string(),
+                model: "synthetic-model".to_string(),
+                date: None,
+            },
+            aggregate,
+        );
+        let rows = finish(aggregates);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input, i64::MAX);
+        assert_eq!(rows[0].total, None);
+    }
+
+    #[test]
+    fn combined_reader_matches_pinned_tokscale_lifetime_and_source_days() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("UTC").as_os_str());
+
+        let openai_id = "00000000-0000-7000-8000-000000000001";
+        let azure_id = "00000000-0000-7000-8000-000000000002";
+        let fork_id = "22222222-2222-7222-8222-222222222222";
+        let epoch_id = "00000000-0000-7000-8000-000000000004";
+        let unrelated_id = "00000000-0000-7000-8000-000000000005";
+        let empty_id = "00000000-0000-7000-8000-000000000007";
+        let malformed_id = "00000000-0000-7000-8000-000000000008";
+        write_rollout(
+            &sessions,
+            openai_id,
+            "06-55-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T06:55:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"source\":\"exec\",\"originator\":\"codex_exec\",\"model_provider\":\"openai\"}}\n",
+                "{\"timestamp\":\"2026-03-08T06:55:01Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":120,\"cached_input_tokens\":20,\"output_tokens\":30}}\n",
+                "{\"timestamp\":\"2026-03-08T07:10:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o\",\"usage\":{\"input_tokens\":60,\"output_tokens\":10}}\n",
+                "{\"timestamp\":\"2026-03-09T03:30:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o\",\"usage\":{\"input_tokens\":40,\"output_tokens\":15}}\n",
+                "{\"timestamp\":\"2026-03-09T05:30:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o\",\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}\n",
+            ),
+        );
+        write_rollout(
+            &sessions,
+            azure_id,
+            "14-00-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T14:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000002\",\"source\":\"exec\",\"originator\":\"codex_exec\",\"model_provider\":\"azure\"}}\n",
+                "{\"timestamp\":\"2026-03-08T14:00:01Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40}}\n",
+            ),
+        );
+        write_rollout(
+            &sessions,
+            fork_id,
+            "15-00-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T15:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"22222222-2222-7222-8222-222222222222\",\"forked_from_id\":\"11111111-1111-7111-8111-111111111111\",\"source\":\"vscode\",\"thread_source\":\"user\",\"model_provider\":\"openai\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T15:00:00.001Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"11111111-1111-7111-8111-111111111111\",\"source\":\"vscode\",\"thread_source\":\"user\",\"model_provider\":\"openai\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T15:00:00.100Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"11111111-3333-7333-8333-333333333333\",\"model\":\"gpt-4o-mini\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T15:00:00.200Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":400,\"output_tokens\":100,\"total_tokens\":1100},\"last_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":400,\"output_tokens\":100,\"total_tokens\":1100}}}}\n",
+                "{\"timestamp\":\"2026-03-08T15:00:30.100Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"22222222-2222-7444-8444-444444444444\",\"model\":\"gpt-4o-mini\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T15:00:30.200Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"22222222-2222-7222-8222-222222222222\",\"forked_from_id\":\"11111111-1111-7111-8111-111111111111\",\"source\":\"vscode\",\"thread_source\":\"user\",\"model_provider\":\"openai\",\"cwd\":\"/repo\"}}\n",
+                "{\"timestamp\":\"2026-03-08T15:00:31.100Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1250,\"cached_input_tokens\":450,\"output_tokens\":120,\"total_tokens\":1370},\"last_token_usage\":{\"input_tokens\":250,\"cached_input_tokens\":50,\"output_tokens\":20,\"total_tokens\":270}}}}\n",
+            ),
+        );
+        write_rollout(
+            &sessions,
+            epoch_id,
+            "16-00-00",
+            "{\"timestamp\":\"1970-01-01T00:00:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":17,\"output_tokens\":2}}\n",
+        );
+        let unrelated_path = write_rollout(
+            &sessions,
+            unrelated_id,
+            "17-00-00",
+            &format!(
+                "{{\"timestamp\":\"2026-03-08T17:00:00Z\",\"type\":\"not_usage\",\"payload\":\"{}\"}}\n",
+                "x".repeat(1_000_000)
+            ),
+        );
+        write_rollout(&sessions, empty_id, "18-00-00", "");
+        write_rollout(
+            &sessions,
+            malformed_id,
+            "19-00-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T19:00:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o\",\"usage\":{\"input_tokens\":88,\"output_tokens\":10}}\n",
+                "malformed\n",
+            ),
+        );
+        fs::write(
+            config.join("settings.json"),
+            r#"{"scanner":{"bucketTimezone":"America/New_York"}}"#,
+        )
+        .expect("write isolated Tokscale settings");
+        fs::write(
+            config.join("custom-pricing.json"),
+            r#"{"models":{"gpt-4o-mini":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":20,"cache_read_input_token_cost_per_million_tokens":3},"gpt-4o":{"input_cost_per_million_tokens":5,"output_cost_per_million_tokens":15}},"provider_overrides":[{"provider_id":"azure","model_id":"gpt-4o","pricing":{"input_cost_per_million_tokens":30,"output_cost_per_million_tokens":60}}]}"#,
+        )
+        .expect("write isolated pricing");
+
+        PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clear();
+        let request = Request {
+            metadata_only: false,
+            claim_stream_version: None,
+            namespace_key: Vec::new(),
+            claim_output_path: None,
+            targets: vec![
+                target("openai-target", openai_id),
+                target("openai-alias", openai_id),
+                target("azure-target", azure_id),
+                target("fork-target", fork_id),
+                target("epoch-target", epoch_id),
+                target("empty-target", empty_id),
+                target("malformed-target", malformed_id),
+                target("missing-target", "00000000-0000-7000-8000-000000000006"),
+                target("unsupported-target", "custom-source-session"),
+            ],
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let actual = runtime
+            .block_on(read_sources(request))
+            .expect("read selected Codex sources");
+
+        assert_eq!(
+            actual.targets["openai-target"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            actual.targets["openai-alias"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            actual.targets["azure-target"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            actual.targets["fork-target"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            actual.targets["epoch-target"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            actual.targets["empty-target"].status,
+            super::TargetStatus::ReadFailed,
+            "empty output is inconclusive rather than a zero-usage result"
+        );
+        assert_eq!(
+            actual.targets["malformed-target"].status,
+            super::TargetStatus::ReadFailed,
+            "malformed trailing records cannot expose partial usage"
+        );
+        assert_eq!(
+            actual.targets["missing-target"].status,
+            super::TargetStatus::Missing
+        );
+        assert_eq!(
+            actual.targets["unsupported-target"].status,
+            super::TargetStatus::Unsupported
+        );
+
+        let parsed_files = PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clone();
+        assert_eq!(
+            parsed_files.len(),
+            4,
+            "each selected local file parses once"
+        );
+        assert_eq!(
+            parsed_files.iter().collect::<BTreeSet<_>>().len(),
+            4,
+            "duplicate Host targets for one transcript share one parse"
+        );
+        assert!(
+            parsed_files.iter().all(|path| path != &unrelated_path),
+            "unrelated transcript was not parsed"
+        );
+        assert!(
+            actual.lifetime.iter().any(|entry| {
+                entry.session_id.ends_with(&format!("-{fork_id}"))
+                    && entry.input == 200
+                    && entry.cache_read == 50
+                    && entry.output == 20
+                    && entry.total == Some(270)
+            }),
+            "forked rollout contributes only its own usage delta and normalized total"
+        );
+
+        let scanner_settings = super::scanner_settings(&super::load_config());
+        for day in [
+            None,
+            Some("2026-03-08"),
+            Some("2026-03-09"),
+            Some("1970-01-01"),
+        ] {
+            let mut options = tokscale_core::ReportOptions {
+                home_dir: Some(home.to_string_lossy().into_owned()),
+                use_env_roots: true,
+                clients: Some(vec!["codex".to_string()]),
+                group_by: tokscale_core::GroupBy::Session,
+                scanner_settings: scanner_settings.clone(),
+                ..Default::default()
+            };
+            if let Some(day) = day {
+                options.since = Some(day.to_string());
+                options.until = Some(day.to_string());
+            }
+            let expected = runtime
+                .block_on(tokscale_core::get_model_report_v2(options))
+                .expect("build pinned Tokscale oracle report");
+            let mut expected_rows = expected
+                .report
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let session_id = entry.session_id?;
+                    is_selected_rollout(&session_id, &[openai_id, azure_id, fork_id, epoch_id])
+                        .then(|| {
+                            entry_snapshot(
+                                session_id,
+                                entry.model,
+                                entry.input,
+                                entry.output,
+                                entry.cache_read,
+                                entry.cache_write,
+                                entry.reasoning,
+                                entry.message_count.into(),
+                                entry.provider,
+                                entry.client,
+                                day.map(str::to_string),
+                                entry
+                                    .input
+                                    .checked_add(entry.output)
+                                    .and_then(|total| total.checked_add(entry.cache_read))
+                                    .and_then(|total| total.checked_add(entry.cache_write))
+                                    .and_then(|total| total.checked_add(entry.reasoning)),
+                                entry.cost,
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+            expected_rows.sort_by(|left, right| {
+                (&left.session_id, &left.model, &left.date, &left.provider).cmp(&(
+                    &right.session_id,
+                    &right.model,
+                    &right.date,
+                    &right.provider,
+                ))
+            });
+            let actual_rows = if let Some(day) = day {
+                actual
+                    .daily
+                    .iter()
+                    .filter(|entry| entry.date.as_deref() == Some(day))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                actual.lifetime.clone()
+            };
+            assert_eq!(
+                snapshots(actual_rows),
+                expected_rows,
+                "combined reader output must match Tokscale for date filter {day:?}"
+            );
+        }
+
+        let _ = env;
+    }
+
+    #[test]
+    fn large_codex_files_stream_with_record_limit_and_preserve_metadata_fingerprints() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("UTC").as_os_str());
+        fs::write(
+            config.join("settings.json"),
+            r#"{"scanner":{"bucketTimezone":"UTC"}}"#,
+        )
+        .expect("write isolated Tokscale settings");
+
+        let large_id = "00000000-0000-7000-8000-000000000009";
+        let oversized_id = "00000000-0000-7000-8000-000000000010";
+        let malformed_id = "00000000-0000-7000-8000-000000000011";
+        let large_path = write_large_rollout(&sessions, large_id, "20-00-00");
+        let oversized_path = write_oversized_rollout(&sessions, oversized_id, "21-00-00");
+        write_rollout(
+            &sessions,
+            malformed_id,
+            "22-00-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T22:00:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":99,\"output_tokens\":4}}\n",
+                "{invalid-json}\n",
+            ),
+        );
+        assert!(
+            fs::metadata(&large_path).expect("stat large rollout").len() > 16 * 1024 * 1024,
+            "large fixture exceeds the former whole-file cap"
+        );
+        assert!(
+            fs::metadata(&oversized_path)
+                .expect("stat oversized-record rollout")
+                .len()
+                > 16 * 1024 * 1024,
+            "oversized-record fixture exceeds the former whole-file cap"
+        );
+
+        PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clear();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+
+        let metadata_request = Request {
+            metadata_only: true,
+            claim_stream_version: None,
+            namespace_key: Vec::new(),
+            claim_output_path: None,
+            targets: vec![
+                target("large-target", large_id),
+                target("oversized-target", oversized_id),
+            ],
+        };
+        let metadata = runtime
+            .block_on(read_sources(metadata_request))
+            .expect("read large source metadata");
+        assert_eq!(
+            metadata.targets["large-target"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            metadata.targets["oversized-target"].status,
+            super::TargetStatus::Ready,
+            "metadata discovery fingerprints the source without applying the parse record limit"
+        );
+        assert!(metadata.targets["large-target"].fingerprint.is_some());
+        assert!(metadata.targets["oversized-target"].fingerprint.is_some());
+        assert!(
+            PARSED_SOURCE_FILES
+                .get_or_init(Default::default)
+                .lock()
+                .expect("parse counter lock poisoned")
+                .is_empty(),
+            "metadata discovery does not parse large source files"
+        );
+
+        let report_request = Request {
+            metadata_only: false,
+            claim_stream_version: None,
+            namespace_key: Vec::new(),
+            claim_output_path: None,
+            targets: vec![
+                target("large-target", large_id),
+                target("oversized-target", oversized_id),
+                target("malformed-target", malformed_id),
+            ],
+        };
+        let report = runtime
+            .block_on(read_sources(report_request))
+            .expect("read bounded large sources");
+        assert_eq!(
+            report.targets["large-target"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            report.targets["oversized-target"].status,
+            super::TargetStatus::Unsupported,
+            "a record above the upstream parser limit is rejected before partial usage can be returned"
+        );
+        assert_eq!(
+            report.targets["malformed-target"].status,
+            super::TargetStatus::ReadFailed,
+            "invalid JSON after valid usage is retryable"
+        );
+        assert!(report.lifetime.iter().any(|entry| {
+            entry.session_id.ends_with(&format!("-{large_id}"))
+                && entry.input == 7
+                && entry.output == 1
+        }));
+        assert!(report.lifetime.iter().all(|entry| {
+            !entry.session_id.ends_with(&format!("-{oversized_id}"))
+                && !entry.session_id.ends_with(&format!("-{malformed_id}"))
+        }));
+        let parsed_files = PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clone();
+        assert_eq!(parsed_files, vec![large_path]);
+
+        let _ = env;
+    }
+
+    #[test]
+    fn metadata_only_fingerprint_tracks_codex_file_changes_without_parsing() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("UTC").as_os_str());
+        fs::write(
+            config.join("settings.json"),
+            r#"{"scanner":{"bucketTimezone":"UTC"}}"#,
+        )
+        .expect("write isolated Tokscale settings");
+
+        let path = write_rollout(
+            &sessions,
+            ID,
+            "10-00-00",
+            concat!(
+                "{\"timestamp\":\"2026-03-08T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"source\":\"exec\",\"originator\":\"codex_exec\",\"model_provider\":\"openai\"}}\n",
+                "{\"timestamp\":\"2026-03-08T10:00:01Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}\n",
+            ),
+        );
+        let metadata_request = format!(
+            r#"{{"metadataOnly":true,"targets":[{{"key":"active","transcriptId":"{ID}"}}]}}"#
+        );
+        PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clear();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+
+        let first_request: Request =
+            serde_json::from_str(&metadata_request).expect("decode metadata request");
+        let first = runtime
+            .block_on(read_sources(first_request))
+            .expect("read source metadata");
+        assert_eq!(first.targets["active"].status, super::TargetStatus::Ready);
+        assert!(
+            PARSED_SOURCE_FILES
+                .get_or_init(Default::default)
+                .lock()
+                .expect("parse counter lock poisoned")
+                .is_empty(),
+            "metadata checks do not read or parse Codex JSONL"
+        );
+        let first_json = serde_json::to_value(&first).expect("serialize metadata response");
+        let first_fingerprint = first_json["targets"]["active"]["fingerprint"]
+            .as_str()
+            .expect("ready target includes a fingerprint");
+        assert!(!first_fingerprint.is_empty());
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open Codex source")
+            .write_all(b"{\"type\":\"metadata-fingerprint-change\"}\n")
+            .expect("append Codex source change");
+        let second_request: Request =
+            serde_json::from_str(&metadata_request).expect("decode metadata request");
+        let second = runtime
+            .block_on(read_sources(second_request))
+            .expect("read changed source metadata");
+        let second_json =
+            serde_json::to_value(&second).expect("serialize changed metadata response");
+        let second_fingerprint = second_json["targets"]["active"]["fingerprint"]
+            .as_str()
+            .expect("changed target includes a fingerprint");
+        assert_ne!(
+            first_fingerprint, second_fingerprint,
+            "file-only changes update the source fingerprint"
+        );
+        assert!(
+            PARSED_SOURCE_FILES
+                .get_or_init(Default::default)
+                .lock()
+                .expect("parse counter lock poisoned")
+                .is_empty(),
+            "metadata fingerprint changes still do not parse Codex JSONL"
+        );
+
+        let _ = env;
+    }
+
+    fn target(key: &str, transcript_id: &str) -> Target {
+        Target {
+            key: key.to_string(),
+            transcript_id: transcript_id.to_string(),
+            subject_bindings: Vec::new(),
+            ownership_source_handle: Vec::new(),
+            source_order_rank: None,
+        }
+    }
+
+    fn write_rollout(sessions: &Path, id: &str, time: &str, contents: &str) -> PathBuf {
+        let path = sessions.join(format!("rollout-2026-03-08T{time}-{id}.jsonl"));
+        fs::write(&path, contents).expect("write rollout fixture");
+        fs::canonicalize(path).expect("canonicalize rollout fixture")
+    }
+
+    fn write_large_rollout(sessions: &Path, id: &str, time: &str) -> PathBuf {
+        let path = sessions.join(format!("rollout-2026-03-08T{time}-{id}.jsonl"));
+        let mut file = fs::File::create(&path).expect("create large Codex fixture");
+        let padding = "x".repeat(1024 * 1024);
+        for _ in 0..17 {
+            writeln!(
+                file,
+                "{{\"type\":\"unknown_large_record\",\"padding\":\"{padding}\"}}"
+            )
+            .expect("write bounded large record");
+        }
+        writeln!(
+            file,
+            "{{\"timestamp\":\"2026-03-08T20:00:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":1}}}}"
+        )
+        .expect("write large fixture usage");
+        file.sync_all().expect("flush large Codex fixture");
+        fs::canonicalize(path).expect("canonicalize large rollout")
+    }
+
+    fn write_oversized_rollout(sessions: &Path, id: &str, time: &str) -> PathBuf {
+        let path = sessions.join(format!("rollout-2026-03-08T{time}-{id}.jsonl"));
+        let mut file = fs::File::create(&path).expect("create oversized Codex fixture");
+        file.write_all(b"{\"type\":\"unknown_large_record\",\"padding\":\"")
+            .expect("write oversized record prefix");
+        let padding = vec![b'x'; 64 * 1024];
+        let mut remaining = 16 * 1024 * 1024 + 1;
+        while remaining > 0 {
+            let count = remaining.min(padding.len());
+            file.write_all(&padding[..count])
+                .expect("write oversized record payload");
+            remaining -= count;
+        }
+        file.write_all(b"\"}\n").expect("finish oversized record");
+        file.write_all(
+            b"{\"timestamp\":\"2026-03-08T21:00:00Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":31,\"output_tokens\":5}}\n",
+        )
+        .expect("write usage after oversized record");
+        file.sync_all().expect("flush oversized fixture");
+        fs::canonicalize(path).expect("canonicalize oversized rollout")
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct SnapshotRow {
+        session_id: String,
+        model: String,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        reasoning: i64,
+        message_count: i64,
+        provider: String,
+        client: String,
+        date: Option<String>,
+        total: Option<i64>,
+        cost: f64,
+    }
+
+    fn entry_snapshot(
+        session_id: String,
+        model: String,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        reasoning: i64,
+        message_count: i64,
+        provider: String,
+        client: String,
+        date: Option<String>,
+        total: Option<i64>,
+        cost: f64,
+    ) -> SnapshotRow {
+        SnapshotRow {
+            session_id,
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            message_count,
+            provider,
+            client,
+            date,
+            total,
+            cost,
+        }
+    }
+
+    fn snapshots(mut entries: Vec<Entry>) -> Vec<SnapshotRow> {
+        let mut rows = entries
+            .drain(..)
+            .map(|entry| {
+                entry_snapshot(
+                    entry.session_id,
+                    entry.model,
+                    entry.input,
+                    entry.output,
+                    entry.cache_read,
+                    entry.cache_write,
+                    entry.reasoning,
+                    entry.message_count,
+                    entry.provider,
+                    entry.client,
+                    entry.date,
+                    entry.total,
+                    entry.cost,
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| {
+            (&left.session_id, &left.model, &left.date, &left.provider).cmp(&(
+                &right.session_id,
+                &right.model,
+                &right.date,
+                &right.provider,
+            ))
+        });
+        rows
+    }
+
+    fn is_selected_rollout(session_id: &str, selected: &[&str]) -> bool {
+        selected
+            .iter()
+            .any(|id| session_id.ends_with(&format!("-{id}")))
+    }
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "session-cost-reader-test-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create isolated test directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct TestEnvironment {
+        previous: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl TestEnvironment {
+        fn new() -> Self {
+            Self {
+                previous: Vec::new(),
+            }
+        }
+
+        fn set(&mut self, key: &'static str, value: &std::ffi::OsStr) {
+            self.previous.push((key, std::env::var_os(key)));
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    impl Drop for TestEnvironment {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..).rev() {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+}

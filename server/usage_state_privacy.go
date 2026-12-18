@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	usagePrivacyStateID = "usage-state-privacy-v2"
+	usagePrivacyStateID = "usage-state-privacy-v3"
 	usagePrivacyKey     = "completed"
 	usageCleanupBatch   = 200
 )
@@ -58,7 +58,7 @@ func (p *plugin) ensureUsageStatePrivacy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if found && migration.Version == 2 && migration.Complete {
+	if found && migration.Version == 3 && migration.Complete {
 		p.usageStateReady = true
 		return nil
 	}
@@ -66,10 +66,10 @@ func (p *plugin) ensureUsageStatePrivacy(ctx context.Context) error {
 	if !ok {
 		return errUsageStateCleanupUnsupported
 	}
-	if !found || migration.Version != 2 {
-		migration = usagePrivacyMigration{Version: 2}
+	if !found || migration.Version != 3 {
+		migration = usagePrivacyMigration{Version: 3}
 	}
-	namespaces := []string{"canonical-usage-v1", "usage-observation-v1"}
+	namespaces := []string{"canonical-usage-v1", "usage-observation-v1", "usage-target-v1", collectorStateID}
 	if migration.Namespace < 0 || migration.Namespace > len(namespaces) || len(migration.PendingKeys) > usageCleanupBatch {
 		return errors.New("invalid usage cleanup progress")
 	}
@@ -130,7 +130,7 @@ func (p *plugin) ensureUsageStatePrivacy(ctx context.Context) error {
 	}
 	// No accounting copies are written while cleanup is pending. This process
 	// therefore cannot insert legacy values behind the keyset continuation.
-	if err := p.saveUsagePrivacyProgress(ctx, usagePrivacyMigration{Version: 2, Complete: true}); err != nil {
+	if err := p.saveUsagePrivacyProgress(ctx, usagePrivacyMigration{Version: 3, Complete: true}); err != nil {
 		return err
 	}
 	p.usageStateReady = true
@@ -149,8 +149,38 @@ func (p *plugin) scrubUsageStateKey(ctx context.Context, namespace, key string) 
 		return err
 	}
 	host := p.Host()
-	if namespace == "canonical-usage-v1" {
+	switch namespace {
+	case "canonical-usage-v1":
 		return host.DeleteState(ctx, "plugin", namespace, key)
+	case "usage-target-v1":
+		var target retainedUsageTarget
+		found, err := p.readUsageState(ctx, namespace, key, &target)
+		if err != nil || !found {
+			return err
+		}
+		if target.SubjectBinding == "" || target.ExternalSessionIDHash == "" {
+			return errors.New("invalid retained usage target state")
+		}
+		return p.writeUsageState(ctx, namespace, key, target)
+	case collectorStateID:
+		if key != collectorStateKey {
+			return nil
+		}
+		checkpoint, err := p.loadCollectorCheckpoint(ctx, host)
+		if err != nil {
+			return err
+		}
+		return p.saveCollectorCheckpoint(ctx, host, checkpoint)
+	case pendingOwnershipStateID:
+		var pending pendingOwnershipSeal
+		found, err := p.readUsageState(ctx, namespace, key, &pending)
+		if err != nil || !found {
+			return err
+		}
+		if pending.WorkspaceHash != key || pending.validateShape() != nil {
+			return host.DeleteState(ctx, "plugin", namespace, key)
+		}
+		return p.writeUsageState(ctx, namespace, key, pending)
 	}
 	value, found, err := host.GetState(ctx, "plugin", namespace, key)
 	if err != nil || !found {
@@ -194,10 +224,12 @@ func (p *plugin) startUsageStateCleanup() {
 		for p.waitUsageStateCleanup(ctx) {
 			err := p.ensureUsageStatePrivacy(ctx)
 			if err == nil {
+				err = p.restoreUsageSnapshotRetentions(ctx)
+			}
+			if err == nil {
 				p.usageCleanupMu.Lock()
 				if !p.usageCleanupClosed && ctx.Err() == nil {
-					p.startCollector()
-					p.resumeHistoricalImports()
+					p.startUsageWorkers()
 				}
 				p.usageCleanupMu.Unlock()
 				return

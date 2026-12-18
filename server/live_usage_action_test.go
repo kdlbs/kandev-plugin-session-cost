@@ -74,8 +74,8 @@ func TestSessionUsageActionLiveWithoutHistory(t *testing.T) {
 
 func TestLiveMembershipCheckPreservesRetainedCheckpoint(t *testing.T) {
 	p, _ := historyPlugin(t, retainedProtocolFixture{})
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"new","input":42,"cost":1}]}`)
-	key := tokscaleMembershipKey("transcript-1", usageCoverage{})
+	response := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"new","input":42,"cost":1}]}`)
+	key := tokscaleMembershipKey("00000000-0000-7000-8000-000000000001", usageCoverage{})
 	saved := tokscaleMembershipCheckpoint{Version: 1, Members: []string{"previous-model"}}
 	require.NoError(t, p.writeUsageState(t.Context(), tokscaleMembershipStateID, key, saved))
 
@@ -85,6 +85,27 @@ func TestLiveMembershipCheckPreservesRetainedCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, saved, current)
+}
+
+func TestResponsiveRefreshKeepsLiveOnlyCostsWhenOwnershipCapabilityIsMissing(t *testing.T) {
+	p, host := historyPlugin(t, retainedProtocolFixture{})
+	host.ownershipAPI = nil
+	host.config[configKeyCollect] = true
+	p.run = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model","input":42,"cost":0.25}]}`), nil
+	}
+	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
+	require.NoError(t, err)
+	if response.ReportState == reportStatePending {
+		waitForReport(t, p)
+		response, err = p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
+		require.NoError(t, err)
+	}
+	require.True(t, response.Found)
+	require.False(t, response.Saved)
+	require.Equal(t, int64(42), response.Input)
+	require.Equal(t, "upgrade_required", response.Compatibility)
+	require.Zero(t, host.usage.upserts, "an incompatible Host must not receive retained writes")
 }
 
 func TestRetainedWorkersCannotReadSourcesWhenHistoryIsOff(t *testing.T) {
@@ -106,7 +127,7 @@ func TestRetainedWorkersCannotReadSourcesWhenHistoryIsOff(t *testing.T) {
 	require.NoError(t, p.saveCollectorCheckpoint(ctx, host, collectorCheckpoint{
 		Initialized: true, Pending: map[string]collectorPending{
 			"session-1": {
-				TaskID: "task-1", ACPSessionID: "transcript-1", WorkspaceID: "ws",
+				TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", WorkspaceID: "ws",
 				SubjectBinding: "saved-binding", State: "RUNNING",
 			},
 		},

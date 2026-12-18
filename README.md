@@ -87,6 +87,60 @@ The historical-import smoke used a non-empty synthetic report. It imported
 1,620 tokens and 4,200 cost subcents. The report also covered an unsafe-session
 skip and a queued workspace. These browser tests do not run tokscale.
 
+## Historical import scale harness
+
+`test/historical-import-smoke.spec.mjs` remains the small synthetic reviewer
+harness. It generates disposable Codex rollouts and includes a separate 64 MiB
+rollout. It does not read a user's Codex home or run Tokscale.
+
+`test/historical-import-scale.spec.mjs` is an opt-in installed-host measurement
+for a private staged corpus. It requires `SESSION_COST_QA_HOME` to contain a
+read-only `.codex/sessions` corpus of at least 1 GiB and a separate
+`control/.codex/sessions` sample. The test maps the staged IDs to disposable
+Host sessions, filters the offline Tokscale oracle to those eligible targets,
+and checks one unrelated rollout stays excluded. It also checks one staged
+file larger than 16 MiB, cancellation and restart recovery, repeated imports,
+daily totals, reconciliation after a source change, and SQLite/WAL sizes.
+Malformed or oversized JSONL records are counted separately and their whole
+rollout is excluded from Host targets and token totals, matching the reader's
+all-or-nothing validation. The source reader instrumentation is separate from
+the Tokscale CLI oracle.
+
+Run the scale spec only with disposable paths and offline pricing:
+
+```sh
+SESSION_COST_QA_HOME=/private/qa-home \
+SESSION_COST_PRIVATE_HOME=/private/qa-runtime \
+SESSION_COST_CONFIG_DIR=/private/qa-runtime/config \
+SESSION_COST_CACHE_DIR=/private/qa-runtime/cache \
+SESSION_COST_TMPDIR=/private/qa-runtime/tmp \
+TOKSCALE_BIN=/path/to/tokscale \
+SESSION_COST_READER_BIN=/path/to/source-reader-linux-amd64.bin \
+SESSION_COST_PACKAGE_PATH=/path/to/kandev-session-cost.tar.gz \
+SESSION_COST_PACKAGE_SHA256=<package-sha256> \
+SESSION_COST_PLUGIN_SHA256=<embedded-linux-plugin-sha256> \
+SESSION_COST_READER_SHA256=<reader-sha256> \
+KANDEV_E2E_BINARY_SHA256=<host-binary-sha256> \
+SESSION_COST_EVIDENCE_FILE=/private/evidence/scale-summary.json \
+PLUGIN_ROOT=/path/to/session-cost/plugin \
+KANDEV_HOST_ROOT="$PWD" \
+KANDEV_E2E_BIN=/path/to/kandev \
+PLAYWRIGHT_BROWSERS_PATH=/path/to/installed/playwright-browsers \
+SESSION_COST_EXPECT_ACTION=1 \
+KANDEV_LOG_LEVEL=error \
+NODE_OPTIONS=--import=tsx \
+TSX_TSCONFIG_PATH="$PWD/apps/web/tsconfig.json" \
+KANDEV_SERVER_HOST=127.0.0.1 \
+TMPDIR=/private/qa-runtime/tmp pnpm --dir apps/web exec playwright test \
+  --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
+  --project=chromium historical-import-scale.spec.mjs --workers=1 --retries=0
+```
+
+The evidence file contains only aggregate counts, token totals, timings,
+resource measurements, hashes, and pass/fail checks. It does not include source
+IDs or transcript content. Remove the private staged corpus with a guarded
+cleanup that verifies its exact QA directory before deletion.
+
 See the [E7 evidence](docs/plans/token-usage/evidence/e7-pr-remediation-20261101/log-summary.json)
 for test names and package hashes. This validation does not establish a minimum
 Host version. The full-scale PostgreSQL and zero-FLAKY gates remain separate.
@@ -339,12 +393,21 @@ make verify-package-host
 make verify-package
 ```
 
-`make test` runs the Go suite, UI bundle behavior tests, JavaScript syntax
-check, and negative package/release verifier tests. `make verify-package-host`
-checks the package for the current machine. `make verify-package` builds and
-checks all five declared platforms, the UI bundle, manifest identity, exact
-file inventory, and checksums. `make package-host` and `make package` create
-the corresponding archives without the additional verification step.
+The source reader is pinned to Tokscale 4.23.0 and Rust 1.88.0. `make build`
+and `make package-host` compile it on the current machine and embed it in the
+Go binary. Full packaging needs five native Rust artifacts under
+`.build/readers/`, named `source-reader-<platform>.bin`; the build and release
+workflows create these on Linux amd64 and arm64, macOS amd64 and arm64, and
+Windows amd64 runners. `make package` embeds each artifact in its matching Go
+binary and packages the five declared platforms.
+
+`make test` runs the Rust source-reader parity tests, Go suite, UI bundle
+behavior tests, JavaScript syntax check, and negative package/release verifier
+tests. `make verify-package-host` checks the package for the current machine.
+`make verify-package` checks all five declared platforms, the UI bundle,
+manifest identity, exact file inventory, and checksums. `make package-host` and
+`make package` create the corresponding archives without the additional
+verification step.
 
 The UI has no build step or npm dependencies. The UI tests use fake API
 responses. They do not run tokscale or read a real agent database.
@@ -396,16 +459,36 @@ The Host binaries, web build, and E2E fixture package must come from the same co
 
 The earlier upgrade-guidance smokes for Kandev v0.86.0 and v0.97.0
 used the pre-release plugin packages recorded in the historical evidence.
-The current package declares v0.109.0 as its minimum Host.
+The stable v0.10.0 package declares v0.109.0 as its minimum Host.
 
 ## CI and releases
 
-Pull requests check module tidiness, Go formatting, vet, Go and UI tests, and
-both host-only and full platform packages. SDK compilation and tests use the version pinned in `go.mod`.
-Build and release workflows retain a packaging-only checkout pinned by
-`.kandev-pack-ref`, including `apps/backend` and root `pluginsdk/`.
-`make sdk-check` validates the released SDK before regular builds and release packaging.
-Node is set up explicitly for the UI tests.
+### Preview for developers running Kandev main
+
+Use a development build containing [the ownership API](https://github.com/kdlbs/kandev/commit/646780c2ebfc1aee72c57e29e9b9678f1246d198).
+Open the GitHub prerelease and paste the archive link into **Settings → Plugins → Install → URL**.
+Older source builds can skip version checks and lack required methods.
+The preview minimum excludes Stable 0.109.0. It does not certify future releases.
+No SDK or local file server is needed to install the package.
+
+For local builds, sign in with GitHub CLI and run `make preview-check`.
+The SDK comes from the merged commit in `.kandev-preview-ref`. Set
+`KANDEV_PREVIEW_ROOT` to an existing clean checkout at that exact commit to reuse it.
+Keep packaging tooling in a sibling `kandev-pack` checkout at `.kandev-pack-ref`.
+Run `make preview-package-host` for the local platform.
+
+Maintainers run **Build** on plugin main with a version such as `0.11.0-preview.1`.
+Use a fresh sequence number for each publication. The workflow verifies all five platforms,
+uploads the archive and checksum to a draft, then publishes a prerelease.
+Check the public download with `sh scripts/verify-preview-download.sh v0.11.0-preview.1`.
+If publication stops, inspect the draft and its assets before retrying.
+When Kandev Stable advances, review the preview minimum and release guard together.
+
+### Stable
+
+The published SDK pin in `go.mod` does not yet include ownership support.
+Stable builds remain blocked until the published SDK, checker and Host minimum are updated.
+Stable uses `make sdk-check` and the packaging checkout at `.kandev-pack-ref`.
 
 For a version already recorded in the manifest and Makefile, push its matching
 tag on the merged commit to publish it. For a new version, run the release

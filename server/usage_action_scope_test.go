@@ -46,7 +46,7 @@ func TestSessionUsageActionReauthorizesCurrentBindingBeforeCanonicalRead(t *test
 			}}
 			host := &retainedFixtureHost{
 				usageRecordingHost: &usageRecordingHost{
-					fakeHost: &fakeHost{config: map[string]any{configKeyCollect: false}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")}},
+					fakeHost: &fakeHost{config: map[string]any{configKeyCollect: false}, sessions: []pluginsdk.Session{session("session-1", "00000000-0000-7000-8000-000000000001")}},
 					usage:    &usageRecordingReader{},
 				},
 				reader: reader,
@@ -169,7 +169,7 @@ func TestSessionUsageActionUnsupportedHostReturnsUpgradeRequiredWithoutReadingUs
 			}
 			p.run = func(context.Context, string, ...string) ([]byte, error) {
 				commandRuns.Add(1)
-				return []byte(`{"entries":[{"sessionId":"transcript-1","model":"private-model","input":999999,"cost":999}]}`), nil
+				return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"private-model","input":999999,"cost":999}]}`), nil
 			}
 
 			response, err := p.HandleAction(context.Background(), &pluginsdk.PluginActionRequest{

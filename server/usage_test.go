@@ -122,12 +122,12 @@ func (c *doneSignalContext) Done() <-chan struct{} {
 
 func TestSessionUsageActionUsesSavedValuesBeforeTokscale(t *testing.T) {
 	usage := &usageRecordingReader{items: []pluginsdk.SessionUsageMeasurement{{
-		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
-		SourceRecordID: "transcript-1", UsageIdentity: "lifetime:transcript-1", Model: "model-a",
+		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
+		SourceRecordID: "00000000-0000-7000-8000-000000000001", UsageIdentity: "lifetime:00000000-0000-7000-8000-000000000001", Model: "model-a",
 		InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15),
 		Turns: int64Ptr(1), CostSubcents: int64Ptr(1250), CollectedAt: "2026-09-13T10:00:00Z",
 	}}}
-	host := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")}}, usage: usage}
+	host := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{}, sessions: []pluginsdk.Session{session("session-1", "00000000-0000-7000-8000-000000000001")}}, usage: usage}
 	called := 0
 	p := newPlugin()
 	p.lookPath = noLookPath
@@ -153,12 +153,12 @@ func TestSessionUsageActionUsesSavedValuesBeforeTokscale(t *testing.T) {
 
 func TestSessionUsageRefreshRetainsSavedValueOnFailure(t *testing.T) {
 	usage := &usageRecordingReader{items: []pluginsdk.SessionUsageMeasurement{{
-		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
-		SourceRecordID: "transcript-1", UsageIdentity: "lifetime:transcript-1", Model: "model-a",
+		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
+		SourceRecordID: "00000000-0000-7000-8000-000000000001", UsageIdentity: "lifetime:00000000-0000-7000-8000-000000000001", Model: "model-a",
 		InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15),
 		CostSubcents: int64Ptr(1250), CollectedAt: "2026-09-13T10:00:00Z",
 	}}}
-	host := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{"collect_statistics": true}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")}}, usage: usage}
+	host := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{"collect_statistics": true}, sessions: []pluginsdk.Session{session("session-1", "00000000-0000-7000-8000-000000000001")}}, usage: usage}
 	p := newPlugin()
 	p.lookPath = noLookPath
 	p.run = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("report unavailable") }
@@ -173,60 +173,53 @@ func TestSessionUsageRefreshRetainsSavedValueOnFailure(t *testing.T) {
 }
 
 func TestSessionUsageRefreshUsesCanonicalValueAfterRejectedWrite(t *testing.T) {
-	usage := &usageRecordingReader{
-		writeStatus: "conflict",
-		items: []pluginsdk.SessionUsageMeasurement{{
-			WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
-			SourceRecordID: "transcript-1", UsageIdentity: "lifetime:transcript-1", Model: "model-a",
-			InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15),
-			CostSubcents: int64Ptr(1250), CollectedAt: "2026-09-13T10:00:00Z",
-		}},
-	}
-	host := &usageRecordingHost{
-		fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")}},
-		usage:    usage,
-	}
-	p := newPlugin()
-	p.lookPath = noLookPath
-	p.run = modelsRunner([]byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a","input":20,"output":10,"total":30,"cost":0.5}]}`), nil)
-	p.SetHost(host)
+	p, host := historyPlugin(t, retainedProtocolFixture{list: targetPage})
+	host.usage.items = []pluginsdk.SessionUsageMeasurement{{
+		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
+		SourceRecordID: "00000000-0000-7000-8000-000000000001", UsageIdentity: "lifetime:00000000-0000-7000-8000-000000000001", Model: "model-a",
+		InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15),
+		CostSubcents: int64Ptr(1250), CollectedAt: "2026-09-13T10:00:00Z",
+	}}
+	host.ownershipAPI.(*protocolOwnershipFixture).sealStatus = pluginsdk.UsageOwnershipStatusConflictV1
+	p.run = modelsRunner([]byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a","input":20,"output":10,"total":30,"cost":0.5}]}`), nil)
 
-	response, err := p.sessionUsage(context.Background(), "ws-1", "task-1", "session-1", true)
+	response, err := p.responsiveSessionUsage(context.Background(), "ws-1", "task-1", "session-1", true)
+	require.NoError(t, err)
+	waitForReport(t, p)
+	response, err = p.responsiveSessionUsage(context.Background(), "ws-1", "task-1", "session-1", false)
 	require.NoError(t, err)
 	require.True(t, response.Saved)
 	require.True(t, response.Stale)
-	require.NotEmpty(t, response.Error)
 	require.InDelta(t, 0.125, response.Cost, 1e-9)
 	require.Equal(t, int64(15), response.Total)
 }
 
-func TestPersistSessionUsagePreservesTokscaleUnknownFields(t *testing.T) {
-	usage := &usageRecordingReader{}
-	host := &usageRecordingHost{
-		fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}},
-		usage:    usage,
-	}
-	p := newPlugin()
-	p.SetHost(host)
+func TestPersistSessionUsagePreservesSourceTokenCategories(t *testing.T) {
+	p, host := historyPlugin(t, retainedProtocolFixture{list: targetPage})
+	p.run = modelsRunner([]byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a","input":0,"output":5,"cacheRead":0,"cacheWrite":0,"reasoning":0,"cost":0}]}`), nil)
 
 	var report sessionModelsReport
 	require.NoError(t, json.Unmarshal([]byte(`{"entries":[{
-		"sessionId":"transcript-1","model":"model-a","input":0,"output":5,"cost":0
+		"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a","input":0,"output":5,"cacheRead":0,"cacheWrite":0,"reasoning":0,"cost":0
 	}]}`), &report))
-	response := responseForEntries("session-1", "transcript-1", report.Entries, 1, 10, time.Now())
+	response := responseForEntries("session-1", "00000000-0000-7000-8000-000000000001", report.Entries, 1, 10, time.Now())
 	require.NoError(t, p.persistSessionUsage(context.Background(), "ws-1", "task-1", "session-1", &response))
 
-	usage.mu.Lock()
-	defer usage.mu.Unlock()
-	require.Len(t, usage.items, 1)
-	item := usage.items[0]
+	host.usage.mu.Lock()
+	defer host.usage.mu.Unlock()
+	require.Len(t, host.usage.items, 1)
+	item := host.usage.items[0]
 	require.NotNil(t, item.InputTokens)
 	require.Equal(t, int64(0), *item.InputTokens, "an emitted zero remains known")
 	require.NotNil(t, item.OutputTokens)
-	require.Nil(t, item.CacheReadTokens, "an omitted category remains unknown")
-	require.Nil(t, item.CacheWriteTokens)
-	require.Nil(t, item.ReasoningTokens)
-	require.Nil(t, item.TotalTokens, "a total is unknown when tokscale omits source categories")
+	require.NotNil(t, item.CacheReadTokens, "the pinned source reader supplies every token category")
+	require.Zero(t, *item.CacheReadTokens)
+	require.NotNil(t, item.CacheWriteTokens)
+	require.Zero(t, *item.CacheWriteTokens)
+	require.NotNil(t, item.ReasoningTokens)
+	require.Zero(t, *item.ReasoningTokens)
+	require.NotNil(t, item.TotalTokens)
+	require.Equal(t, int64(5), *item.TotalTokens)
 	require.Nil(t, item.Turns, "tokscale does not supply Kandev turn evidence")
 	require.NotNil(t, item.CostSubcents)
 	require.Equal(t, int64(0), *item.CostSubcents, "an emitted zero cost remains known")
@@ -239,14 +232,33 @@ func TestHistoricalImportResumesAndPersistsDatedUsage(t *testing.T) {
 	host := &usageRecordingHost{
 		fakeHost: &fakeHost{
 			config:   map[string]any{configKeyCollect: true},
-			sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "transcript-1", StartedAt: started, UpdatedAt: started, State: "COMPLETED"}},
+			sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", StartedAt: started, UpdatedAt: started, State: "COMPLETED"}},
 		},
 		usage: usage,
 	}
+	target := testTarget()
+	target.SessionStartedAt, target.SessionEndedAt = optionalString(started), optionalString(started)
+	var retainedWrites []pluginsdk.UsageObservationV1
+	reader := retainedProtocolFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		if query.CurrentTarget != nil {
+			return pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true, Targets: []pluginsdk.UsageCollectionTargetV1{target}}, nil
+		}
+		return fixtureCurrentTargetPage(query, pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "fixture-snapshot", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}), nil
+	}, report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
+		for _, observation := range batch.Observations {
+			retainedWrites = append(retainedWrites, observation)
+		}
+		return acceptedBatch(batch), nil
+	}}
 	p := newPlugin()
 	p.lookPath = noLookPath
-	p.run = modelsRunner([]byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a","input":10,"output":5,"cost":0.125}]}`), nil)
-	p.SetHost(host)
+	p.run = importSourceReportRunner(t,
+		[]sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: 10, Output: 5, Cost: 0.125}},
+		[]sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", SourceDate: collectionDate(parseSessionTime(started)), Input: 10, Output: 5, Cost: 0.125}},
+	)
+	retainedHost := &retainedFixtureHost{usageRecordingHost: host, reader: reader}
+	attachProtocolOwnershipFixture(t, p, retainedHost)
+	p.UnimplementedPlugin.SetHost(retainedHost)
 	p.importWait = func(context.Context) bool { return true }
 	defer stopPluginWorkers(p)
 
@@ -267,21 +279,18 @@ func TestHistoricalImportResumesAndPersistsDatedUsage(t *testing.T) {
 	require.Equal(t, float64(1), state["sessions_imported"])
 	require.Equal(t, float64(1), state["sessions_found"])
 	require.NotContains(t, state, "undated", "a single-day dated session is not undated")
-	usage.mu.Lock()
-	defer usage.mu.Unlock()
-	require.Len(t, usage.items, 2, "one lifetime report and one report for the single active day")
-	var dated *pluginsdk.SessionUsageMeasurement
-	for i := range usage.items {
-		if usage.items[i].SourceDate == "" {
-			require.Equal(t, "lifetime:transcript-1", usage.items[i].UsageIdentity)
+	require.Len(t, retainedWrites, 1, "one source claim carries lifetime totals and its source-day coverage")
+	var dated *pluginsdk.UsageObservationV1
+	for i := range retainedWrites {
+		if retainedWrites[i].Coverage == nil {
 			continue
 		}
-		copy := usage.items[i]
+		copy := retainedWrites[i]
 		dated = &copy
 	}
 	require.NotNil(t, dated, "the active day still saves dated usage")
-	require.Equal(t, "2026-09-12", dated.SourceDate)
-	require.Equal(t, "date:transcript-1:2026-09-12", dated.UsageIdentity)
+	require.Equal(t, int64(15), *dated.Tokens.TotalTokens, "lifetime totals remain on the full source claim")
+	require.Equal(t, "2026-09-12", *dated.Coverage.SourceDate)
 }
 
 func TestHistoricalImportIsDisabledWithCollectionOff(t *testing.T) {
@@ -293,7 +302,7 @@ func TestHistoricalImportIsDisabledWithCollectionOff(t *testing.T) {
 		Context:   pluginsdk.VerifiedActionContext{WorkspaceID: "ws-1"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 409, response.Status)
+	require.Equal(t, 200, response.Status)
 	var state historicalImportState
 	require.NoError(t, json.Unmarshal(response.Body, &state))
 	require.Equal(t, importStatusDisabled, state.Status)
@@ -325,7 +334,7 @@ func TestReportCoordinatorRunsOneReportForConcurrentCallers(t *testing.T) {
 		mu.Unlock()
 		startOnce.Do(func() { close(started) })
 		<-release
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a"}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a"}]}`), nil
 	}
 	cmd := resolvedCommand{Argv: []string{"tokscale"}}
 	first := make(chan error, 1)
@@ -355,7 +364,7 @@ func TestRunDatedReportPassesInclusiveSourceDateBounds(t *testing.T) {
 	p := newPlugin()
 	p.run = func(_ context.Context, command string, args ...string) ([]byte, error) {
 		got = append([]string{command}, args...)
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a"}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a"}]}`), nil
 	}
 
 	entries, err := p.runDatedReport(context.Background(), resolvedCommand{Argv: []string{"tokscale"}}, "2026-09-12", "2026-09-12")
@@ -368,15 +377,13 @@ func TestRunDatedReportPassesInclusiveSourceDateBounds(t *testing.T) {
 }
 
 func TestPersistSessionUsageIsIdempotentAcrossMultipleModels(t *testing.T) {
-	usage := &usageRecordingReader{}
-	host := &usageRecordingHost{
-		fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}},
-		usage:    usage,
-	}
-	p := newPlugin()
-	p.SetHost(host)
+	p, host := historyPlugin(t, retainedProtocolFixture{list: targetPage})
+	p.run = modelsRunner([]byte(`{"entries":[
+		{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a","provider":"provider-a","input":10,"output":2,"cost":0.01},
+		{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-b","provider":"provider-b","input":20,"output":3,"cost":0.02}
+	]}`), nil)
 	response := &sessionCostResponse{
-		ACPSessionID: "transcript-1",
+		ACPSessionID: "00000000-0000-7000-8000-000000000001",
 		Found:        true,
 		CostKnown:    true,
 		Turns:        2,
@@ -385,17 +392,31 @@ func TestPersistSessionUsageIsIdempotentAcrossMultipleModels(t *testing.T) {
 			{Model: "model-b", Provider: "provider-b", Input: 20, Output: 3, Cost: 0.02},
 		},
 		sourceEntries: []sessionModelEntry{
-			{SessionID: "transcript-1", Model: "model-a", Provider: "provider-a", Input: 10, Output: 2, Cost: 0.01},
-			{SessionID: "transcript-1", Model: "model-b", Provider: "provider-b", Input: 20, Output: 3, Cost: 0.02},
+			{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Provider: "provider-a", Input: 10, Output: 2, Cost: 0.01},
+			{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-b", Provider: "provider-b", Input: 20, Output: 3, Cost: 0.02},
 		},
 	}
 	require.NoError(t, p.persistSessionUsage(context.Background(), "ws-1", "task-1", "session-1", response))
+	host.usage.mu.Lock()
+	first := append([]pluginsdk.SessionUsageMeasurement(nil), host.usage.items...)
+	host.usage.mu.Unlock()
+	require.Len(t, first, 2)
 	require.NoError(t, p.persistSessionUsage(context.Background(), "ws-1", "task-1", "session-1", response))
-
-	usage.mu.Lock()
-	defer usage.mu.Unlock()
-	require.Len(t, usage.items, 2)
-	require.Equal(t, 1, usage.upserts, "the second identical multi-model observation is unchanged")
+	host.usage.mu.Lock()
+	defer host.usage.mu.Unlock()
+	require.Len(t, host.usage.items, 2)
+	for i, item := range host.usage.items {
+		require.Equal(t, first[i].ID, item.ID)
+		require.Equal(t, first[i].Revision, item.Revision)
+		require.Equal(t, first[i].PayloadDigest, item.PayloadDigest, "the second identical generation preserves unchanged claims")
+	}
+	api := host.ownershipAPI.(*protocolOwnershipFixture)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	require.EqualValues(t, 2, api.generation)
+	require.Empty(t, api.chunks, "unchanged claims are not restaged")
+	require.Len(t, api.pages, 1)
+	require.Equal(t, pluginsdk.UsageOwnershipSourcePreserveV1, api.pages[0].Sources[0].Operation)
 }
 
 func TestCollectionSettingsDefaultAndMinimum(t *testing.T) {
@@ -434,12 +455,12 @@ func TestCollectorDoesNotImportOldTerminalHistoryOnFirstScan(t *testing.T) {
 	p.lookPath = noLookPath
 	p.run = func(context.Context, string, ...string) ([]byte, error) {
 		called++
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a"}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model-a"}]}`), nil
 	}
 	host := &fakeHost{
 		config: map[string]any{configKeyCollect: true},
 		sessions: []pluginsdk.Session{{
-			ID: "session-1", TaskID: "task-1", ACPSessionID: "transcript-1", State: "COMPLETED",
+			ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "COMPLETED",
 			StartedAt: fixedNow.Add(-24 * time.Hour).Format(time.RFC3339Nano),
 			UpdatedAt: fixedNow.Add(-24 * time.Hour).Format(time.RFC3339Nano),
 		}},
@@ -451,23 +472,28 @@ func TestCollectorDoesNotImportOldTerminalHistoryOnFirstScan(t *testing.T) {
 }
 
 func TestCollectorStopsRetryingTerminalSessionAfterSuccessfulCollection(t *testing.T) {
+	enableCollectorSourceReader(t)
 	fixedNow := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
 	called := 0
 	p := newPlugin()
 	p.now = func() time.Time { return fixedNow }
 	p.lookPath = noLookPath
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
-		called++
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a","input":1,"output":1,"total":2,"cost":0.01}]}`), nil
-	}
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, reads int) combinedSourceReport {
+		if !request.MetadataOnly {
+			called++
+		}
+		return readyCollectorSourceReport(request, "stable-file", []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: 1, Output: 1, Cost: 0.01, SourceRecordID: "record"}}, []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: 1, Output: 1, Cost: 0.01, SourceDate: collectionDate(fixedNow), SourceRecordID: "record"}})
+	})
 	host := &collectorHost{usageRecordingHost: &usageRecordingHost{
 		fakeHost: &fakeHost{
 			config:   map[string]any{configKeyCollect: true},
-			sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "transcript-1", State: "COMPLETED", StartedAt: fixedNow.Format(time.RFC3339Nano), UpdatedAt: fixedNow.Format(time.RFC3339Nano)}},
+			sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "COMPLETED", StartedAt: fixedNow.Format(time.RFC3339Nano), EndedAt: optionalString(fixedNow.Format(time.RFC3339Nano)), UpdatedAt: fixedNow.Format(time.RFC3339Nano)}},
 		},
 		usage: &usageRecordingReader{},
 	}}
-	p.SetHost(host)
+	retained := &retainedFixtureHost{usageRecordingHost: host.usageRecordingHost, reader: retainedProtocolFixture{list: targetPage}}
+	attachProtocolOwnershipFixture(t, p, retained)
+	p.UnimplementedPlugin.SetHost(&collectorOwnershipHost{collectorHost: host, retained: retained})
 	require.NoError(t, host.SetState(context.Background(), collectorStateScope, collectorStateID, collectorStateKey, map[string]any{
 		"last_scan_at": fixedNow.Add(-time.Hour).Format(time.RFC3339Nano), "initialized": true,
 	}))
@@ -477,24 +503,37 @@ func TestCollectorStopsRetryingTerminalSessionAfterSuccessfulCollection(t *testi
 	require.NoError(t, p.collectOnce(context.Background()))
 	require.NoError(t, p.collectOnce(context.Background()))
 	require.NoError(t, p.collectOnce(context.Background()))
-	require.Equal(t, 7, called, "the final date gets bounded stabilization passes before the terminal lifetime retry is released")
+	require.Equal(t, 1, called, "stable source metadata reuses committed claims during terminal stabilization")
 }
 
 func TestCollectorRetriesTerminalSessionForDelayedTranscript(t *testing.T) {
+	enableCollectorSourceReader(t)
 	fixedNow := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
 	called := 0
 	p := newPlugin()
 	p.now = func() time.Time { return fixedNow }
 	p.lookPath = noLookPath
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
-		called++
-		return []byte(`{"entries":[]}`), nil
-	}
+	fingerprintVersion := 1
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, reads int) combinedSourceReport {
+		if !request.MetadataOnly {
+			called++
+		} else if reads > 0 && fingerprintVersion == 1 {
+			fingerprintVersion = 2
+		}
+		var lifetime, daily []sessionModelEntry
+		if reads >= 2 {
+			lifetime = []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: 11, SourceRecordID: "late-record"}}
+			daily = []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: 11, SourceDate: collectionDate(fixedNow), SourceRecordID: "late-record"}}
+		}
+		return readyCollectorSourceReport(request, fmt.Sprintf("stable-file-%d", fingerprintVersion), lifetime, daily)
+	})
 	host := &collectorHost{&usageRecordingHost{fakeHost: &fakeHost{
 		config:   map[string]any{configKeyCollect: true},
-		sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "transcript-1", State: "COMPLETED", StartedAt: fixedNow.Format(time.RFC3339Nano), UpdatedAt: fixedNow.Format(time.RFC3339Nano)}},
+		sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "COMPLETED", StartedAt: fixedNow.Format(time.RFC3339Nano), EndedAt: optionalString(fixedNow.Format(time.RFC3339Nano)), UpdatedAt: fixedNow.Format(time.RFC3339Nano)}},
 	}, usage: &usageRecordingReader{}}}
-	p.SetHost(host)
+	retained := &retainedFixtureHost{usageRecordingHost: host.usageRecordingHost, reader: retainedProtocolFixture{list: targetPage}}
+	attachProtocolOwnershipFixture(t, p, retained)
+	p.UnimplementedPlugin.SetHost(&collectorOwnershipHost{collectorHost: host, retained: retained})
 	require.NoError(t, host.SetState(context.Background(), collectorStateScope, collectorStateID, collectorStateKey, map[string]any{
 		"last_scan_at": fixedNow.Add(-time.Hour).Format(time.RFC3339Nano), "initialized": true,
 	}))
@@ -504,35 +543,54 @@ func TestCollectorRetriesTerminalSessionForDelayedTranscript(t *testing.T) {
 		require.NoError(t, p.collectOnce(context.Background()))
 	}
 	require.NoError(t, p.collectOnce(context.Background()))
-	require.Equal(t, maxFinalCollectionAttempts*2, called, "each final retry includes lifetime and dated reports")
+	require.Equal(t, 2, called, "a changed source fingerprint triggers one full read to capture late terminal usage")
+	host.usage.mu.Lock()
+	defer host.usage.mu.Unlock()
+	var latest int64
+	for _, item := range host.usage.items {
+		if item.InputTokens != nil && *item.InputTokens > latest {
+			latest = *item.InputTokens
+		}
+	}
+	require.Equal(t, int64(11), latest, "the next final read captures usage appended after completion")
 }
 
 func TestCollectorCorrectsFoundDatedSnapshotAfterTranscriptFlush(t *testing.T) {
+	enableCollectorSourceReader(t)
 	fixedNow := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
 	called := 0
 	p := newPlugin()
 	p.now = func() time.Time { return fixedNow }
 	p.lookPath = noLookPath
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
-		called++
-		input := 1
-		if called > 2 {
+	fingerprintVersion := 1
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, reads int) combinedSourceReport {
+		if !request.MetadataOnly {
+			called++
+		} else if reads > 0 && fingerprintVersion == 1 {
+			fingerprintVersion = 2
+		}
+		input := int64(1)
+		if reads > 1 {
 			input = 2
 		}
-		return []byte(fmt.Sprintf(`{"entries":[{"sessionId":"transcript-1","model":"model-a","input":%d,"output":1,"total":%d,"cost":0.01}]}`, input, input+1)), nil
-	}
+		lifetime := []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: input, Output: 1, Cost: 0.01, SourceRecordID: "record"}}
+		daily := []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: input, Output: 1, Cost: 0.01, SourceDate: collectionDate(fixedNow), SourceRecordID: "record"}}
+		return readyCollectorSourceReport(request, fmt.Sprintf("stable-file-%d", fingerprintVersion), lifetime, daily)
+	})
 	usage := &usageRecordingReader{}
 	host := &collectorHost{usageRecordingHost: &usageRecordingHost{
 		fakeHost: &fakeHost{
 			config: map[string]any{configKeyCollect: true},
 			sessions: []pluginsdk.Session{{
-				ID: "session-1", TaskID: "task-1", ACPSessionID: "transcript-1", State: "COMPLETED",
-				StartedAt: fixedNow.Format(time.RFC3339Nano), UpdatedAt: fixedNow.Format(time.RFC3339Nano),
+				ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "COMPLETED",
+				StartedAt: fixedNow.Format(time.RFC3339Nano), EndedAt: optionalString(fixedNow.Format(time.RFC3339Nano)), UpdatedAt: fixedNow.Format(time.RFC3339Nano),
 			}},
 		},
 		usage: usage,
 	}}
-	p.SetHost(host)
+	retained := &retainedFixtureHost{usageRecordingHost: host.usageRecordingHost, reader: retainedProtocolFixture{list: targetPage}}
+	attachProtocolOwnershipFixture(t, p, retained)
+	p.UnimplementedPlugin.SetHost(&collectorOwnershipHost{collectorHost: host, retained: retained})
 	require.NoError(t, host.SetState(context.Background(), collectorStateScope, collectorStateID, collectorStateKey, map[string]any{
 		"last_scan_at": fixedNow.Add(-time.Hour).Format(time.RFC3339Nano), "initialized": true,
 	}))
@@ -540,7 +598,7 @@ func TestCollectorCorrectsFoundDatedSnapshotAfterTranscriptFlush(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		require.NoError(t, p.collectOnce(context.Background()))
 	}
-	require.GreaterOrEqual(t, called, 4)
+	require.Equal(t, 2, called, "a changed source fingerprint allows the corrected full read")
 
 	usage.mu.Lock()
 	defer usage.mu.Unlock()
@@ -571,3 +629,50 @@ func TestNextCollectionDatePrioritizesActiveSnapshots(t *testing.T) {
 }
 
 func int64Ptr(value int64) *int64 { return &value }
+
+func TestTerminalCollectionBoundsUnconfirmedDates(t *testing.T) {
+	for _, failure := range []sourceTargetStatus{sourceTargetMissing, sourceTargetReadFailed, sourceTargetUnsupported} {
+		t.Run(string(failure), func(t *testing.T) {
+			enableCollectorSourceReader(t)
+			fixedNow := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
+			p := newPlugin()
+			p.now = func() time.Time { return fixedNow }
+			p.lookPath = noLookPath
+			p.run = collectorSourceRunner(t, func(request sourceReaderRequest, reads int) combinedSourceReport {
+				r := readyCollectorSourceReport(request, "", nil, nil)
+				for k := range r.Targets {
+					r.Targets[k] = sourceTargetResult{Status: failure}
+				}
+				return r
+			})
+			host := &collectorHost{usageRecordingHost: &usageRecordingHost{
+				fakeHost: &fakeHost{
+					config:   map[string]any{configKeyCollect: true},
+					sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "COMPLETED", StartedAt: fixedNow.Format(time.RFC3339Nano), EndedAt: optionalString(fixedNow.Format(time.RFC3339Nano)), UpdatedAt: fixedNow.Format(time.RFC3339Nano)}},
+				},
+				usage: &usageRecordingReader{},
+			}}
+			retained := &retainedFixtureHost{usageRecordingHost: host.usageRecordingHost, reader: retainedProtocolFixture{list: targetPage}}
+			attachProtocolOwnershipFixture(t, p, retained)
+			p.UnimplementedPlugin.SetHost(&collectorOwnershipHost{collectorHost: host, retained: retained})
+			require.NoError(t, host.SetState(context.Background(), collectorStateScope, collectorStateID, collectorStateKey, map[string]any{
+				"last_scan_at": fixedNow.Add(-time.Hour).Format(time.RFC3339Nano), "initialized": true,
+			}))
+			defer stopPluginWorkers(p)
+
+			require.NoError(t, p.collectOnce(context.Background()))
+			require.NoError(t, p.collectOnce(context.Background()))
+			require.NoError(t, p.collectOnce(context.Background()))
+			require.NoError(t, p.collectOnce(context.Background()))
+			cp, err := p.loadCollectorCheckpoint(context.Background(), host)
+			require.NoError(t, err)
+			require.Empty(t, cp.Pending)
+			saved, found, err := p.loadReconciliationCheckpoint(context.Background(), "ws-1")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Empty(t, reconciliationRanges(saved))
+			require.Len(t, reconciliationRetries(saved), 1)
+
+		})
+	}
+}

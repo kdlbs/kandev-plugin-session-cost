@@ -97,6 +97,53 @@ func TestUsageHistoryPrivacyLegacySnapshotsAreScrubbedWithoutReplay(t *testing.T
 	require.Equal(t, false, receipt["Accepted"])
 }
 
+func TestUsageHistoryPrivacyUpgradeScrubsRetainedSourceIdentifiers(t *testing.T) {
+	p, host := historyPlugin(t, retainedProtocolFixture{})
+	target := testTarget()
+	transcriptID := *target.ExternalSessionID
+	legacyTarget, err := json.Marshal(map[string]any{
+		"subject_binding":     target.SubjectBinding,
+		"task_id":             target.TaskID,
+		"session_id":          *target.SessionID,
+		"external_session_id": transcriptID,
+		"source_scope_status": "eligible",
+	})
+	require.NoError(t, err)
+	require.NoError(t, host.SetState(context.Background(), "plugin", "usage-target-v1", targetCacheKey("ws-1", target.TaskID, *target.SessionID), map[string]any{"json": string(legacyTarget)}))
+	require.NoError(t, host.SetState(context.Background(), "plugin", collectorStateID, collectorStateKey, map[string]any{
+		"last_scan_at": "2026-10-26T12:00:00Z",
+		"initialized":  true,
+		"pending": map[string]any{
+			*target.SessionID: map[string]any{
+				"task_id": target.TaskID, "workspace_id": "ws-1", "acp_session_id": transcriptID,
+				"subject_binding": target.SubjectBinding, "state": "COMPLETED",
+			},
+		},
+	}))
+	require.NoError(t, host.SetState(context.Background(), "plugin", "usage-state-privacy-v2", "completed", map[string]any{"json": `{"Version":2,"Complete":true}`}))
+
+	require.NoError(t, p.ensureUsageStatePrivacy(context.Background()))
+	targetState, found, err := host.GetState(context.Background(), "plugin", "usage-target-v1", targetCacheKey("ws-1", target.TaskID, *target.SessionID))
+	require.NoError(t, err)
+	require.True(t, found)
+	targetJSON := targetState["json"].(string)
+	require.NotContains(t, targetJSON, transcriptID, "retained target state stores only a hash of the source identifier")
+	var targetMetadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(targetJSON), &targetMetadata))
+	require.Equal(t, target.SubjectBinding, targetMetadata["subject_binding"])
+	require.NotEmpty(t, targetMetadata["external_session_id_hash"])
+
+	checkpoint, err := p.loadCollectorCheckpoint(context.Background(), host)
+	require.NoError(t, err)
+	require.Equal(t, target.SubjectBinding, checkpoint.Pending[*target.SessionID].SubjectBinding)
+	checkpointState, found, err := host.GetState(context.Background(), collectorStateScope, collectorStateID, collectorStateKey)
+	require.NoError(t, err)
+	require.True(t, found)
+	encodedCheckpoint, err := json.Marshal(checkpointState)
+	require.NoError(t, err)
+	require.NotContains(t, string(encodedCheckpoint), transcriptID, "collector checkpoints do not retain raw transcript identifiers")
+}
+
 func assertNoAccountingAmountsInState(t *testing.T, host *fakeHost) {
 	t.Helper()
 	canonical, err := host.ListState(context.Background(), "plugin", "canonical-usage-v1")
