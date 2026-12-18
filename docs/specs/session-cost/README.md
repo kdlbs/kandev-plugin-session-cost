@@ -18,7 +18,7 @@ The same owner defines backend behavior and desktop and phone outcomes.
 ## Boundaries
 
 Kandev owns plugin execution, HTTP transport, authentication, and native UI primitives.
-The plugin uses the SDK revision in `.kandev-sdk-ref` and keeps its existing API v1 manifest and read-only capability.
+Session Cost owns package identity, SDK selection and preview distribution. Kandev owns SDK publication and Host compatibility checks.
 It does not own host request timeouts or tokscale's transcript format.
 
 ## Documentation

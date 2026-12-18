@@ -75,9 +75,15 @@ export async function installSessionCostPackage(testPage, packagePath, expect) {
   await testPage.goto("/settings/plugins");
   await testPage.getByTestId("install-plugin-trigger").click();
   await expect(testPage.getByTestId("install-plugin-dialog")).toBeVisible();
-  await testPage.getByTestId("install-plugin-tab-upload").click();
-  await testPage.getByTestId("install-plugin-file-input").setInputFiles(packagePath);
-  await testPage.getByTestId("install-plugin-upload-submit").click();
+  if (packagePath.startsWith("https://")) {
+    await testPage.getByTestId("install-plugin-tab-url").click();
+    await testPage.getByTestId("install-plugin-url-input").fill(packagePath);
+    await testPage.getByTestId("install-plugin-url-submit").click();
+  } else {
+    await testPage.getByTestId("install-plugin-tab-upload").click();
+    await testPage.getByTestId("install-plugin-file-input").setInputFiles(packagePath);
+    await testPage.getByTestId("install-plugin-upload-submit").click();
+  }
   await expect(testPage.getByTestId("install-plugin-dialog")).toBeHidden({ timeout: 30_000 });
   await expect(testPage.getByTestId("plugin-row-kandev-session-cost")).toBeVisible();
 }

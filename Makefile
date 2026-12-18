@@ -2,6 +2,8 @@
 
 BIN := bin/kandev-session-cost
 VERSION := 0.10.0
+PACKAGE_MANIFEST ?= manifest.yaml
+PACK_GOFLAGS ?= $(GOFLAGS)
 STAGE := .build/stage
 PKG_OUT := kandev-session-cost-$(VERSION).tar.gz
 KANDEV_PACK_ROOT ?= ../kandev-pack
@@ -57,28 +59,33 @@ vet:
 	go vet ./server/...
 
 ## Build every plugin platform using source-reader binaries built on native CI runners.
-package: sdk-check check-reader-artifacts
+package: sdk-check assemble
+
+.PHONY: assemble assemble-host
+assemble: check-reader-artifacts
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
-	cp manifest.yaml $(STAGE)/manifest.yaml
+	cp "$(PACKAGE_MANIFEST)" $(STAGE)/manifest.yaml
 	cp -r ui $(STAGE)/ui
 	scripts/build-plugin.sh linux amd64 $(READER_ARTIFACTS)/source-reader-linux-amd64.bin $(STAGE)/server/plugin-linux-amd64
 	scripts/build-plugin.sh linux arm64 $(READER_ARTIFACTS)/source-reader-linux-arm64.bin $(STAGE)/server/plugin-linux-arm64
 	scripts/build-plugin.sh darwin amd64 $(READER_ARTIFACTS)/source-reader-darwin-amd64.bin $(STAGE)/server/plugin-darwin-amd64
 	scripts/build-plugin.sh darwin arm64 $(READER_ARTIFACTS)/source-reader-darwin-arm64.bin $(STAGE)/server/plugin-darwin-arm64
 	scripts/build-plugin.sh windows amd64 $(READER_ARTIFACTS)/source-reader-windows-amd64.bin $(STAGE)/server/plugin-windows-amd64.exe
-	cd "$(KANDEV_PACK_BACKEND)" && go run ./cmd/plugin-pack -dir $(CURDIR)/$(STAGE) -out $(CURDIR)/$(PKG_OUT)
+	cd "$(KANDEV_PACK_BACKEND)" && GOFLAGS="$(PACK_GOFLAGS)" go run ./cmd/plugin-pack -dir $(CURDIR)/$(STAGE) -out $(CURDIR)/$(PKG_OUT)
 	rm -rf $(STAGE)
 	@echo "Wrote $(PKG_OUT)"
 
 ## Package only the current platform, building its source reader locally.
-package-host: sdk-check reader-host
+package-host: sdk-check assemble-host
+
+assemble-host: reader-host
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
-	cp manifest.yaml $(STAGE)/manifest.yaml
+	cp "$(PACKAGE_MANIFEST)" $(STAGE)/manifest.yaml
 	cp -r ui $(STAGE)/ui
 	scripts/build-plugin.sh "$$(go env GOOS)" "$$(go env GOARCH)" "$(HOST_READER)" "$(STAGE)/server/plugin-$$(go env GOOS)-$$(go env GOARCH)$$(go env GOEXE)"
-	cd "$(KANDEV_PACK_BACKEND)" && go run ./cmd/plugin-pack -dir $(CURDIR)/$(STAGE) -out $(CURDIR)/$(PKG_OUT) -platform-only
+	cd "$(KANDEV_PACK_BACKEND)" && GOFLAGS="$(PACK_GOFLAGS)" go run ./cmd/plugin-pack -dir $(CURDIR)/$(STAGE) -out $(CURDIR)/$(PKG_OUT) -platform-only
 	rm -rf $(STAGE)
 	@echo "Wrote $(PKG_OUT)"
 
@@ -103,3 +110,14 @@ verify-package: package
 
 clean:
 	rm -rf bin $(STAGE) .build kandev-session-cost-*.tar.gz server/reader_assets
+
+.PHONY: preview-check preview-package-host preview-verify-package
+preview-check:
+	sh scripts/test-preview-sdk.sh
+	sh scripts/preview-sdk.sh check
+
+preview-package-host:
+	sh scripts/preview-sdk.sh host
+
+preview-verify-package:
+	sh scripts/preview-sdk.sh full

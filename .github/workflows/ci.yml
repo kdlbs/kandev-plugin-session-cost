@@ -33,25 +33,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Check module files are tidy
+      - name: Check formatting, isolated preview SDK, vet and tests
         working-directory: plugin
-        run: |
-          set -euo pipefail
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum
-
-      - name: Check formatting
-        working-directory: plugin
-        run: make check-format
-
-      - name: Vet
-        working-directory: plugin
-        run: make vet
-
-      - name: Test
-        working-directory: plugin
-        run: make test
-
-      - name: Check SDK compatibility
-        working-directory: plugin
-        run: make sdk-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make check-format preview-check
