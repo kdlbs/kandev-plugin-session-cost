@@ -1005,6 +1005,10 @@ function makeSessionCostAction(host) {
             inlineCost(h, loaded),
           );
 
+    // No session yet (e.g. a quick chat before its first message): nothing to cost.
+    // Kept after every hook call so hook order stays stable when a session appears.
+    if (!activeSession) return null;
+
     return h(
       Tooltip,
       {

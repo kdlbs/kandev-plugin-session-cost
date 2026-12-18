@@ -331,7 +331,7 @@ function createActionHarness(options = {}) {
   );
 
   react.mount(options.settings ? Settings : Action, {
-    slotProps: {
+    slotProps: options.slotProps || {
       taskId: "task-1",
       activeSessionId: "session-1",
       sessionIds: ["session-1"],
@@ -423,6 +423,22 @@ test("new hosts render one localized Action without plugin shell styles", async 
   assert.doesNotMatch(view.text(), /Tokscale model cost estimate|Estimativa do Tokscale para o custo do modelo/);
   assert.match(view.text(), /Entrada10/);
   assert.equal(view.refresh().props["aria-label"], "Atualizar o custo da sessão");
+});
+
+test("no session, renders nothing", () => {
+  for (const action of [false, true]) {
+    const view = createActionHarness({
+      action,
+      slotProps: { taskId: "task-1", activeSessionId: null, sessionIds: [] },
+    });
+
+    assert.equal(view.tree(), null);
+    assert.equal(view.requests.length, 0);
+
+    view.rerender({ taskId: "task-1", activeSessionId: "session-1", sessionIds: ["session-1"] });
+    assert.equal(view.trigger().props.id, "session-cost-action");
+    assert.equal(view.requests.length, 0);
+  }
 });
 
 test("unsupported usage guidance names both remedies in every locale", () => {
