@@ -124,7 +124,7 @@ func TestReviewSegmentsUnsupportedSchemaNeverDowngradesUncertainReceipt(t *testi
 }
 
 func TestReviewSegmentsOrdinaryTokscaleCannotInventProviderPartitions(t *testing.T) {
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"a","provider":"p1","input":1},{"sessionId":"transcript-1","model":"a","provider":"p2","input":2}]}`)
+	response := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"a","provider":"p1","input":1},{"sessionId":"00000000-0000-7000-8000-000000000001","model":"a","provider":"p2","input":2}]}`)
 	calls := 0
 	p, _ := historyPlugin(t, retainedProtocolFixture{report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
 		calls++

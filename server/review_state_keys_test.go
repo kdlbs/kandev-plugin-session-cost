@@ -122,7 +122,7 @@ type reviewMigrationProgress struct {
 
 func migrationProgress(t *testing.T, host pluginsdk.Host) reviewMigrationProgress {
 	t.Helper()
-	entry, found, err := host.GetState(context.Background(), "plugin", "usage-state-privacy-v2", "completed")
+	entry, found, err := host.GetState(context.Background(), "plugin", "usage-state-privacy-v3", "completed")
 	require.NoError(t, err)
 	require.True(t, found)
 	var progress reviewMigrationProgress
@@ -135,6 +135,13 @@ func migrationPlugin(t *testing.T, host pluginsdk.Host) *plugin {
 	p := newPlugin()
 	p.UnimplementedPlugin.SetHost(host)
 	t.Cleanup(p.Close)
+	return p
+}
+
+func migrationPluginWithOwnershipFixture(t *testing.T, host pluginsdk.Host, fixtureHost *retainedFixtureHost) *plugin {
+	t.Helper()
+	p := migrationPlugin(t, host)
+	attachProtocolOwnershipFixture(t, p, fixtureHost)
 	return p
 }
 
@@ -239,11 +246,11 @@ func TestReviewSDKBrokerLegacyCleanupPagesLargeArchiveAndResumesEachKey(t *testi
 	}
 	host.mu.Lock()
 	require.Zero(t, host.wholeLists)
-	require.Len(t, host.queries, 6, "each namespace has three key pages; a partial page is durable, not re-enumerated")
+	require.Len(t, host.queries, 8, "each namespace has durable key pages; a partial page is not re-enumerated")
 	for i, query := range host.queries {
 		require.Equal(t, "plugin", query.Scope)
 		require.Equal(t, 200, query.Limit)
-		if i%3 == 0 {
+		if i >= 6 || i%3 == 0 {
 			require.Empty(t, query.Cursor)
 		} else {
 			require.Contains(t, query.Cursor, "keys.fixture+/=")
@@ -258,7 +265,7 @@ func TestReviewSDKBrokerLegacyCleanupPagesLargeArchiveAndResumesEachKey(t *testi
 	p = migrationPlugin(t, bridge)
 	require.NoError(t, p.ensureUsageStatePrivacy(ctx))
 	host.mu.Lock()
-	require.Len(t, host.queries, 6)
+	require.Len(t, host.queries, 8)
 	host.mu.Unlock()
 }
 
@@ -269,7 +276,7 @@ func TestReviewSDKBrokerLegacyCleanupRetriesUnacknowledgedSanitization(t *testin
 	var failProgress atomic.Bool
 	failProgress.Store(true)
 	host.beforeSet = func(id, _ string, value map[string]any) error {
-		if id == "usage-state-privacy-v2" {
+		if id == "usage-state-privacy-v3" {
 			var progress reviewMigrationProgress
 			if json.Unmarshal([]byte(value["json"].(string)), &progress) == nil && progress.Namespace == 1 && progress.PageLoaded && len(progress.PendingKeys) == 0 && failProgress.Swap(false) {
 				return status.Error(codes.Unavailable, "checkpoint write interrupted after sanitization")
@@ -290,7 +297,7 @@ func TestReviewSDKBrokerLegacyCleanupRetriesUnacknowledgedSanitization(t *testin
 	require.True(t, migrationProgress(t, bridge).Complete)
 	host.mu.Lock()
 	require.Equal(t, 2, host.pointReads["usage-observation-v1/receipt"], "an unacknowledged metadata-only rewrite is safe to repeat")
-	require.Len(t, host.queries, 2, "a restart consumes the durable page rather than enumerating it again")
+	require.Len(t, host.queries, 4, "a restart consumes the durable page rather than enumerating it again")
 	require.Zero(t, host.wholeLists)
 	host.mu.Unlock()
 }
@@ -320,7 +327,7 @@ func TestReviewSDKBrokerLegacyCleanupCapabilityAndUnsupportedDoNotFallback(t *te
 			} else {
 				require.Contains(t, err.Error(), "upgrade")
 			}
-			_, found, err := host.fakeHost.GetState(context.Background(), "plugin", "usage-state-privacy-v2", "completed")
+			_, found, err := host.fakeHost.GetState(context.Background(), "plugin", "usage-state-privacy-v3", "completed")
 			require.NoError(t, err)
 			require.False(t, found, "an unsupported or denied cleanup cannot certify a legacy archive")
 			_, found, err = host.fakeHost.GetState(context.Background(), "plugin", "canonical-usage-v1", "orphan")
@@ -359,7 +366,7 @@ func TestReviewSDKBrokerLegacyCleanupCancelsWithoutSkippingPendingKey(t *testing
 	require.True(t, migrationProgress(t, bridge).Complete)
 	assertNoAccountingAmountsInState(t, host.fakeHost)
 	host.mu.Lock()
-	require.Len(t, host.queries, 2, "cancellation preserves the loaded page for the next process")
+	require.Len(t, host.queries, 4, "cancellation preserves the loaded page for the next process")
 	require.Zero(t, host.wholeLists)
 	host.mu.Unlock()
 }
@@ -479,7 +486,7 @@ func TestReviewSDKBrokerLegacyCleanupContinuesAfterBoundedStartupAndStopsOnClose
 			assertNoAccountingAmountsInState(t, host.fakeHost)
 			host.mu.Lock()
 			require.Zero(t, host.wholeLists)
-			require.Len(t, host.queries, 3)
+			require.Len(t, host.queries, 5)
 			host.mu.Unlock()
 		})
 	}

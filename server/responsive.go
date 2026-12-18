@@ -20,6 +20,12 @@ func (p *plugin) Close() {
 		p.collectorCancel()
 	}
 	p.collectorMu.Unlock()
+	p.reconcileMu.Lock()
+	p.reconcileClosed = true
+	for _, cancel := range p.reconcileWorkers {
+		cancel()
+	}
+	p.reconcileMu.Unlock()
 	p.importMu.Lock()
 	p.importShuttingDown = true
 	activeImport := p.importActive
@@ -31,6 +37,13 @@ func (p *plugin) Close() {
 	}
 	if p.toolbar != nil {
 		p.toolbar.Close()
+	}
+	p.ownershipMu.Lock()
+	p.ownershipClosed = true
+	ownershipReports := p.ownershipReports
+	p.ownershipMu.Unlock()
+	if ownershipReports != nil {
+		ownershipReports.Close()
 	}
 	p.reportMu.Lock()
 	reports := p.reports
@@ -66,6 +79,37 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	if hasSaved && saved.Found && cfg[configKeyCollect] != true {
 		return saved, nil
 	}
+	ownershipReady := cfg[configKeyCollect] == true && p.ownershipSourceReady(ctx)
+	if ownershipReady && !refresh {
+		p.toolbar.mu.Lock()
+		failure := p.toolbar.failure
+		p.toolbar.mu.Unlock()
+		if failure != nil && p.now().Sub(failure.at) < p.toolbar.cooldown {
+			if hasSaved && saved != nil {
+				stale := *saved
+				stale.Stale = true
+				stale.ReportState = reportStateFailed
+				stale.ReportError = failure.code
+				return &stale, nil
+			}
+			failed := p.canonicalReadFailure(sessionID, warn, high)
+			failed.ReportState = reportStateFailed
+			failed.ReportError = failure.code
+			return failed, nil
+		}
+		if hasSaved && (saved.Found || saved.CanonicalPending) && failure == nil {
+			if saved.CanonicalPending {
+				saved.ReportState = reportStatePending
+			} else {
+				if target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, saved.ACPSessionID); targetErr == nil &&
+					p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
+					return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
+				}
+				saved.ReportState = reportStateReady
+			}
+			return saved, nil
+		}
+	}
 	p.toolbar.mu.Lock()
 	active := p.toolbar.active
 	failure := p.toolbar.failure != nil
@@ -77,7 +121,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		}
 		return ""
 	}())
-	if hasSaved && (saved.Found || saved.CanonicalPending) && !refresh && !active && (saved.CanonicalPending || (!failure && (snapshot == nil || !snapshot.generatedAt.After(savedAt)))) {
+	if !ownershipReady && hasSaved && (saved.Found || saved.CanonicalPending) && !refresh && !active && (saved.CanonicalPending || (!failure && (snapshot == nil || !snapshot.generatedAt.After(savedAt)))) {
 		if saved.CanonicalPending {
 			saved.ReportState = reportStatePending
 		} else {
@@ -104,11 +148,28 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		response.Tokscale.Installed = false
 		return &response, nil
 	}
+	command, _ := cfg[configKeyCommand].(string)
+	cmd := resolveCommand(strings.TrimSpace(command), p.lookPath)
+	if ownershipReady && (!hasSaved || refresh || failure) {
+		target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, acpID)
+		if targetErr != nil {
+			return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
+		}
+		if p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
+			return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
+		}
+		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target); writeErr != nil {
+			return p.unavailableSource(saved, sessionID, warn, high, writeErr), nil
+		}
+		pending := p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high)
+		pending.Tokscale.Command = commandDisplay(cmd)
+		pending.Tokscale.Source = cmd.Source
+		pending.Tokscale.Installed = true
+		return pending, nil
+	}
 	if err := p.preflightSource(ctx, workspaceID, taskID, sessionID, acpID); err != nil {
 		return p.unavailableSource(saved, sessionID, warn, high, err), nil
 	}
-	command, _ := cfg[configKeyCommand].(string)
-	cmd := resolveCommand(strings.TrimSpace(command), p.lookPath)
 	view := p.toolbar.Request(cmd, refresh)
 	if view.snapshot != nil {
 		response = responseForEntries(sessionID, acpID, view.snapshot.entries, warn, high, view.snapshot.generatedAt)
@@ -121,11 +182,13 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		response = *saved
 	}
 	if cfg[configKeyCollect] == true {
-		if view.state == reportStateReady && response.Found && !response.Saved {
-			writeErr := p.persistSessionUsage(ctx, workspaceID, taskID, sessionID, &response)
-			response = *p.canonicalUsageAfterWrite(ctx, workspaceID, taskID, sessionID, &response, saved, writeErr)
-		} else if hasSaved {
+		if hasSaved && (!response.Found || response.Saved) {
 			response = *saved
+		} else if response.Found {
+			response.Compatibility = "upgrade_required"
+			response.ReportState = reportStateFailed
+			response.ReportError = reportErrorUnavailable
+			response.Error = errUsageHistoryUnsupported.Error()
 		} else {
 			response = responseForEntries(sessionID, acpID, nil, warn, high, p.now())
 			response.CostKnown = false

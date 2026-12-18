@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,7 +37,7 @@ func TestReviewSourceContractOnlyExplicitEligibleAllowsRawUsage(t *testing.T) {
 				var runs atomic.Int32
 				p.run = func(context.Context, string, ...string) ([]byte, error) {
 					runs.Add(1)
-					return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":99}]}`), nil
+					return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":99}]}`), nil
 				}
 				var response *sessionCostResponse
 				var err error
@@ -54,7 +56,7 @@ func TestReviewSourceContractOnlyExplicitEligibleAllowsRawUsage(t *testing.T) {
 				case "collector":
 					err = p.collectOnce(context.Background())
 				case "adapter":
-					_, err = (tokscaleUsageAdapter{}).observations(target, parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","input":999}]}`), usageCoverage{})
+					_, err = (tokscaleUsageAdapter{}).observations(target, parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","input":999}]}`), usageCoverage{})
 				}
 				if response != nil {
 					require.NoError(t, err)
@@ -90,7 +92,18 @@ func TestReviewSourceContractCachedEligibilityCannotSuppressCurrentCheck(t *test
 		reports.Add(1)
 		return acceptedBatch(batch), nil
 	}})
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`)
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+		entries := make([]sessionModelEntry, 0, len(request.Targets))
+		targets := make(map[string]sourceTargetResult, len(request.Targets))
+		for _, source := range request.Targets {
+			targets[source.Key] = sourceTargetResult{Status: sourceTargetReady, Fingerprint: "cached-check-fingerprint"}
+			if !request.MetadataOnly {
+				entries = append(entries, sessionModelEntry{SessionID: source.TranscriptID, Model: "m", Input: 7, SourceRecordID: "record"})
+			}
+		}
+		return combinedSourceReport{Lifetime: entries, Daily: []sessionModelEntry{}, Targets: targets}
+	})
+	response := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7}]}`)
 	require.NoError(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", response))
 	before := queries.Load()
 	unsafe.Store(true)
@@ -204,7 +217,7 @@ func TestReviewSourceContractRevocationDuringReportWithholdsRawSnapshot(t *testi
 			p.run = func(context.Context, string, ...string) ([]byte, error) {
 				runs.Add(1)
 				revoked.Store(true)
-				return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":99}]}`), nil
+				return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":99}]}`), nil
 			}
 			var result *sessionCostResponse
 			var err error
@@ -259,7 +272,13 @@ func TestReviewSourceContractUnsafeImportCannotUseLiveDatesOrTranscript(t *testi
 			require.True(t, found)
 			require.Equal(t, importStatusCompleted, state.Status)
 			require.Equal(t, 1, state.SessionsFound)
-			require.Equal(t, 1, state.SessionsSkipped, "an ineligible target is a skip, not a Host upgrade gap")
+			if scope == "mixed" {
+				require.Equal(t, 1, state.SessionsSkipped, "a mixed source scope is proven unsafe")
+				require.Zero(t, importUnverifiedCount(t, state))
+			} else {
+				require.Zero(t, state.SessionsSkipped, "an unknown scope is not proven unsafe")
+				require.Equal(t, 1, importUnverifiedCount(t, state))
+			}
 			require.Zero(t, state.SessionsImported)
 			require.Zero(t, state.SessionsMissing, "unavailable scope is not a measured missing-source result")
 			require.Zero(t, runs.Load())
@@ -287,7 +306,7 @@ func TestReviewSourceContractPreparingRejectsMembershipAndHonorsCancellation(t *
 		cancel()
 		return pluginsdk.UsageCollectionTargetPageV1{Preparing: true}, nil
 	}})
-	_, err := p.resolveCurrentUsageTarget(ctx, "ws", "task-1", "session-1", "transcript-1")
+	_, err := p.resolveCurrentUsageTarget(ctx, "ws", "task-1", "session-1", "00000000-0000-7000-8000-000000000001")
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int32(1), calls.Load())
 }
@@ -298,6 +317,9 @@ func TestReviewSourceContractImportRestartsPreparationAndRevalidatesLegacyTarget
 			var preparations atomic.Int32
 			var reports atomic.Int32
 			p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+				if query.CurrentTarget != nil {
+					return pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true, Targets: []pluginsdk.UsageCollectionTargetV1{eligibleTestTarget()}}, nil
+				}
 				if query.CurrentTarget == nil && query.SnapshotID == "" && preparations.Add(1) <= 2 {
 					return pluginsdk.UsageCollectionTargetPageV1{Preparing: true}, nil
 				}
@@ -312,19 +334,46 @@ func TestReviewSourceContractImportRestartsPreparationAndRevalidatesLegacyTarget
 			}
 			require.NoError(t, p.writeHistoricalImportState(context.Background(), "ws", state, true))
 			p.Close()
-			restarted := migrationPlugin(t, host)
+			restarted := newPlugin()
+			restarted.UnimplementedPlugin.SetHost(host)
+			t.Cleanup(restarted.Close)
+			attachProtocolOwnershipFixture(t, restarted, host)
 			restarted.importWait = func(context.Context) bool { return true }
 			restarted.lookPath = noLookPath
-			restarted.run = func(context.Context, string, ...string) ([]byte, error) {
-				stored, found, err := restarted.loadHistoricalImportState(context.Background(), "ws")
-				require.NoError(t, err)
-				require.True(t, found)
-				require.Equal(t, "prepared", stored.SnapshotID)
-				require.Equal(t, importPhaseScanning, stored.Phase, "membership is frozen before external collection")
-				require.Zero(t, stored.SessionsImported)
-				return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`), nil
+			enableCollectorSourceReader(t)
+			callbackErrors := make(chan error, 1)
+			var callbackErrorOnce sync.Once
+			var readerCallbacks atomic.Int32
+			reportCallbackError := func(err error) {
+				callbackErrorOnce.Do(func() { callbackErrors <- err })
 			}
+			restarted.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+				readerCallbacks.Add(1)
+				stored, found, err := restarted.loadHistoricalImportState(context.Background(), "ws")
+				if err != nil {
+					reportCallbackError(fmt.Errorf("load ownership checkpoint in reader callback: %w", err))
+				} else if !found {
+					reportCallbackError(errors.New("ownership checkpoint was not found in reader callback"))
+				} else if stored.SnapshotID != "prepared" || stored.Phase != importPhaseDaily || stored.SessionsImported != 0 {
+					reportCallbackError(fmt.Errorf("reader callback observed unexpected frozen checkpoint state (phase_daily=%t, imported_zero=%t, snapshot_present=%t)",
+						stored.Phase == importPhaseDaily, stored.SessionsImported == 0, stored.SnapshotID != ""))
+				}
+				targets := make(map[string]sourceTargetResult, len(request.Targets))
+				for _, target := range request.Targets {
+					targets[target.Key] = sourceTargetResult{Status: sourceTargetReady, Fingerprint: "fixture-v1"}
+				}
+				return combinedSourceReport{
+					Lifetime: []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Input: 7}},
+					Daily:    []sessionModelEntry{}, Targets: targets,
+				}
+			})
 			restarted.runHistoricalImport(context.Background(), "ws")
+			require.NotZero(t, readerCallbacks.Load(), "the ownership reader validates the checkpoint before collecting")
+			select {
+			case callbackErr := <-callbackErrors:
+				require.NoError(t, callbackErr)
+			default:
+			}
 			stored, found, err := restarted.loadHistoricalImportState(context.Background(), "ws")
 			require.NoError(t, err)
 			require.True(t, found)

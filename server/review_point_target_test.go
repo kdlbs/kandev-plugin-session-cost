@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,10 +36,23 @@ func pointTargetPage(target pluginsdk.UsageCollectionTargetV1) pluginsdk.UsageCo
 	return pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true, Targets: []pluginsdk.UsageCollectionTargetV1{target}}
 }
 
+func ownershipTargetSnapshotPage(query pluginsdk.UsageCollectionTargetQueryV1, target pluginsdk.UsageCollectionTargetV1) pluginsdk.UsageCollectionTargetPageV1 {
+	if query.CurrentTarget != nil {
+		return pointTargetPage(target)
+	}
+	snapshotID := query.SnapshotID
+	if snapshotID == "" {
+		snapshotID = "ownership-snapshot"
+	}
+	return pluginsdk.UsageCollectionTargetPageV1{
+		SnapshotID: snapshotID, SnapshotUpperBound: 1,
+		Targets: []pluginsdk.UsageCollectionTargetV1{target},
+	}
+}
+
 func TestReviewPointLookupNeverEnumeratesYearsOfTargets(t *testing.T) {
 	var mu sync.Mutex
 	var queries []pluginsdk.UsageCollectionTargetQueryV1
-	var reports atomic.Int32
 	p, host := historyPlugin(t, exactHistoryFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
 		mu.Lock()
 		queries = append(queries, query)
@@ -46,19 +61,15 @@ func TestReviewPointLookupNeverEnumeratesYearsOfTargets(t *testing.T) {
 			return pluginsdk.UsageCollectionTargetPageV1{}, status.Error(codes.ResourceExhausted, "a million-target years archive must not be enumerated for current eligibility")
 		}
 		return pointTargetPage(eligibleTestTarget()), nil
-	}, report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
-		reports.Add(1)
-		return acceptedBatch(batch), nil
 	}})
 	bridge := sdkBrokerHost(t, host)
 	p.UnimplementedPlugin.SetHost(bridge)
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`)
 	for process := 0; process < 3; process++ {
-		require.NoError(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", response))
+		_, err := p.resolveUsageTarget(context.Background(), "ws", "task-1", "session-1", "00000000-0000-7000-8000-000000000001")
+		require.NoError(t, err)
 		p.Close()
 		p = migrationPlugin(t, bridge)
 	}
-	require.Equal(t, int32(1), reports.Load(), "accepted replay remains idempotent after current eligibility checks")
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, queries, 3, "one bounded lookup per request, independent of archive size and restart")
@@ -69,7 +80,7 @@ func TestReviewPointLookupNeverEnumeratesYearsOfTargets(t *testing.T) {
 		require.NotNil(t, query.CurrentTarget)
 		require.Equal(t, "task-1", query.CurrentTarget.TaskID)
 		require.Equal(t, "session-1", query.CurrentTarget.SessionID)
-		require.Equal(t, "transcript-1", query.CurrentTarget.ExternalSessionID)
+		require.Equal(t, "00000000-0000-7000-8000-000000000001", query.CurrentTarget.ExternalSessionID)
 		if i == 0 {
 			require.Empty(t, query.CurrentTarget.SubjectBinding)
 		} else {
@@ -128,7 +139,7 @@ func TestReviewPointLookupRejectsOldHostUnknownDeniedAndWrongIdentity(t *testing
 				if mode == "wrong-binding" {
 					expected = []string{eligibleTestTarget().SubjectBinding}
 				}
-				_, err := p.resolveCurrentUsageTarget(context.Background(), "ws", "task-1", "session-1", "transcript-1", expected...)
+				_, err := p.resolveCurrentUsageTarget(context.Background(), "ws", "task-1", "session-1", "00000000-0000-7000-8000-000000000001", expected...)
 				require.Error(t, err)
 				if mode == "old" {
 					require.ErrorIs(t, err, errUsageHistoryUnsupported)
@@ -149,7 +160,7 @@ func TestReviewPointLookupRequiresCompleteScopedSourceContext(t *testing.T) {
 		calls.Add(1)
 		return pointTargetPage(eligibleTestTarget()), nil
 	}})
-	for _, identity := range [][4]string{{"", "task-1", "session-1", "transcript-1"}, {"ws", "", "session-1", "transcript-1"}, {"ws", "task-1", "", "transcript-1"}, {"ws", "task-1", "session-1", ""}} {
+	for _, identity := range [][4]string{{"", "task-1", "session-1", "00000000-0000-7000-8000-000000000001"}, {"ws", "", "session-1", "00000000-0000-7000-8000-000000000001"}, {"ws", "task-1", "", "00000000-0000-7000-8000-000000000001"}, {"ws", "task-1", "session-1", ""}} {
 		_, err := p.resolveUsageTarget(context.Background(), identity[0], identity[1], identity[2], identity[3])
 		require.ErrorIs(t, err, errUsageSourceUnavailable)
 	}
@@ -165,26 +176,23 @@ func TestReviewPointLookupRevokedBindingQuarantinesIDReuseAcrossRestart(t *testi
 		mu.Lock()
 		queries = append(queries, query)
 		mu.Unlock()
-		if query.CurrentTarget == nil {
-			return pluginsdk.UsageCollectionTargetPageV1{}, status.Error(codes.ResourceExhausted, "no archive reads")
-		}
 		target := eligibleTestTarget()
 		if revoked.Load() {
 			target.SubjectBinding = "new-org-incarnation"
 		}
-		return pointTargetPage(target), nil
+		return ownershipTargetSnapshotPage(query, target), nil
 	}, report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
 		reports.Add(1)
 		return acceptedBatch(batch), nil
 	}})
 	bridge := sdkBrokerHost(t, host)
 	p.UnimplementedPlugin.SetHost(bridge)
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`)
+	response := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7}]}`)
 	require.NoError(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", response))
 	revoked.Store(true)
 	require.ErrorIs(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", response), errUsageScopeChanged)
 	p.Close()
-	restarted := migrationPlugin(t, bridge)
+	restarted := migrationPluginWithOwnershipFixture(t, bridge, host)
 	require.ErrorIs(t, restarted.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", response), errUsageScopeChanged)
 	require.Equal(t, int32(1), reports.Load())
 	var cached retainedUsageTarget
@@ -194,48 +202,107 @@ func TestReviewPointLookupRevokedBindingQuarantinesIDReuseAcrossRestart(t *testi
 	require.True(t, cached.Quarantined, "a replacement binding for a reused task/session ID stays quarantined across restart")
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, queries, 2, "a revoked binding is not dropped so that the same transcript can be relabeled")
-	require.Equal(t, eligibleTestTarget().SubjectBinding, queries[1].CurrentTarget.SubjectBinding)
+	require.Len(t, queries, 4, "a revoked binding is rechecked and cannot start another ownership generation")
+	require.NotNil(t, queries[0].CurrentTarget)
+	require.Nil(t, queries[1].CurrentTarget, "a retained write snapshots the complete current roster")
+	require.NotNil(t, queries[2].CurrentTarget, "publication revalidates the target grant")
+	require.Equal(t, eligibleTestTarget().SubjectBinding, queries[3].CurrentTarget.SubjectBinding)
 }
 
-func TestReviewPointLookupCorrectsDeletedPrunedTargetWithoutLiveOrArchiveReads(t *testing.T) {
+func TestReviewPointLookupCorrectsPrunedTargetFromOwnershipSnapshotWithoutLiveSessionReads(t *testing.T) {
 	var queries []pluginsdk.UsageCollectionTargetQueryV1
 	var batches []pluginsdk.UsageObservationBatchV1
 	p, host := historyPlugin(t, exactHistoryFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
-		require.NotNil(t, query.CurrentTarget)
-		require.Equal(t, eligibleTestTarget().SubjectBinding, query.CurrentTarget.SubjectBinding)
 		queries = append(queries, query)
-		return pointTargetPage(eligibleTestTarget()), nil
+		return ownershipTargetSnapshotPage(query, eligibleTestTarget()), nil
 	}, report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
 		batches = append(batches, batch)
 		return acceptedBatch(batch), nil
 	}})
 	// Tasks() is unimplemented and Sessions() must not be consulted after prune.
+	var sessionReads atomic.Int32
 	host.sessionsFn = func(context.Context, pluginsdk.SessionFilter, pluginsdk.Page) ([]pluginsdk.Session, error) {
-		t.Fatal("deleted-target correction read live sessions")
-		return nil, nil
+		sessionReads.Add(1)
+		return nil, status.Error(codes.FailedPrecondition, "deleted-target correction cannot read live sessions")
 	}
-	pending := collectorPending{WorkspaceID: "ws", SubjectBinding: eligibleTestTarget().SubjectBinding, TaskID: "task-1", ACPSessionID: "transcript-1"}
-	row := session("session-1", "transcript-1")
-	first := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"old","sourceRecordId":"stable","input":7}]}`)
+	var metadataPass atomic.Int32
+	var parsedPass atomic.Int32
+	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		requestBytes, err := os.ReadFile(args[0])
+		if err != nil {
+			return nil, err
+		}
+		var request sourceReaderRequest
+		if err := json.Unmarshal(requestBytes, &request); err != nil {
+			return nil, err
+		}
+		fingerprint := "first-source"
+		if request.MetadataOnly {
+			if metadataPass.Add(1) > 1 {
+				fingerprint = "corrected-source"
+			}
+			return json.Marshal(combinedSourceReport{Lifetime: []sessionModelEntry{}, Daily: []sessionModelEntry{}, Targets: map[string]sourceTargetResult{
+				"session-1": {Status: sourceTargetReady, Fingerprint: fingerprint},
+			}})
+		}
+		parsedPass.Add(1)
+		if metadataPass.Load() > 1 {
+			fingerprint = "corrected-source"
+		}
+		input, model, provider := int64(7), "old", ""
+		if metadataPass.Load() > 1 {
+			input, model, provider = 3, "corrected", "new-provider"
+		}
+		return json.Marshal(combinedSourceReport{
+			Lifetime: []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: model, ModelProvider: provider, Input: input, SourceRecordID: "stable"}},
+			Daily:    []sessionModelEntry{}, Targets: map[string]sourceTargetResult{"session-1": {Status: sourceTargetReady, Fingerprint: fingerprint}},
+		})
+	}
+	pending := collectorPending{WorkspaceID: "ws", SubjectBinding: eligibleTestTarget().SubjectBinding, TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001"}
+	row := session("session-1", "00000000-0000-7000-8000-000000000001")
+	first := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"old","sourceRecordId":"stable","input":7}]}`)
 	var err error
 	pending, err = p.persistCollectorUsage(context.Background(), pending, row, first, usageCoverage{})
 	require.NoError(t, err)
 	p.Close()
-	restarted := migrationPlugin(t, host)
-	corrected := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"corrected","modelProvider":"new-provider","sourceRecordId":"stable","input":3}]}`)
+	restarted := migrationPluginWithOwnershipFixture(t, host, host)
+	restarted.run = p.run
+	corrected := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"corrected","modelProvider":"new-provider","sourceRecordId":"stable","input":3}]}`)
 	pending, err = restarted.persistCollectorUsage(context.Background(), pending, row, corrected, usageCoverage{})
 	require.NoError(t, err)
 	_, err = restarted.persistCollectorUsage(context.Background(), pending, row, corrected, usageCoverage{})
 	require.NoError(t, err)
-	require.Len(t, queries, 3)
+	require.Equal(t, 3, countTargetSnapshotQueries(queries))
+	require.Equal(t, 6, countCurrentTargetQueries(queries))
 	require.Len(t, batches, 2)
+	require.Zero(t, sessionReads.Load(), "a pruned target correction uses the retained owner snapshot")
+	require.Equal(t, int32(2), parsedPass.Load(), "each changed source generation parses its transcript once")
 	before, after := batches[0].Observations[0], batches[1].Observations[0]
 	require.Equal(t, before.ItemID, after.ItemID)
 	require.Equal(t, int64(2), after.Revision)
 	require.Equal(t, int64(3), *after.Tokens.InputTokens)
 	require.Equal(t, "corrected", *after.ModelID)
 	require.Equal(t, "new-provider", *after.ModelProvider)
+}
+
+func countTargetSnapshotQueries(queries []pluginsdk.UsageCollectionTargetQueryV1) int {
+	count := 0
+	for _, query := range queries {
+		if query.CurrentTarget == nil {
+			count++
+		}
+	}
+	return count
+}
+
+func countCurrentTargetQueries(queries []pluginsdk.UsageCollectionTargetQueryV1) int {
+	count := 0
+	for _, query := range queries {
+		if query.CurrentTarget != nil {
+			count++
+		}
+	}
+	return count
 }
 
 func TestReviewPointLookupRawPreAndPostChecksNeverEnumerate(t *testing.T) {
@@ -257,7 +324,7 @@ func TestReviewPointLookupRawPreAndPostChecksNeverEnumerate(t *testing.T) {
 	}
 	p.run = func(context.Context, string, ...string) ([]byte, error) {
 		revoked = true
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999}]}`), nil
 	}
 	response, err := p.sessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)

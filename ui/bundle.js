@@ -1068,13 +1068,18 @@ var IMPORT_TRANSLATIONS = {
     importQueued: "Waiting for another import to finish.",
     importStepOne: "Step 1 of 2: Reading all-time totals",
     importStepTwo: "Step 2 of 2: Adding daily history",
-    importCompletedSummary: "Imported {{imported}} of {{found}} sessions.",
+    importCompletedSummary: "{{success}} of {{found}} sessions imported or already current.",
     importFailed: "Import stopped on {{day}}.",
     importFailedGeneric: "Import stopped.",
     importFailedHint: "Check tokscale and try again.",
     importCancelled: "Import was cancelled.",
-    importDisabled: "Enable statistics collection to import.",
+    importDisabled: "Enable Collect statistics and save changes.",
+    importActionDisabled: "Import disabled",
+    importCollectionStopped: "Import stopped because collection was turned off.",
+    importCollectionCheckFailed: "Could not check Collect statistics. Refresh settings before importing.",
     importUnsupported: "Retained usage isn't available. Update Kandev, or turn on Usage history in Settings > System > Feature Toggles.",
+    importIncomplete: "History is incomplete because some prior sources could not be verified.",
+    importLegacyReconstructionRequired: "Some previously saved usage still lacks verified source coverage. Import history rebuilds only previously confirmed sources and dates.",
     importDayProgress: "{{done}} of {{total}} days",
     importWorkingDay: "Working on {{day}}",
     importEta: "About {{duration}} left",
@@ -1084,17 +1089,44 @@ var IMPORT_TRANSLATIONS = {
     importAllTimeReady: "All-time totals are ready. Charts fill in as days finish.",
     importLeavePage: "You can leave this page.",
     importSessionsFound: "Sessions found",
-    importSessionsImported: "Imported",
+    importSessionsImported: "Imported or already current",
     importSessionsMissing: "No local transcript",
-    importSessionsSkipped: "Skipped (not safe)",
+    importSessionsSkipped: "Not eligible (unsafe source)",
+    importSessionsChanged: "Access changed",
+    importSessionsUnverified: "Source not verified",
+    importWorkspaceFallback: "Workspace {{id}}",
+    importCurrentWorkspaceFallback: "Current workspace ({{id}})",
     importLastSuccessful: "Last imported {{value}}",
     importUndated: "Some lifetime usage has no source date and stays outside dated charts.",
+    importCollectingSince: "Collecting since {{date}}",
+    importLastSync: "Last sync {{value}}",
+    importEarlierHistory: "Earlier history not imported.",
+    importImportedRange: "Imported {{ranges}}",
+    importCollectedRange: "Collected {{ranges}}",
+    importRangeFormat: "{{start}} to {{end}}",
+    importRangeSeparator: "; ",
+    importCoverageGap: "{{count}} {{unit}} missing: {{ranges}}",
+    importCoverageDayOne: "day",
+    importCoverageDayOther: "days",
+    importLastChecked: "Last checked {{value}}",
+    importLastSuccessfulCheck: "Last successful check {{value}}",
+    importReconciliationRunning: "Reconciliation is running.",
+    importReconciliationQueued: "Reconciliation is waiting to start.",
+    importReconciliationFailed: "Reconciliation failed. Try again.",
+    importReconcileNow: "Reconcile now",
+    importRebuildHistory: "Rebuild history",
+    importRebuildTitle: "Rebuild usage history?",
+    importRebuildDescription: "Re-read existing coverage for {{workspace}} over {{periods}}. This can take time.",
+    importNoCoverage: "No existing coverage",
+    importRebuildConfirm: "Rebuild history",
+    importRebuildCancel: "Cancel",
+    importRebuildPeriodSeparator: ", ",
     importStart: "Import history",
     importResume: "Resume",
     importAgain: "Import again",
     importCancel: "Cancel import",
     importWorking: "Working...",
-    importError: "Could not read import status: {{message}}",
+    importError: "Could not load import status. Refresh settings and try again.",
   },
   "pt-pt": {
     importTitle: "Importar utilização histórica",
@@ -1106,13 +1138,18 @@ var IMPORT_TRANSLATIONS = {
     importQueued: "A aguardar que outra importação termine.",
     importStepOne: "Passo 1 de 2: Ler os totais de sempre",
     importStepTwo: "Passo 2 de 2: Adicionar o histórico diário",
-    importCompletedSummary: "Importadas {{imported}} de {{found}} sessões.",
+    importCompletedSummary: "{{success}} de {{found}} sessões importadas ou já atualizadas.",
     importFailed: "A importação parou em {{day}}.",
     importFailedGeneric: "A importação parou.",
     importFailedHint: "Verifique o tokscale e tente novamente.",
     importCancelled: "A importação foi cancelada.",
-    importDisabled: "Ative a recolha de estatísticas para importar.",
+    importDisabled: "Ative “Collect statistics” e guarde as alterações.",
+    importActionDisabled: "Importação desativada",
+    importCollectionStopped: "A importação parou porque “Collect statistics” foi desativada.",
+    importCollectionCheckFailed: "Não foi possível verificar “Collect statistics”. Atualize as definições antes de importar.",
     importUnsupported: "A utilização retida não está disponível. Atualize o Kandev ou ative o Histórico de utilização em Definições > Sistema > Interruptores de funcionalidades.",
+    importIncomplete: "O histórico está incompleto porque não foi possível verificar algumas origens anteriores.",
+    importLegacyReconstructionRequired: "Parte da utilização guardada anteriormente continua sem cobertura de origem verificada. Importar histórico reconstrói apenas as origens e os períodos anteriormente confirmados.",
     importDayProgress: "{{done}} de {{total}} dias",
     importWorkingDay: "A processar {{day}}",
     importEta: "Faltam cerca de {{duration}}",
@@ -1122,17 +1159,44 @@ var IMPORT_TRANSLATIONS = {
     importAllTimeReady: "Os totais de sempre estão prontos. Os gráficos preenchem-se à medida que os dias terminam.",
     importLeavePage: "Pode sair desta página.",
     importSessionsFound: "Sessões encontradas",
-    importSessionsImported: "Importadas",
+    importSessionsImported: "Importadas ou já atualizadas",
     importSessionsMissing: "Sem transcrição local",
-    importSessionsSkipped: "Ignoradas (não seguras)",
+    importSessionsSkipped: "Não elegíveis (origem não segura)",
+    importSessionsChanged: "Acesso alterado",
+    importSessionsUnverified: "Origem não verificada",
+    importWorkspaceFallback: "Workspace {{id}}",
+    importCurrentWorkspaceFallback: "Workspace atual ({{id}})",
     importLastSuccessful: "Última importação {{value}}",
     importUndated: "Alguma utilização de sempre não tem data de origem e fica fora dos gráficos datados.",
+    importCollectingSince: "A recolher desde {{date}}",
+    importLastSync: "Última sincronização {{value}}",
+    importEarlierHistory: "O histórico anterior não foi importado.",
+    importImportedRange: "Importado {{ranges}}",
+    importCollectedRange: "Recolhido {{ranges}}",
+    importRangeFormat: "{{start}} a {{end}}",
+    importRangeSeparator: "; ",
+    importCoverageGap: "{{count}} {{unit}} sem cobertura: {{ranges}}",
+    importCoverageDayOne: "dia",
+    importCoverageDayOther: "dias",
+    importLastChecked: "Última verificação {{value}}",
+    importLastSuccessfulCheck: "Última verificação com sucesso {{value}}",
+    importReconciliationRunning: "A reconciliação está em curso.",
+    importReconciliationQueued: "A reconciliação está a aguardar para começar.",
+    importReconciliationFailed: "A reconciliação falhou. Tente novamente.",
+    importReconcileNow: "Reconciliar agora",
+    importRebuildHistory: "Reconstruir histórico",
+    importRebuildTitle: "Reconstruir o histórico de utilização?",
+    importRebuildDescription: "Voltar a ler a cobertura existente de {{workspace}} para {{periods}}. Esta operação pode demorar.",
+    importNoCoverage: "Sem cobertura existente",
+    importRebuildConfirm: "Reconstruir histórico",
+    importRebuildCancel: "Cancelar",
+    importRebuildPeriodSeparator: ", ",
     importStart: "Importar histórico",
     importResume: "Retomar",
     importAgain: "Importar novamente",
     importCancel: "Cancelar importação",
     importWorking: "A processar...",
-    importError: "Não foi possível ler o estado da importação: {{message}}",
+    importError: "Não foi possível carregar o estado da importação. Atualize as definições e tente novamente.",
   },
 };
 
@@ -1146,6 +1210,8 @@ function importStatusKey(status) {
       return "importStepOne";
     case "completed":
       return "importCompletedSummary";
+    case "incomplete":
+      return "importIncomplete";
     case "failed":
       return "importFailedGeneric";
     case "cancelled":
@@ -1172,6 +1238,85 @@ function importTranslation(t, key, values) {
   return t(key, values ? { values: values } : undefined);
 }
 
+function shortenedWorkspaceId(id) {
+  return id.length > 8 ? id.slice(-8) : id;
+}
+
+function visibleWorkspaceLabels(workspaceIds, labels) {
+  return (labels || []).filter(function (item) {
+    return item && workspaceIds.indexOf(item.id) >= 0 && typeof item.label === "string" && item.label.trim();
+  }).map(function (item) {
+    return { id: item.id, label: item.label.trim() };
+  });
+}
+
+function workspaceDisplayLabel(id, labels, t, current) {
+  var matches = labels.filter(function (item) { return item.id === id; });
+  if (matches.length) {
+    var label = matches[0].label;
+    var duplicate = labels.filter(function (item) { return item.label === label; }).length > 1;
+    return duplicate ? label + " (" + shortenedWorkspaceId(id) + ")" : label;
+  }
+  return importTranslation(t, current ? "importCurrentWorkspaceFallback" : "importWorkspaceFallback", {
+    id: shortenedWorkspaceId(id),
+  });
+}
+
+function formatImportTimestamp(value, locale) {
+  if (typeof value !== "string" || !value) return "";
+  var dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  var date = dateOnly
+    ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+    : new Date(value);
+  if (!isFinite(date.getTime())) return value;
+  try {
+    var options = dateOnly ? { dateStyle: "medium" } : { dateStyle: "medium", timeStyle: "short" };
+    return new Intl.DateTimeFormat(locale || "en", options).format(date);
+  } catch (_error) {
+    var fallbackOptions = dateOnly ? { dateStyle: "medium" } : { dateStyle: "medium", timeStyle: "short" };
+    return new Intl.DateTimeFormat("en", fallbackOptions).format(date);
+  }
+}
+
+function normalizedCoverageRanges(ranges) {
+  return (Array.isArray(ranges) ? ranges : [])
+    .map(function (range) {
+      if (!range || typeof range.start !== "string" || typeof range.end !== "string") return null;
+      var start = Date.parse(range.start + "T00:00:00Z");
+      var end = Date.parse(range.end + "T00:00:00Z");
+      if (!isFinite(start) || !isFinite(end) || end < start || new Date(start).toISOString().slice(0, 10) !== range.start || new Date(end).toISOString().slice(0, 10) !== range.end) return null;
+      return { start: range.start, end: range.end, startTime: start, endTime: end };
+    })
+    .filter(Boolean)
+    .sort(function (left, right) { return left.startTime - right.startTime || left.endTime - right.endTime; })
+    .reduce(function (merged, range) {
+      var previous = merged.length ? merged[merged.length - 1] : null;
+      if (previous && range.startTime <= previous.endTime + 24 * 60 * 60 * 1000) {
+        if (range.endTime > previous.endTime) {
+          previous.end = range.end;
+          previous.endTime = range.endTime;
+        }
+      } else {
+        merged.push({ start: range.start, end: range.end, startTime: range.startTime, endTime: range.endTime });
+      }
+      return merged;
+    }, []);
+}
+
+function formatCoverageRanges(ranges, locale, t) {
+  return normalizedCoverageRanges(ranges).map(function (range) {
+    var start = formatImportTimestamp(range.start, locale);
+    var end = formatImportTimestamp(range.end, locale);
+    return range.start === range.end ? start : importTranslation(t, "importRangeFormat", { start: start, end: end });
+  }).join(importTranslation(t, "importRangeSeparator"));
+}
+
+function coverageDayCount(ranges) {
+  return normalizedCoverageRanges(ranges).reduce(function (total, range) {
+    return total + Math.floor((range.endTime - range.startTime) / (24 * 60 * 60 * 1000)) + 1;
+  }, 0);
+}
+
 function makeHistoricalImportSettings(host) {
   var React = host.React;
   var h = host.jsx;
@@ -1188,23 +1333,43 @@ function makeHistoricalImportSettings(host) {
   var SelectItem = ui.SelectItem || null;
   var SelectTrigger = ui.SelectTrigger || null;
   var SelectValue = ui.SelectValue || null;
+  var Dialog = ui.Dialog || null;
+  var DialogContent = ui.DialogContent || null;
+  var DialogDescription = ui.DialogDescription || null;
+  var DialogHeader = ui.DialogHeader || null;
+  var DialogTitle = ui.DialogTitle || null;
+  var DialogFooter = ui.DialogFooter || null;
 
   return function HistoricalImportSettings() {
     var translation = host.i18n && host.i18n.useTranslation
       ? host.i18n.useTranslation()
       : { t: function (key) { return key; } };
     var t = translation.t;
+    var locale = translation.locale || (host.i18n && host.i18n.locale) || "en";
     var context = host.context || {};
     var initialWorkspaceIds = context.getWorkspaceIds ? context.getWorkspaceIds() : [];
     var workspaceIdsState = React.useState(Array.prototype.slice.call(initialWorkspaceIds || []));
     var workspaceIds = workspaceIdsState[0];
     var setWorkspaceIds = workspaceIdsState[1];
+    var initialWorkspaceLabels = context.getWorkspaceLabels ? context.getWorkspaceLabels() : [];
+    var workspaceLabelsState = React.useState(Array.prototype.slice.call(initialWorkspaceLabels || []));
+    var workspaceLabels = workspaceLabelsState[0];
+    var setWorkspaceLabels = workspaceLabelsState[1];
+    var workspaceLabelsRef = React.useRef(workspaceLabels);
     var selectedState = React.useState(function () {
       var active = context.getActiveWorkspaceId ? context.getActiveWorkspaceId() : undefined;
-      return active || (workspaceIds.length ? workspaceIds[0] : "");
+      return active && workspaceIds.indexOf(active) >= 0 ? active : (workspaceIds.length ? workspaceIds[0] : "");
     });
     var workspaceId = selectedState[0];
     var setWorkspaceId = selectedState[1];
+    var workspaceScopeRef = React.useRef({ workspaceId: workspaceId, generation: 0 });
+    if (workspaceScopeRef.current.workspaceId !== workspaceId) {
+      workspaceScopeRef.current = {
+        workspaceId: workspaceId,
+        generation: workspaceScopeRef.current.generation + 1,
+      };
+    }
+    var displayWorkspaceLabels = visibleWorkspaceLabels(workspaceIds, workspaceLabels);
     var statusState = React.useState(null);
     var status = statusState[0];
     var setStatus = statusState[1];
@@ -1217,6 +1382,9 @@ function makeHistoricalImportSettings(host) {
     var busyState = React.useState(false);
     var busy = busyState[0];
     var setBusy = busyState[1];
+    var confirmRebuildState = React.useState(false);
+    var confirmRebuild = confirmRebuildState[0];
+    var setConfirmRebuild = confirmRebuildState[1];
     var pollState = React.useState(0);
     var poll = pollState[0];
     var setPoll = pollState[1];
@@ -1229,13 +1397,33 @@ function makeHistoricalImportSettings(host) {
         setWorkspaceId(function (current) {
           if (current && next.indexOf(current) >= 0) return current;
           var active = context.getActiveWorkspaceId ? context.getActiveWorkspaceId() : undefined;
-          return active || (next.length ? next[0] : "");
+          return active && next.indexOf(active) >= 0 ? active : (next.length ? next[0] : "");
         });
       }
       var unsubscribe = context.subscribeWorkspaces(update);
       update(context.getWorkspaceIds ? context.getWorkspaceIds() : workspaceIds);
       return unsubscribe;
     }, []);
+
+    React.useEffect(function () {
+      if (!context.subscribeWorkspaceLabels) return undefined;
+      function update(labels) {
+        var next = Array.prototype.slice.call(labels || []);
+        if (JSON.stringify(next) === JSON.stringify(workspaceLabelsRef.current)) return;
+        workspaceLabelsRef.current = next;
+        setWorkspaceLabels(next);
+      }
+      var unsubscribe = context.subscribeWorkspaceLabels(update);
+      update(context.getWorkspaceLabels ? context.getWorkspaceLabels() : []);
+      return unsubscribe;
+    }, []);
+
+    React.useEffect(function () {
+      setStatus(null);
+      setError("");
+      setBusy(false);
+      setConfirmRebuild(false);
+    }, [workspaceId]);
 
     React.useEffect(function () {
       var cancelled = false;
@@ -1252,7 +1440,8 @@ function makeHistoricalImportSettings(host) {
             if (cancelled) return;
             setStatus(next || null);
             setLoading(false);
-            if (next && (next.status === "running" || next.status === "preparing" || next.status === "queued")) {
+            var reconciliationStatus = next && next.reconciliation && next.reconciliation.status;
+            if (next && (next.status === "running" || next.status === "preparing" || next.status === "queued" || reconciliationStatus === "running" || reconciliationStatus === "queued")) {
               timer = setTimeout(function () { setPoll(function (value) { return value + 1; }); }, 2000);
             }
           })
@@ -1270,22 +1459,44 @@ function makeHistoricalImportSettings(host) {
       };
     }, [workspaceId, poll]);
 
+    var importActive = Boolean(status && (status.status === "running" || status.status === "preparing" || status.status === "queued"));
+    var reconciliation = status && status.reconciliation && typeof status.reconciliation === "object" ? status.reconciliation : {};
+    var reconciliationActive = reconciliation.status === "running" || reconciliation.status === "queued";
+    var reconciliationFailed = reconciliation.status === "failed";
+    var collectionDisabled = Boolean(status && status.collection_setting_known === true && status.collection_enabled === false);
+    var collectionSettingUnknown = Boolean(status && status.collection_setting_known === false);
+    var importedRanges = normalizedCoverageRanges(status && status.imported_ranges);
+    var collectedRanges = normalizedCoverageRanges(status && status.collected_ranges);
+    var coverageGaps = normalizedCoverageRanges(status && status.coverage_gaps);
+    var rebuildRanges = normalizedCoverageRanges(importedRanges.concat(collectedRanges));
+    var hasCoverage = rebuildRanges.length > 0;
+    var actionUnavailable = busy || importActive || reconciliationActive || collectionDisabled || collectionSettingUnknown || !workspaceId;
+
     function runAction(action) {
       if (!workspaceId || busy || !host.api || !host.api.invokeAction) return;
+      if (importActive && action !== "historical-import-cancel") return;
+      if (reconciliationActive && action !== "historical-import-cancel") return;
+      var requestScope = workspaceScopeRef.current;
+      var requestWorkspaceId = workspaceId;
       setBusy(true);
       setError("");
-      host.api.invokeAction(action, { workspaceId: workspaceId })
+      host.api.invokeAction(action, { workspaceId: requestWorkspaceId })
         .then(function (next) {
+          if (workspaceScopeRef.current !== requestScope) return;
           setStatus(next || null);
+          setConfirmRebuild(false);
           setPoll(function (value) { return value + 1; });
         })
         .catch(function (reason) {
+          if (workspaceScopeRef.current !== requestScope) return;
           setError(String(reason && reason.message ? reason.message : reason));
         })
-        .then(function () { setBusy(false); });
+        .then(function () {
+          if (workspaceScopeRef.current === requestScope) setBusy(false);
+        });
     }
 
-    var active = Boolean(status && (status.status === "running" || status.status === "preparing" || status.status === "queued"));
+    var active = importActive;
     var daily = Boolean(status && status.status === "running" && status.phase === "daily");
     var daysDone = status && typeof status.days_done === "number" ? status.days_done : 0;
     var daysTotal = status && typeof status.days_total === "number" ? status.days_total : 0;
@@ -1293,32 +1504,104 @@ function makeHistoricalImportSettings(host) {
     var sessionsImported = status && typeof status.sessions_imported === "number" ? status.sessions_imported : 0;
     var sessionsMissing = status && typeof status.sessions_missing === "number" ? status.sessions_missing : 0;
     var sessionsSkipped = status && typeof status.sessions_skipped === "number" ? status.sessions_skipped : 0;
+    var sessionsChanged = status && typeof status.sessions_changed === "number" ? status.sessions_changed : 0;
+    var sessionsUnverified = status && typeof status.sessions_unverified === "number" ? status.sessions_unverified : 0;
     var statusMessage = importTranslation(t, importStatusKey(status && status.status));
     if (status && status.status === "running" && daily) {
       statusMessage = importTranslation(t, "importStepTwo");
     }
     if (status && status.status === "completed") {
-      statusMessage = importTranslation(t, "importCompletedSummary", { imported: sessionsImported, found: sessionsFound });
+      statusMessage = importTranslation(t, "importCompletedSummary", { success: sessionsImported, found: sessionsFound });
     }
     if (status && status.status === "failed") {
       statusMessage = status.current_day
         ? importTranslation(t, "importFailed", { day: status.current_day })
         : importTranslation(t, "importFailedGeneric");
     }
-    var showCounts = Boolean(status && status.status !== "unsupported" && (sessionsFound > 0 || sessionsImported > 0 || status.status === "completed"));
+    if (collectionDisabled) statusMessage = importTranslation(t, "importDisabled");
+    else if (collectionSettingUnknown) statusMessage = importTranslation(t, "importCollectionCheckFailed");
+    else if (status && status.status === "disabled") statusMessage = importTranslation(t, "importCollectionStopped");
+    var showCounts = Boolean(status && status.status !== "unsupported" && (sessionsFound > 0 || sessionsImported > 0 || status.status === "completed" || status.status === "incomplete"));
     var progressLabel = importTranslation(t, "importDayProgress", { done: daysDone, total: daysTotal });
     var progressPercent = daysTotal > 0 ? Math.max(0, Math.min(100, Math.round((daysDone / daysTotal) * 100))) : 0;
     var eta = status && typeof status.eta_seconds === "number" ? importDuration(t, status.eta_seconds) : "";
+    var collectionStartedAt = status && status.collection_started_at;
+    var lastCollectedAt = reconciliation.last_collected_at;
+    var lastCheckedAt = reconciliation.last_attempt_at;
+    var lastSuccessfulCheckAt = reconciliation.last_success_at;
+    var importedRangeText = formatCoverageRanges(importedRanges, locale, t);
+    var collectedRangeText = formatCoverageRanges(collectedRanges, locale, t);
+    var coverageGapText = formatCoverageRanges(coverageGaps, locale, t);
+    var coverageGapDays = coverageDayCount(coverageGaps);
+    var coverageGapUnit = importTranslation(t, coverageGapDays === 1 ? "importCoverageDayOne" : "importCoverageDayOther");
+    var selectedWorkspaceLabel = workspaceDisplayLabel(workspaceId, displayWorkspaceLabels, t, true);
+    var rebuildPeriodText = formatCoverageRanges(rebuildRanges, locale, t);
+    var rebuildDescription = importTranslation(t, "importRebuildDescription", {
+      workspace: selectedWorkspaceLabel,
+      periods: rebuildPeriodText || importTranslation(t, "importNoCoverage"),
+    });
+    var reconciliationMessage = reconciliation.status === "running"
+      ? importTranslation(t, "importReconciliationRunning")
+      : reconciliation.status === "queued"
+        ? importTranslation(t, "importReconciliationQueued")
+        : reconciliationFailed
+          ? importTranslation(t, "importReconciliationFailed")
+          : "";
     var action = null;
     if (status && status.status === "unsupported") {
       action = null;
     } else if (active) {
       action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: busy, onClick: function () { runAction("historical-import-cancel"); } }, importTranslation(t, "importCancel"));
+    } else if (collectionDisabled || collectionSettingUnknown) {
+      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: true }, importTranslation(t, "importActionDisabled"));
     } else if (status && (status.status === "failed" || status.status === "disabled")) {
-      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: busy || !workspaceId, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, "importResume"));
+      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: actionUnavailable, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, "importResume"));
     } else {
-      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: busy || !workspaceId, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, status && (status.status === "completed" || status.status === "cancelled") ? "importAgain" : "importStart"));
+      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: actionUnavailable, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, status && (status.status === "completed" || status.status === "incomplete" || status.status === "cancelled") ? "importAgain" : "importStart"));
     }
+    var maintenanceDisabled = actionUnavailable || !hasCoverage || !status || status.status === "unsupported";
+    var reconcileAction = status && status.status !== "unsupported"
+      ? h(Button, {
+          type: "button",
+          variant: "outline",
+          size: "sm",
+          className: "min-h-11 w-full cursor-pointer md:w-auto",
+          "data-testid": "usage-reconcile-now",
+          disabled: maintenanceDisabled,
+          onClick: function () { runAction("usage-reconcile-now"); },
+        }, importTranslation(t, "importReconcileNow"))
+      : null;
+    var rebuildAction = status && status.status !== "unsupported"
+      ? h(Button, {
+          type: "button",
+          variant: "outline",
+          size: "sm",
+          className: "min-h-11 w-full cursor-pointer md:w-auto",
+          "data-testid": "usage-reconcile-rebuild",
+          disabled: maintenanceDisabled,
+          "aria-haspopup": "dialog",
+          "aria-expanded": confirmRebuild,
+          onClick: function () { if (!maintenanceDisabled) setConfirmRebuild(true); },
+        }, importTranslation(t, "importRebuildHistory"))
+      : null;
+    var rebuildDialog = confirmRebuild && Dialog && DialogContent
+      ? h(Dialog, { open: true, onOpenChange: setConfirmRebuild },
+          h(DialogContent, { "data-testid": "rebuild-history-dialog" },
+            h(DialogHeader, null,
+              h(DialogTitle, null, importTranslation(t, "importRebuildTitle")),
+              DialogDescription ? h(DialogDescription, null, rebuildDescription) : h("p", null, rebuildDescription)),
+            DialogFooter
+              ? h(DialogFooter, null,
+                  h(Button, { type: "button", variant: "outline", "data-testid": "rebuild-history-cancel", onClick: function () { setConfirmRebuild(false); } }, importTranslation(t, "importRebuildCancel")),
+                  h(Button, { type: "button", "data-testid": "rebuild-history-confirm", disabled: actionUnavailable || !hasCoverage, onClick: function () { runAction("usage-reconcile-rebuild"); } }, importTranslation(t, "importRebuildConfirm")))
+              : null))
+      : confirmRebuild
+        ? h("div", { role: "dialog", "aria-modal": "true", "data-testid": "rebuild-history-dialog" },
+            h("h2", null, importTranslation(t, "importRebuildTitle")),
+            h("p", null, rebuildDescription),
+            h(Button, { type: "button", "data-testid": "rebuild-history-cancel", onClick: function () { setConfirmRebuild(false); } }, importTranslation(t, "importRebuildCancel")),
+            h(Button, { type: "button", "data-testid": "rebuild-history-confirm", disabled: actionUnavailable || !hasCoverage, onClick: function () { runAction("usage-reconcile-rebuild"); } }, importTranslation(t, "importRebuildConfirm")))
+        : null;
     var children = [
       h(CardHeader, { key: "header" },
         h(CardTitle, null, importTranslation(t, "importTitle")),
@@ -1329,12 +1612,12 @@ function makeHistoricalImportSettings(host) {
               h("span", null, importTranslation(t, "importWorkspace")),
               h(Select, { value: workspaceId, onValueChange: setWorkspaceId },
                 h(SelectTrigger, { "aria-label": importTranslation(t, "importWorkspace") },
-                  SelectValue ? h(SelectValue, { placeholder: importTranslation(t, "importWorkspace") }) : workspaceId),
+                  SelectValue ? h(SelectValue, { placeholder: importTranslation(t, "importWorkspace") }) : workspaceDisplayLabel(workspaceId, displayWorkspaceLabels, t, true)),
                 h(SelectContent, null, workspaceIds.map(function (id) {
-                  return h(SelectItem, { key: id, value: id }, id);
+                  return h(SelectItem, { key: id, value: id }, workspaceDisplayLabel(id, displayWorkspaceLabels, t, id === workspaceId));
                 }))))
           : workspaceId
-            ? h("div", { style: { fontSize: "12px", opacity: 0.7 } }, importTranslation(t, "importWorkspace") + ": " + workspaceId)
+            ? h("div", { style: { fontSize: "12px", opacity: 0.7 } }, importTranslation(t, "importWorkspace") + ": " + workspaceDisplayLabel(workspaceId, displayWorkspaceLabels, t, true))
             : h("div", { style: { fontSize: "12px", opacity: 0.7 } }, importTranslation(t, "importNoWorkspace")),
         h("div", { role: "status", "aria-live": "polite", style: { display: "flex", flexDirection: "column", gap: "6px", fontSize: "13px" } },
           h("span", null, statusMessage),
@@ -1346,10 +1629,43 @@ function makeHistoricalImportSettings(host) {
           daily
             ? h("span", { style: { fontSize: "12px", opacity: 0.8 } },
                 importTranslation(t, "importWorkingDay", { day: status.current_day || "-" }) + (eta ? " - " + importTranslation(t, "importEta", { duration: eta }) : ""))
+            : null,
+          reconciliationMessage
+            ? h("span", { "data-testid": "usage-reconciliation-status" }, reconciliationMessage)
             : null),
+        status && status.legacy_reconstruction_required
+          ? h("div", { role: "alert", "data-testid": "legacy-reconstruction-required" }, importTranslation(t, "importLegacyReconstructionRequired"))
+          : null,
+        status && status.status !== "unsupported"
+          ? h("div", { "data-testid": "usage-coverage-status", style: { display: "flex", flexDirection: "column", gap: "5px", fontSize: "12px", opacity: 0.8 } },
+              collectionStartedAt
+                ? h("span", null, importTranslation(t, "importCollectingSince", { date: formatImportTimestamp(collectionStartedAt, locale) }))
+                : null,
+              lastCollectedAt
+                ? h("span", null, importTranslation(t, "importLastSync", { value: formatImportTimestamp(lastCollectedAt, locale) }))
+                : null,
+              importedRangeText
+                ? h("span", null, importTranslation(t, "importImportedRange", { ranges: importedRangeText }))
+                : null,
+              !importedRanges.length && status.collection_enabled === true
+                ? h("span", null, importTranslation(t, "importEarlierHistory"))
+                : null,
+              collectedRangeText
+                ? h("span", null, importTranslation(t, "importCollectedRange", { ranges: collectedRangeText }))
+                : null,
+              coverageGapDays > 0
+                ? h("span", { "data-testid": "usage-coverage-gaps" }, importTranslation(t, "importCoverageGap", { count: coverageGapDays, unit: coverageGapUnit, ranges: coverageGapText }))
+                : null,
+              lastCheckedAt
+                ? h("span", null, importTranslation(t, "importLastChecked", { value: formatImportTimestamp(lastCheckedAt, locale) }))
+                : null,
+              lastSuccessfulCheckAt
+                ? h("span", null, importTranslation(t, "importLastSuccessfulCheck", { value: formatImportTimestamp(lastSuccessfulCheckAt, locale) }))
+                : null)
+          : null,
         daily && Progress
           ? h(Progress, { value: progressPercent, max: 100, "aria-label": progressLabel, "aria-valuetext": progressLabel })
-          : active && Progress
+          : (active || reconciliationActive) && Progress
             ? h(Progress, { "aria-label": statusMessage })
             : null,
         daily
@@ -1360,18 +1676,20 @@ function makeHistoricalImportSettings(host) {
               h("span", null, importTranslation(t, "importSessionsFound") + ": " + sessionsFound),
               h("span", null, importTranslation(t, "importSessionsImported") + ": " + sessionsImported),
               h("span", null, importTranslation(t, "importSessionsMissing") + ": " + sessionsMissing),
-              h("span", null, importTranslation(t, "importSessionsSkipped") + ": " + sessionsSkipped))
+              h("span", null, importTranslation(t, "importSessionsSkipped") + ": " + sessionsSkipped),
+              sessionsChanged ? h("span", null, importTranslation(t, "importSessionsChanged") + ": " + sessionsChanged) : null,
+              sessionsUnverified ? h("span", null, importTranslation(t, "importSessionsUnverified") + ": " + sessionsUnverified) : null)
           : null,
         daily
           ? h("div", { style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px", opacity: 0.75 } },
               h("span", null, importTranslation(t, "importAllTimeReady")),
               h("span", null, importTranslation(t, "importLeavePage")),
               status.last_successful_at
-                ? h("span", null, importTranslation(t, "importLastSuccessful", { value: status.last_successful_at }))
+                ? h("span", null, importTranslation(t, "importLastSuccessful", { value: formatImportTimestamp(status.last_successful_at, locale) }))
                 : null,
               status.undated ? h("span", null, importTranslation(t, "importUndated")) : null)
           : status && status.last_successful_at
-            ? h("div", { style: { fontSize: "12px", opacity: 0.75 } }, importTranslation(t, "importLastSuccessful", { value: status.last_successful_at }))
+            ? h("div", { style: { fontSize: "12px", opacity: 0.75 } }, importTranslation(t, "importLastSuccessful", { value: formatImportTimestamp(status.last_successful_at, locale) }))
             : null,
         status && status.status === "failed"
           ? h("div", { style: { fontSize: "12px", opacity: 0.75 } }, importTranslation(t, "importFailedHint"))
@@ -1382,7 +1700,8 @@ function makeHistoricalImportSettings(host) {
         error
           ? h("div", { style: { color: COLOR.red, fontSize: "12px" } }, importTranslation(t, "importError", { message: error }))
           : null,
-        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px" } }, action)
+        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px" } }, action, reconcileAction, rebuildAction),
+        rebuildDialog
       ),
     ];
     return h(Card, { "data-plugin": "kandev-session-cost", "data-testid": "historical-import-settings" }, children);

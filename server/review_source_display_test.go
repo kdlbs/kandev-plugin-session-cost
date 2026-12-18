@@ -24,7 +24,7 @@ func TestReviewManualRefreshKeepsNewScopeNativeValuesOverOldCumulativeSource(t *
 	var runs atomic.Int32
 	p.run = func(context.Context, string, ...string) ([]byte, error) {
 		runs.Add(1)
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":99}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":99}]}`), nil
 	}
 	for _, responsive := range []bool{false, true} {
 		var response *sessionCostResponse
@@ -59,7 +59,7 @@ func TestReviewRawPathsRequireCurrentSupportedTranscriptContext(t *testing.T) {
 			var runs atomic.Int32
 			p.run = func(context.Context, string, ...string) ([]byte, error) {
 				runs.Add(1)
-				return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":99}]}`), nil
+				return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":99}]}`), nil
 			}
 			var response *sessionCostResponse
 			var err error
@@ -94,7 +94,7 @@ func TestReviewSupportedHomogeneousManualSourceStillWorks(t *testing.T) {
 	var runs atomic.Int32
 	p.run = func(context.Context, string, ...string) ([]byte, error) {
 		runs.Add(1)
-		return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":7,"cost":1}]}`), nil
+		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7,"cost":1}]}`), nil
 	}
 	_, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)

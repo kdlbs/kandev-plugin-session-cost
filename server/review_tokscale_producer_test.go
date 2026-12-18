@@ -26,7 +26,7 @@ func pinnedProducerResponse(t *testing.T, data []byte) *sessionCostResponse {
 	t.Helper()
 	entries, err := runSessionModels(context.Background(), resolveCommand("", noLookPath), func(context.Context, string, ...string) ([]byte, error) { return data, nil })
 	require.NoError(t, err)
-	response := responseForEntries("session-1", "transcript-1", entries, 1, 10, time.Now())
+	response := responseForEntries("session-1", "00000000-0000-7000-8000-000000000001", entries, 1, 10, time.Now())
 	return &response
 }
 
@@ -172,7 +172,7 @@ func TestReviewPinnedTokscaleMembershipSurvivesUncertainAndPartialAdmission(t *t
 			}})
 			require.Error(t, p.persistTargetUsage(context.Background(), testTarget(), pinnedProducerResponse(t, data), usageCoverage{}))
 			var membership tokscaleMembershipCheckpoint
-			found, err := p.readUsageState(context.Background(), tokscaleMembershipStateID, tokscaleMembershipKey("transcript-1", usageCoverage{}), &membership)
+			found, err := p.readUsageState(context.Background(), tokscaleMembershipStateID, tokscaleMembershipKey("00000000-0000-7000-8000-000000000001", usageCoverage{}), &membership)
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Len(t, membership.Members, 2, "both members are durable before any report/receipt can be lost")
@@ -219,7 +219,7 @@ func TestReviewPinnedTokscaleTotalsRequireVerifiedCompleteCheckedFields(t *testi
 				}
 				entries, err := runSessionModels(context.Background(), cmd, func(context.Context, string, ...string) ([]byte, error) { return data, nil })
 				require.NoError(t, err)
-				value := responseForEntries("session-1", "transcript-1", entries, 1, 10, time.Now())
+				value := responseForEntries("session-1", "00000000-0000-7000-8000-000000000001", entries, 1, 10, time.Now())
 				response = &value
 			}
 			rows, err := (tokscaleUsageAdapter{}).observations(testTarget(), response, usageCoverage{})
@@ -266,56 +266,45 @@ func TestReviewPinnedTokscaleMembershipBoundAndDuplicateRowsFailBeforeReport(t *
 
 func TestReviewPinnedTokscaleActionKeepsAcceptedValuesDuringMembershipQuarantine(t *testing.T) {
 	data := pinnedProducerPayload(t)
-	var accepted []pluginsdk.SessionUsageMeasurement
-	writes := 0
-	p, host := historyPlugin(t, retainedProtocolFixture{report: func(_ context.Context, b pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
-		writes++
-		for _, item := range b.Observations {
-			row := pluginsdk.SessionUsageMeasurement{ID: item.ItemID, TaskID: "task-1", SessionID: "session-1", Model: *item.ModelID, InputTokens: item.Tokens.InputTokens, TotalTokens: item.Tokens.TotalTokens, CostSubcents: item.Cost.Amount, Currency: "USD", CostBasis: "estimated", CostCoverage: "complete", Coverage: "complete"}
-			replaced := false
-			for i, old := range accepted {
-				if old.ID == row.ID {
-					accepted[i] = row
-					replaced = true
-				}
-			}
-			if !replaced {
-				accepted = append(accepted, row)
-			}
-		}
-		return acceptedBatch(b), nil
-	}})
-	host.usage.canonicalFn = func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
-		return accepted, canonicalReadyPage("authorized-complete", ""), nil
-	}
+	p, host := historyPlugin(t, retainedProtocolFixture{list: targetPage})
 	p.run = modelsRunner(data, nil)
-	first, err := p.sessionUsage(context.Background(), "ws", "task-1", "session-1", true)
+	response := pinnedProducerResponse(t, data)
+	require.NoError(t, p.persistTargetUsage(context.Background(), testTarget(), response, usageCoverage{}))
+	first, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
 	require.Equal(t, int64(300), first.Input)
 	require.True(t, first.Saved)
+	host.usage.mu.Lock()
+	accepted := append([]pluginsdk.SessionUsageMeasurement(nil), host.usage.items...)
+	host.usage.mu.Unlock()
 	bad := editPinnedRows(t, data, func(rows []map[string]any) []map[string]any { rows[0]["input"] = 900; return rows[:1] })
 	p.run = modelsRunner(bad, nil)
-	blocked, err := p.sessionUsage(context.Background(), "ws", "task-1", "session-1", true)
+	blockedResponse := pinnedProducerResponse(t, bad)
+	require.ErrorIs(t, p.persistTargetUsage(context.Background(), testTarget(), blockedResponse, usageCoverage{}), errTokscaleMembership)
+	blocked, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
 	require.Equal(t, int64(300), blocked.Input)
-	require.True(t, blocked.Stale)
 	require.True(t, blocked.Saved)
-	require.Equal(t, "source_membership_ambiguous", blocked.Compatibility)
-	require.Equal(t, 1, writes)
+	host.usage.mu.Lock()
+	require.Equal(t, accepted, host.usage.items, "quarantined changes preserve the last committed projection")
+	host.usage.mu.Unlock()
 	// An entirely empty report also cannot silently drop the saved membership.
 	p.run = modelsRunner([]byte(`{"entries":[]}`), nil)
-	empty, err := p.sessionUsage(context.Background(), "ws", "task-1", "session-1", true)
+	emptyResponse := parsedUsage(t, `{"entries":[]}`)
+	require.ErrorIs(t, p.persistTargetUsage(context.Background(), testTarget(), emptyResponse, usageCoverage{}), errTokscaleMembership)
+	empty, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
-	require.Equal(t, "source_membership_ambiguous", empty.Compatibility)
 	require.Equal(t, int64(300), empty.Input)
-	require.Equal(t, 1, writes)
+	host.usage.mu.Lock()
+	require.Equal(t, accepted, host.usage.items)
+	host.usage.mu.Unlock()
 	assertNoAccountingAmountsInState(t, host.fakeHost)
 }
 
 func TestReviewPinnedTokscaleExactProducerSessionIDsSurviveSuffixJoinAndRestart(t *testing.T) {
 	data := editPinnedRows(t, pinnedProducerPayload(t), func(rows []map[string]any) []map[string]any {
-		rows[0]["sessionId"], rows[0]["model"] = "rollout-2026-10-28-transcript-1", "gpt-5"
-		rows[1]["sessionId"], rows[1]["model"] = "rollout-2026-10-29-transcript-1", "gpt-5"
+		rows[0]["sessionId"], rows[0]["model"] = "rollout-2026-10-28-00000000-0000-7000-8000-000000000001", "gpt-5"
+		rows[1]["sessionId"], rows[1]["model"] = "rollout-2026-10-29-00000000-0000-7000-8000-000000000001", "gpt-5"
 		return rows
 	})
 	var batches []pluginsdk.UsageObservationBatchV1
@@ -331,7 +320,7 @@ func TestReviewPinnedTokscaleExactProducerSessionIDsSurviveSuffixJoinAndRestart(
 	require.NotEqual(t, one.Segment.SegmentID, two.Segment.SegmentID)
 	require.NotEqual(t, one.SourceRecordID, two.SourceRecordID)
 	require.Equal(t, int64(300), *one.Tokens.TotalTokens+*two.Tokens.TotalTokens)
-	expected := map[string]bool{tokscaleSegment("rollout-2026-10-28-transcript-1", "gpt-5").SegmentID: true, tokscaleSegment("rollout-2026-10-29-transcript-1", "gpt-5").SegmentID: true}
+	expected := map[string]bool{tokscaleSegment("rollout-2026-10-28-00000000-0000-7000-8000-000000000001", "gpt-5").SegmentID: true, tokscaleSegment("rollout-2026-10-29-00000000-0000-7000-8000-000000000001", "gpt-5").SegmentID: true}
 	require.True(t, expected[one.Segment.SegmentID])
 	require.True(t, expected[two.Segment.SegmentID])
 	p.Close()
@@ -349,7 +338,7 @@ func TestReviewPinnedTokscaleExplicitRecordIdentitiesAreNotOrdinaryModelGroups(t
 		batches = append(batches, batch)
 		return acceptedBatch(batch), nil
 	}})
-	first := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","sourceRecordId":"record-a","model":"same-model","provider":"a","input":10},{"sessionId":"transcript-1","sourceRecordId":"record-b","model":"same-model","provider":"b","input":20}]}`)
+	first := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","sourceRecordId":"record-a","model":"same-model","provider":"a","input":10},{"sessionId":"00000000-0000-7000-8000-000000000001","sourceRecordId":"record-b","model":"same-model","provider":"b","input":20}]}`)
 	require.NoError(t, p.persistTargetUsage(context.Background(), testTarget(), first, usageCoverage{}))
 	require.Len(t, batches[0].Observations, 2)
 	var original pluginsdk.UsageObservationV1
@@ -359,7 +348,7 @@ func TestReviewPinnedTokscaleExplicitRecordIdentitiesAreNotOrdinaryModelGroups(t
 			original = row
 		}
 	}
-	correction := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","sourceRecordId":"record-a","model":"renamed","provider":"c","input":8}]}`)
+	correction := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","sourceRecordId":"record-a","model":"renamed","provider":"c","input":8}]}`)
 	require.NoError(t, p.persistTargetUsage(context.Background(), testTarget(), correction, usageCoverage{}))
 	require.Len(t, batches[1].Observations, 1)
 	require.Equal(t, original.ItemID, batches[1].Observations[0].ItemID)

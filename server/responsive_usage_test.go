@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,24 +18,54 @@ import (
 
 func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
 	usage := &usageRecordingReader{items: []pluginsdk.SessionUsageMeasurement{{
-		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
-		SourceRecordID: "transcript-1", UsageIdentity: "lifetime:transcript-1", Model: "model-a",
+		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
+		SourceRecordID: "toolbar-record", UsageIdentity: "lifetime:00000000-0000-7000-8000-000000000001", Model: "model-a",
 		InputTokens: int64Ptr(1), TotalTokens: int64Ptr(1), CostSubcents: int64Ptr(100),
 		CollectedAt: "2026-09-01T00:00:00Z",
 	}}}
-	host := &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")}}, usage: usage}
-	p := newPlugin()
-	p.lookPath = noLookPath
-	// Exercise the authenticated action separately from the periodic collector.
-	p.UnimplementedPlugin.SetHost(host)
-	defer p.Close()
+	var writes atomic.Int32
+	p, host := historyPlugin(t, retainedProtocolFixture{
+		list: targetPage,
+		report: func(_ context.Context, batch pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
+			writes.Add(1)
+			return acceptedBatch(batch), nil
+		},
+	})
+	api, ok := host.ownershipAPI.(*protocolOwnershipFixture)
+	require.True(t, ok)
+	handle, err := pluginsdk.ComputeUsageOwnershipSourceHandleV1(api.key, "00000000-0000-7000-8000-000000000001")
+	require.NoError(t, err)
+	keyDigest := sha256.Sum256([]byte("toolbar-record"))
+	identity := "digest:" + hex.EncodeToString(keyDigest[:])
+	usage.items[0].ID = stableUsageID("ownership-claim-fixture-v1", fixtureMembershipKey(handle, "retained-core-binding"), identity)
+	host.usage = usage
 	release := make(chan struct{})
 	var calls atomic.Int64
-	p.run = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+	var parsedReads atomic.Int32
+	p.run = func(ctx context.Context, _ string, args ...string) ([]byte, error) {
 		calls.Add(1)
+		requestBytes, err := os.ReadFile(args[0])
+		if err != nil {
+			return nil, err
+		}
+		var sourceRequest sourceReaderRequest
+		if err := json.Unmarshal(requestBytes, &sourceRequest); err != nil {
+			return nil, err
+		}
+		if sourceRequest.MetadataOnly {
+			return json.Marshal(combinedSourceReport{
+				Lifetime: []sessionModelEntry{}, Daily: []sessionModelEntry{},
+				Targets: map[string]sourceTargetResult{"session-1": {Status: sourceTargetReady, Fingerprint: "toolbar-source"}},
+			})
+		}
+		parsedReads.Add(1)
 		select {
 		case <-release:
-			return []byte(`{"entries":[{"sessionId":"transcript-1","model":"model-a","input":100,"output":5,"cost":1.25}]}`), nil
+			return json.Marshal(combinedSourceReport{
+				Lifetime: []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "model-a", Input: 100, Output: 5, Cost: 1.25, SourceRecordID: "toolbar-record"}},
+				Daily:    []sessionModelEntry{},
+				Targets:  map[string]sourceTargetResult{"session-1": {Status: sourceTargetReady, Fingerprint: "toolbar-source"}},
+			})
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -57,10 +90,9 @@ func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
 	require.True(t, result.Saved)
 	require.Equal(t, int64(100), result.Input)
 	require.InDelta(t, 1.25, result.Cost, 0.00001)
-	require.Equal(t, int64(1), calls.Load())
-	usage.mu.Lock()
-	require.Equal(t, 1, usage.upserts)
-	usage.mu.Unlock()
+	require.Equal(t, int32(1), writes.Load(), "the toolbar write is one ownership publication")
+	require.Equal(t, int32(1), parsedReads.Load(), "the selected transcript is parsed once after metadata inventory")
+	require.Equal(t, int64(2), calls.Load(), "metadata inventory and one claim read use separate reader requests")
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(ready.Body, &payload))
 	require.NotEmpty(t, payload["last_refresh"])
@@ -71,6 +103,7 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 	for _, tc := range []struct {
 		name          string
 		code          codes.Code
+		wantStatus    int
 		rejectWrite   bool
 		wantSaved     bool
 		wantInput     int64
@@ -78,12 +111,12 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 		wantError     string
 		compatibility string
 	}{
-		{name: "invalid_query", code: codes.InvalidArgument, wantState: "failed", wantError: "invalid_query"},
-		{name: "denied", code: codes.PermissionDenied, wantState: "failed", wantError: "access_denied"},
-		{name: "not_found", code: codes.NotFound, wantState: "failed", wantError: "access_denied"},
-		{name: "unauthenticated", code: codes.Unauthenticated, wantState: "failed", wantError: "access_denied"},
-		{name: "unsupported", code: codes.Unimplemented, wantState: "failed", wantError: "unavailable", compatibility: "upgrade_required"},
-		{name: "rejected_write", code: codes.OK, rejectWrite: true, wantSaved: true, wantInput: 2, wantState: "failed", wantError: "failed"},
+		{name: "invalid_query", code: codes.InvalidArgument, wantStatus: 200, wantState: "failed", wantError: "invalid_query"},
+		{name: "denied", code: codes.PermissionDenied, wantStatus: 403, wantState: "failed", wantError: "access_denied"},
+		{name: "not_found", code: codes.NotFound, wantStatus: 404, wantState: "failed", wantError: "access_denied"},
+		{name: "unauthenticated", code: codes.Unauthenticated, wantStatus: 401, wantState: "failed", wantError: "access_denied"},
+		{name: "unsupported", code: codes.Unimplemented, wantStatus: 200, wantState: "failed", wantError: "unavailable", compatibility: "upgrade_required"},
+		{name: "rejected_write", code: codes.OK, wantStatus: 200, rejectWrite: true, wantSaved: true, wantInput: 2, wantState: "failed", wantError: "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var writes atomic.Int32
@@ -105,11 +138,29 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 			}
 			release := make(chan struct{})
 			var runs atomic.Int32
-			p.run = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+			var parsedReads atomic.Int32
+			p.run = func(ctx context.Context, _ string, args ...string) ([]byte, error) {
 				runs.Add(1)
+				requestBytes, err := os.ReadFile(args[0])
+				if err != nil {
+					return nil, err
+				}
+				var sourceRequest sourceReaderRequest
+				if err := json.Unmarshal(requestBytes, &sourceRequest); err != nil {
+					return nil, err
+				}
+				if sourceRequest.MetadataOnly {
+					return json.Marshal(combinedSourceReport{Lifetime: []sessionModelEntry{}, Daily: []sessionModelEntry{}, Targets: map[string]sourceTargetResult{
+						"session-1": {Status: sourceTargetReady, Fingerprint: "responsive-source"},
+					}})
+				}
+				parsedReads.Add(1)
 				select {
 				case <-release:
-					return []byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":9}]}`), nil
+					return json.Marshal(combinedSourceReport{
+						Lifetime: []sessionModelEntry{{SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Input: 999, Cost: 9, SourceRecordID: "responsive-record"}},
+						Daily:    []sessionModelEntry{}, Targets: map[string]sourceTargetResult{"session-1": {Status: sourceTargetReady, Fingerprint: "responsive-source"}},
+					})
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
@@ -124,7 +175,12 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 			request.Body = []byte(`{"refresh":false}`)
 			completed, err := p.HandleAction(context.Background(), request)
 			require.NoError(t, err)
-			require.Equal(t, 200, completed.Status)
+			require.Equal(t, tc.wantStatus, completed.Status)
+			if tc.wantStatus != 200 {
+				require.Equal(t, int32(1), writes.Load())
+				require.Equal(t, int32(1), parsedReads.Load())
+				return
+			}
 			response := decode(t, completed.Body)
 			require.Equal(t, tc.wantState, response.ReportState, "a ready source report cannot make a failed canonical readback or admission ready")
 			require.Equal(t, tc.wantError, response.ReportError)
@@ -143,7 +199,8 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 				require.Empty(t, response.Models)
 			}
 			require.Equal(t, int32(1), writes.Load())
-			require.Equal(t, int32(1), runs.Load())
+			require.Equal(t, int32(2), runs.Load(), "metadata inventory and one claim read use separate reader requests")
+			require.Equal(t, int32(1), parsedReads.Load(), "the selected transcript is parsed once")
 		})
 	}
 }

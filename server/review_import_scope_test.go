@@ -47,3 +47,23 @@ func TestAuthorizedImportCheckpointDiscardsOnlyConfirmedScopeChanges(t *testing.
 		})
 	}
 }
+
+func TestUsageSnapshotValidationUsesReadOnlyHostQuery(t *testing.T) {
+	var queries []pluginsdk.UsageCollectionTargetQueryV1
+	p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		queries = append(queries, query)
+		return pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "snapshot-read-only", SnapshotUpperBound: 17}, nil
+	}})
+	reader, err := usageHistory(host)
+	require.NoError(t, err)
+	snapshot, err := p.readOwnershipTargetSnapshot(context.Background(), reader, "workspace-read-only")
+	require.NoError(t, err)
+	require.Len(t, queries, 1)
+	require.False(t, queries[0].ValidateSnapshotOnly, "discovery must keep its grant-producing Host path")
+
+	require.NoError(t, p.validateUsageSnapshot(context.Background(), "workspace-read-only", snapshot.SnapshotID, snapshot.SnapshotUpperBound))
+	require.Len(t, queries, 2)
+	require.True(t, queries[1].ValidateSnapshotOnly, "checkpoint authorization must use the read-only snapshot path")
+	require.Equal(t, snapshot.SnapshotID, queries[1].SnapshotID)
+	require.Empty(t, queries[1].Cursor)
+}

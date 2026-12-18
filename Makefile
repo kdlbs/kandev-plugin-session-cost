@@ -1,4 +1,4 @@
-.PHONY: build test fmt check-format vet package package-host package-file verify-package verify-package-host sdk-check clean
+.PHONY: build test fmt check-format vet reader-host check-reader-artifacts package package-host package-file verify-package verify-package-host sdk-check clean
 
 BIN := bin/kandev-session-cost
 VERSION := 0.9.0
@@ -6,11 +6,33 @@ STAGE := .build/stage
 PKG_OUT := kandev-session-cost-$(VERSION).tar.gz
 KANDEV_PACK_ROOT ?= ../kandev-pack
 KANDEV_PACK_BACKEND = $(abspath $(KANDEV_PACK_ROOT))/apps/backend
+RUST_TARGET_DIR ?= $(CURDIR)/.build/cargo
+READER_ARTIFACTS := .build/readers
+HOST_PLATFORM := $(shell go env GOOS)-$(shell go env GOARCH)
+HOST_READER := $(READER_ARTIFACTS)/source-reader-$(HOST_PLATFORM).bin
+HOST_READER_BUILD := $(RUST_TARGET_DIR)/release/session-cost-source-reader$(shell go env GOEXE)
 
-## Build the plugin binary for this machine during development.
-build: sdk-check
-	mkdir -p bin
-	go build -o $(BIN) ./server
+## Build the pinned source reader and plugin binary for this machine.
+build: sdk-check reader-host
+	scripts/build-plugin.sh "$(shell go env GOOS)" "$(shell go env GOARCH)" "$(HOST_READER)" "$(BIN)"
+
+## Build the pinned Rust reader for this machine and stage it for embedding.
+reader-host:
+	cargo build --manifest-path reader-rs/Cargo.toml --target-dir "$(RUST_TARGET_DIR)" --release --locked
+	mkdir -p "$(READER_ARTIFACTS)"
+	cp "$(HOST_READER_BUILD)" "$(HOST_READER)"
+
+## Confirm that CI supplied all native source-reader binaries for packaging.
+check-reader-artifacts:
+	@set -eu; \
+		for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do \
+			artifact="$(READER_ARTIFACTS)/source-reader-$$platform.bin"; \
+			if [ ! -s "$$artifact" ]; then \
+				printf 'missing native source-reader artifact: %s\n' "$$artifact" >&2; \
+				printf '%s\n' 'Build artifacts on the native runners listed in .github/workflows/build.yml.' >&2; \
+				exit 1; \
+			fi; \
+		done
 
 ## Check installed SDK metadata against the manifest host floor and API version.
 sdk-check:
@@ -18,6 +40,7 @@ sdk-check:
 
 ## Run Go, browser-bundle, package-verifier, and release-version checks.
 test:
+	cargo test --manifest-path reader-rs/Cargo.toml --target-dir "$(RUST_TARGET_DIR)" --locked
 	go test ./server/...
 	node --test test/*.test.mjs
 	node --check ui/bundle.js
@@ -33,29 +56,28 @@ check-format:
 vet:
 	go vet ./server/...
 
-## Build every platform declared by manifest.yaml and package the plugin with
-## backend-owned plugin-pack from the separately pinned tooling checkout.
-package: sdk-check
+## Build every plugin platform using source-reader binaries built on native CI runners.
+package: sdk-check check-reader-artifacts
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
 	cp manifest.yaml $(STAGE)/manifest.yaml
 	cp -r ui $(STAGE)/ui
-	GOOS=linux   GOARCH=amd64 go build -o $(STAGE)/server/plugin-linux-amd64       ./server
-	GOOS=linux   GOARCH=arm64 go build -o $(STAGE)/server/plugin-linux-arm64       ./server
-	GOOS=darwin  GOARCH=amd64 go build -o $(STAGE)/server/plugin-darwin-amd64      ./server
-	GOOS=darwin  GOARCH=arm64 go build -o $(STAGE)/server/plugin-darwin-arm64      ./server
-	GOOS=windows GOARCH=amd64 go build -o $(STAGE)/server/plugin-windows-amd64.exe ./server
+	scripts/build-plugin.sh linux amd64 $(READER_ARTIFACTS)/source-reader-linux-amd64.bin $(STAGE)/server/plugin-linux-amd64
+	scripts/build-plugin.sh linux arm64 $(READER_ARTIFACTS)/source-reader-linux-arm64.bin $(STAGE)/server/plugin-linux-arm64
+	scripts/build-plugin.sh darwin amd64 $(READER_ARTIFACTS)/source-reader-darwin-amd64.bin $(STAGE)/server/plugin-darwin-amd64
+	scripts/build-plugin.sh darwin arm64 $(READER_ARTIFACTS)/source-reader-darwin-arm64.bin $(STAGE)/server/plugin-darwin-arm64
+	scripts/build-plugin.sh windows amd64 $(READER_ARTIFACTS)/source-reader-windows-amd64.bin $(STAGE)/server/plugin-windows-amd64.exe
 	cd "$(KANDEV_PACK_BACKEND)" && go run ./cmd/plugin-pack -dir $(CURDIR)/$(STAGE) -out $(CURDIR)/$(PKG_OUT)
 	rm -rf $(STAGE)
 	@echo "Wrote $(PKG_OUT)"
 
-## Package only the current platform for faster local iteration.
-package-host: sdk-check
+## Package only the current platform, building its source reader locally.
+package-host: sdk-check reader-host
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/server
 	cp manifest.yaml $(STAGE)/manifest.yaml
 	cp -r ui $(STAGE)/ui
-	go build -o $(STAGE)/server/plugin-$$(go env GOOS)-$$(go env GOARCH)$$(go env GOEXE) ./server
+	scripts/build-plugin.sh "$$(go env GOOS)" "$$(go env GOARCH)" "$(HOST_READER)" "$(STAGE)/server/plugin-$$(go env GOOS)-$$(go env GOARCH)$$(go env GOEXE)"
 	cd "$(KANDEV_PACK_BACKEND)" && go run ./cmd/plugin-pack -dir $(CURDIR)/$(STAGE) -out $(CURDIR)/$(PKG_OUT) -platform-only
 	rm -rf $(STAGE)
 	@echo "Wrote $(PKG_OUT)"
@@ -80,4 +102,4 @@ verify-package: package
 		sh scripts/verify-package.sh "$$tmp" full
 
 clean:
-	rm -rf bin $(STAGE) kandev-session-cost-*.tar.gz
+	rm -rf bin $(STAGE) .build kandev-session-cost-*.tar.gz server/reader_assets

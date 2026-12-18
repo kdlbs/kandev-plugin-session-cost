@@ -113,6 +113,25 @@ func (c *toolbarReportCoordinator) Request(cmd resolvedCommand, refresh bool) re
 	return view
 }
 
+func (c *toolbarReportCoordinator) RecordExternalFailure(err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.failure = &reportFailure{code: classifyReportError(context.Background(), err), at: c.now()}
+	}
+	c.mu.Unlock()
+}
+
+func (c *toolbarReportCoordinator) ClearExternalFailure() {
+	c.mu.Lock()
+	if !c.closed {
+		c.failure = nil
+	}
+	c.mu.Unlock()
+}
+
 func (c *toolbarReportCoordinator) shouldStart(now time.Time, refresh bool) bool {
 	if refresh {
 		return true

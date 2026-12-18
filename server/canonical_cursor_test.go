@@ -38,7 +38,7 @@ func canonicalRPCFixture(t *testing.T, reply func(context.Context, canonicalRPCR
 	var mu sync.Mutex
 	var requests []canonicalRPCRequest
 	host := &usageRecordingHost{fakeHost: &fakeHost{
-		config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")},
+		config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{session("session-1", "00000000-0000-7000-8000-000000000001")},
 	}, usage: &usageRecordingReader{}}
 	host.usage.canonicalFn = func(ctx context.Context, filter pluginsdk.SessionUsageFilter, page pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
 		request := canonicalRPCRequest{Filter: filter, Page: page}
@@ -240,7 +240,7 @@ func TestUsageHistoryCanonicalCursorRPCRejectsInvalidQueryWithoutCacheReplay(t *
 	require.False(t, response.CanonicalPending)
 	require.Empty(t, response.ProjectionGeneration)
 	require.Zero(t, calls.Load())
-	calculated := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":9}]}`)
+	calculated := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":9}]}`)
 	readback := p.canonicalUsageAfterWrite(context.Background(), "ws", "task-1", "session-1", calculated, previous, &usageWriteRejectedError{status: "conflict"})
 	require.False(t, readback.Found)
 	require.False(t, readback.Saved)
@@ -319,7 +319,7 @@ func TestUsageHistoryCanonicalCursorRPCDenialAfterRestartCannotReplaySavedOrCalc
 			require.NoError(t, err)
 			require.Equal(t, map[codes.Code]int{codes.PermissionDenied: 403, codes.NotFound: 404, codes.Unauthenticated: 401}[code], action.Status)
 			require.JSONEq(t, `{"error":"saved usage is no longer accessible"}`, string(action.Body))
-			calculated := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":9}]}`)
+			calculated := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":9}]}`)
 			readback := restarted.canonicalUsageAfterWrite(context.Background(), "ws", "task-1", "session-1", calculated, previous, nil)
 			require.False(t, readback.Found)
 			require.False(t, readback.Saved)
@@ -434,7 +434,7 @@ func TestUsageHistoryInvalidCanonicalCursorFailsInsteadOfStayingPending(t *testi
 			require.Equal(t, "invalid_publication", actionRefresh.ReportError)
 			require.Zero(t, sourceCalls.Load(), "the composer refresh must not start tokscale for an invalid publication")
 
-			calculated := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":999,"cost":9}]}`)
+			calculated := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":999,"cost":9}]}`)
 			readback := p.canonicalUsageAfterWrite(context.Background(), "ws", "task-1", "session-1", calculated, nil, nil)
 			require.Equal(t, "invalid_publication", readback.ReportError)
 			require.True(t, savedUsageReadOnly(readback), "a write readback cannot replace an invalid canonical publication")

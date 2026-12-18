@@ -17,13 +17,13 @@ import (
 func splitCanonicalMetricFixture() []pluginsdk.SessionUsageMeasurement {
 	return []pluginsdk.SessionUsageMeasurement{
 		{
-			ID: "native-tokens", WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
+			ID: "native-tokens", WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
 			Model: "exact/model", Provider: "provider", InputTokens: ptr(100), OutputTokens: ptr(0),
 			CacheReadTokens: ptr(0), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0), TotalTokens: ptr(100), Turns: ptr(2),
 			CostBasis: "unknown", CostCoverage: "missing", CostMetricAbsent: true, Coverage: "complete",
 		},
 		{
-			ID: "external-cost", WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "transcript-1",
+			ID: "external-cost", WorkspaceID: "ws", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
 			Model: "exact/model", Provider: "provider", CostSubcents: ptr(20), Currency: "USD",
 			CostBasis: "estimated", CostCoverage: "complete", TokenMetricAbsent: true, Coverage: "complete",
 		},

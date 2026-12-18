@@ -45,7 +45,9 @@ func (p *plugin) currentSourceTarget(ctx context.Context, workspace, task, sessi
 // usageSourceIneligible reports whether a source error applies to one session
 // only. Any other error must stop the pass so saved work is not lost.
 func usageSourceIneligible(err error) bool {
-	return errors.Is(err, errUsageSourceUnavailable) || errors.Is(err, errUsageScopeChanged)
+	return errors.Is(err, errUsageSourceUnavailable) || errors.Is(err, errUsageSourceUnsafe) ||
+		errors.Is(err, errUsageSourceUnverified) || errors.Is(err, errUsageScopeChanged) ||
+		errors.Is(err, errUsageOwnershipAuthorizationChanged)
 }
 
 func (p *plugin) unavailableSource(saved *sessionCostResponse, session string, warn, high float64, cause ...error) *sessionCostResponse {

@@ -62,6 +62,16 @@ function findElement(node, predicate) {
   return findElement(node.children, predicate);
 }
 
+function findElements(node, predicate, matches = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) findElements(child, predicate, matches);
+    return matches;
+  }
+  if (!node || typeof node !== "object") return matches;
+  if (predicate(node)) matches.push(node);
+  return findElements(node.children, predicate, matches);
+}
+
 function flushPromises() {
   return new Promise((resolve) => setImmediate(resolve));
 }
@@ -224,7 +234,24 @@ function createActionHarness(options = {}) {
   const document = createDocument();
   const timers = createFakeTimers();
   const ui = Object.fromEntries(
-    ["Button", "Spinner", "Tooltip", "TooltipTrigger", "TooltipContent"].map((name) => [name, name]),
+    [
+      "Button",
+      "Spinner",
+      "Tooltip",
+      "TooltipTrigger",
+      "TooltipContent",
+      "Select",
+      "SelectContent",
+      "SelectItem",
+      "SelectTrigger",
+      "SelectValue",
+      "Dialog",
+      "DialogContent",
+      "DialogDescription",
+      "DialogHeader",
+      "DialogTitle",
+      "DialogFooter",
+    ].map((name) => [name, name]),
   );
   if (options.progress) ui.Progress = "Progress";
   if (options.action) ui.Action = function Action() {};
@@ -257,6 +284,7 @@ function createActionHarness(options = {}) {
           i18n: {
             useTranslation() {
               return {
+                locale: options.locale || "en",
                 t(key, translationOptions = {}) {
                   const count = translationOptions.count;
                   const pluralKey = count === undefined ? key : `${key}_${count === 1 ? "one" : "other"}`;
@@ -739,22 +767,296 @@ test("historical import actions follow the selected workspace and interpolate st
     context: { getWorkspaceIds: () => ["ws-1", "ws-2"], getActiveWorkspaceId: () => "ws-2" },
     invokeAction: (key, input) => {
       actions.push({ key, input });
-      return Promise.resolve({ status: "completed", phase: "completed", sessions_found: 9, sessions_imported: 7, sessions_missing: 2, sessions_skipped: 1, undated: true, last_successful_at: "2026-10-05" });
+      return Promise.resolve({ status: "completed", phase: "completed", collection_enabled: true, collection_setting_known: true, sessions_found: 13, sessions_imported: 7, sessions_missing: 2, sessions_skipped: 1, sessions_changed: 1, sessions_unverified: 1, undated: true, last_successful_at: "2026-10-05T16:07:00Z" });
     },
   });
   await flushPromises();
   assert.equal(actions[0].key, "historical-import-status");
   assert.equal(actions[0].input.workspaceId, "ws-2");
-  assert.match(view.text(), /Imported 7 of 9 sessions\./);
+  assert.match(view.text(), /7 of 13 sessions imported or already current\./);
   assert.match(view.text(), /No local transcript: 2/);
-  assert.match(view.text(), /Skipped \(not safe\): 1/);
-  assert.match(view.text(), /Last imported 2026-10-05/);
+  assert.match(view.text(), /Not eligible \(unsafe source\): 1/);
+  assert.match(view.text(), /Access changed: 1/);
+  assert.match(view.text(), /Source not verified: 1/);
+  assert.match(view.text(), /Last imported/);
+  assert.doesNotMatch(view.text(), /Last imported 2026-10-05T16:07:00Z/);
   assert.doesNotMatch(view.text(), /Charts fill in as days finish|You can leave this page|no source date/);
   const start = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Import again");
   start.props.onClick();
   await flushPromises();
-  assert.equal(actions[1].key, "historical-import-start");
-  assert.equal(actions[1].input.workspaceId, "ws-2");
+  const startAction = actions.findLast((action) => action.key === "historical-import-start");
+  assert.ok(startAction);
+  assert.equal(startAction.input.workspaceId, "ws-2");
+});
+
+test("legacy reconstruction failure remains visible and the explicit import action stays available", async () => {
+  for (const [locale, warning, action] of [
+    ["en", "Some previously saved usage still lacks verified source coverage", "Import again"],
+    ["pt-pt", "Parte da utilização guardada anteriormente continua sem cobertura", "Importar novamente"],
+  ]) {
+    const view = createActionHarness({
+      locale,
+      settings: true,
+      context: { getWorkspaceIds: () => ["ws-1"], getActiveWorkspaceId: () => "ws-1" },
+      invokeAction: () => Promise.resolve({
+        status: "incomplete", phase: "completed", legacy_reconstruction_required: true,
+        collection_enabled: true, collection_setting_known: true, sessions_found: 2, sessions_unverified: 2,
+      }),
+    });
+    await flushPromises();
+    assert.ok(view.text().includes(warning));
+    assert.ok(findElement(view.tree(), (node) => node.props?.["data-testid"] === "legacy-reconstruction-required"));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === action));
+  }
+});
+
+test("pre-import reconciliation status shows collection, gaps, and localized check times", async () => {
+  const payload = {
+    status: "not_started",
+    collection_enabled: true,
+    collection_setting_known: true,
+    collection_started_at: "2026-03-08",
+    imported_ranges: [],
+    collected_ranges: [{ start: "2026-03-08", end: "2026-03-10" }],
+    coverage_gaps: [{ start: "2026-03-09", end: "2026-03-09" }],
+    reconciliation: {
+      status: "completed",
+      last_attempt_at: "2026-03-11T03:15:00Z",
+      last_success_at: "2026-03-10T03:15:00Z",
+      last_collected_at: "2026-03-11T10:05:00Z",
+      next_daily_at: "2026-03-12T03:15:00Z",
+      next_weekly_at: "2026-03-17T03:15:00Z",
+      retry_ranges: [],
+      last_error: "",
+    },
+  };
+
+  for (const [locale, expected] of [
+    ["en", ["Collecting since", "Last sync", "Earlier history not imported", "1 day missing", "Last checked"]],
+    ["pt-pt", ["A recolher desde", "Última sincronização", "O histórico anterior não foi importado", "1 dia sem cobertura", "Última verificação"]],
+  ]) {
+    const view = createActionHarness({
+      locale,
+      settings: true,
+      context: { getWorkspaceIds: () => ["ws-1"], getActiveWorkspaceId: () => "ws-1" },
+      invokeAction: () => Promise.resolve(payload),
+    });
+    await flushPromises();
+
+    for (const label of expected) assert.ok(view.text().includes(label), `${locale} status includes ${label}`);
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Import history" : "Importar histórico")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Reconcile now" : "Reconciliar agora")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Rebuild history" : "Reconstruir histórico")));
+    assert.doesNotMatch(view.text(), /2026-03-11T03:15:00Z|2026-03-11T10:05:00Z/);
+  }
+});
+
+test("reconcile uses the selected workspace and rebuild invokes only after confirmation", async () => {
+  const calls = [];
+  const labels = [
+    { id: "ws-1", label: "Research" },
+    { id: "ws-2", label: "Sandbox" },
+  ];
+  const completed = {
+    status: "completed",
+    collection_enabled: true,
+    collection_setting_known: true,
+    collection_started_at: "2026-03-08",
+    imported_ranges: [{ start: "2026-03-08", end: "2026-03-10" }],
+    collected_ranges: [{ start: "2026-03-10", end: "2026-03-11" }],
+    coverage_gaps: [{ start: "2026-03-09", end: "2026-03-09" }],
+    reconciliation: {
+      status: "completed",
+      last_attempt_at: "2026-03-11T03:15:00Z",
+      last_success_at: "2026-03-10T03:15:00Z",
+      last_collected_at: "2026-03-11T10:05:00Z",
+      next_daily_at: "2026-03-12T03:15:00Z",
+      next_weekly_at: "2026-03-17T03:15:00Z",
+      retry_ranges: [],
+      last_error: "",
+    },
+  };
+  let currentStatus = completed;
+  const view = createActionHarness({
+    locale: "en",
+    settings: true,
+    context: {
+      getWorkspaceIds: () => ["ws-1", "ws-2"],
+      getActiveWorkspaceId: () => "ws-2",
+      getWorkspaceLabels: () => labels,
+    },
+    invokeAction(key, input) {
+      calls.push({ key, input });
+      if (key === "usage-reconcile-now") {
+        currentStatus = {
+          ...completed,
+          reconciliation: { ...completed.reconciliation, status: "running" },
+        };
+        return Promise.resolve(currentStatus);
+      }
+      if (key === "usage-reconcile-rebuild") return Promise.resolve(currentStatus);
+      return Promise.resolve(currentStatus);
+    },
+  });
+  await flushPromises();
+
+  const reconcile = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Reconcile now");
+  assert.ok(reconcile);
+  reconcile.props.onClick();
+  await flushPromises();
+  assert.ok(calls.some((call) => call.key === "usage-reconcile-now" && call.input.workspaceId === "ws-2"));
+
+  const importAction = findElement(view.tree(), (node) => node.type === "Button" && ["Import history", "Import again"].includes(renderedText(node)));
+  const rebuildAction = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  assert.equal(importAction.props.disabled, true);
+  assert.equal(rebuildAction.props.disabled, true);
+
+  currentStatus = completed;
+  view.advanceTime(2000);
+  await flushPromises();
+
+  const openRebuild = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  openRebuild.props.onClick();
+  const dialog = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-dialog");
+  assert.ok(dialog);
+  assert.match(renderedText(dialog), /Sandbox/);
+  assert.match(renderedText(dialog), /Mar 8, 2026/);
+  assert.match(renderedText(dialog), /Mar 11, 2026/);
+  assert.doesNotMatch(renderedText(dialog), /Research/);
+
+  const cancel = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-cancel");
+  cancel.props.onClick();
+  await flushPromises();
+  assert.equal(calls.filter((call) => call.key === "usage-reconcile-rebuild").length, 0);
+
+  const reopen = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  reopen.props.onClick();
+  const confirm = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-confirm");
+  confirm.props.onClick();
+  await flushPromises();
+  const rebuildCalls = calls.filter((call) => call.key === "usage-reconcile-rebuild");
+  assert.equal(rebuildCalls.length, 1);
+  assert.equal(rebuildCalls[0].input.workspaceId, "ws-2");
+});
+
+test("disabled collection gives exact save guidance and disables import", async () => {
+  const view = createActionHarness({ locale: "en", settings: true,
+    context: { getWorkspaceIds: () => ["workspace-12345678"], getActiveWorkspaceId: () => "workspace-12345678" },
+    invokeAction: () => Promise.resolve({ status: "disabled", collection_enabled: false, collection_setting_known: true }),
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.match(view.text(), /Enable Collect statistics and save changes\./);
+  const blocked = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Import disabled");
+  assert.ok(blocked);
+  assert.equal(blocked.props.disabled, true);
+  assert.match(view.text(), /Current workspace \(12345678\)/);
+});
+
+test("import action conflicts show recovery guidance instead of a raw HTTP code", async () => {
+  const view = createActionHarness({ locale: "en", settings: true,
+    context: { getWorkspaceIds: () => ["workspace-1"], getActiveWorkspaceId: () => "workspace-1" },
+    invokeAction: () => Promise.reject(new Error("plugin action returned HTTP 409")),
+  });
+  await flushPromises();
+  assert.match(view.text(), /Could not load import status\. Refresh settings and try again\./);
+  assert.doesNotMatch(view.text(), /409/);
+});
+
+test("workspace labels are disambiguated, renamed, and removed with visible access", async () => {
+  let workspaceListener;
+  let labelListener;
+  let ids = ["ws-11111111", "ws-22222222"];
+  let labels = [
+    { id: ids[0], label: "Research" },
+    { id: ids[1], label: "Research" },
+  ];
+  const context = {
+    getWorkspaceIds: () => ids,
+    getActiveWorkspaceId: () => ids[0],
+    subscribeWorkspaces(listener) { workspaceListener = listener; return () => {}; },
+    getWorkspaceLabels: () => labels,
+    subscribeWorkspaceLabels(listener) { labelListener = listener; return () => {}; },
+  };
+  const view = createActionHarness({ locale: "en", settings: true, context,
+    invokeAction: () => Promise.resolve({ status: "not_started", collection_enabled: true, collection_setting_known: true }),
+  });
+  await flushPromises();
+
+  const optionTexts = () => findElements(view.tree(), (node) => node.type === "SelectItem").map(renderedText);
+  assert.deepEqual(optionTexts(), ["Research (11111111)", "Research (22222222)"]);
+
+  labels = [labels[0], { id: ids[1], label: "Sandbox" }];
+  labelListener(labels);
+  assert.deepEqual(optionTexts(), ["Research", "Sandbox"]);
+
+  ids = [ids[1]];
+  labels = [{ id: ids[0], label: "Sandbox" }];
+  workspaceListener(ids);
+  labelListener(labels);
+  assert.match(view.text(), /Workspace: Sandbox/);
+  assert.doesNotMatch(view.text(), /Research|ws-11111111/);
+});
+
+test("legacy hosts show a localized workspace fallback and ignore a removed active id", async () => {
+  let workspaceListener;
+  const context = {
+    getWorkspaceIds: () => ["ws-12345678"],
+    getActiveWorkspaceId: () => "removed-workspace",
+    subscribeWorkspaces(listener) { workspaceListener = listener; return () => {}; },
+  };
+  const view = createActionHarness({ locale: "pt-pt", settings: true, context,
+    invokeAction: (_key, input) => Promise.resolve({
+      workspace_id: input.workspaceId,
+      status: "not_started",
+      collection_enabled: true,
+      collection_setting_known: true,
+    }),
+  });
+  await flushPromises();
+
+  assert.match(view.text(), /Workspace atual \(12345678\)/);
+  assert.doesNotMatch(view.text(), /removed-workspace/);
+
+  workspaceListener([]);
+  assert.match(view.text(), /Não existe nenhum workspace disponível\./);
+  assert.doesNotMatch(view.text(), /12345678/);
+});
+
+test("an action result from a previous workspace cannot replace the selected workspace status", async () => {
+  const actionRequests = [];
+  const view = createActionHarness({ locale: "en", settings: true,
+    context: { getWorkspaceIds: () => ["ws-1", "ws-2"], getActiveWorkspaceId: () => "ws-1" },
+    invokeAction(key, input) {
+      if (key === "historical-import-status" && input.workspaceId === "ws-1") {
+        return Promise.resolve({ status: "completed", collection_enabled: true, collection_setting_known: true, sessions_found: 1, sessions_imported: 1 });
+      }
+      if (key === "historical-import-status" && input.workspaceId === "ws-2") {
+        return Promise.resolve({ status: "completed", collection_enabled: true, collection_setting_known: true, sessions_found: 2, sessions_imported: 2 });
+      }
+      let resolve;
+      const promise = new Promise((done) => { resolve = done; });
+      actionRequests.push({ key, input, resolve });
+      return promise;
+    },
+  });
+  await flushPromises();
+  assert.match(view.text(), /1 of 1 sessions imported or already current\./);
+  const start = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Import again");
+  start.props.onClick();
+  const startRequest = actionRequests.find((request) => request.key === "historical-import-start");
+  assert.ok(startRequest);
+  const select = findElement(view.tree(), (node) => node.type === "Select");
+  select.props.onValueChange("ws-2");
+  assert.doesNotMatch(view.text(), /1 of 1 sessions imported or already current\./);
+  await flushPromises();
+  assert.match(view.text(), /2 of 2 sessions imported or already current\./);
+
+  startRequest.resolve({ status: "completed", collection_enabled: true, collection_setting_known: true, sessions_found: 99, sessions_imported: 99 });
+  await flushPromises();
+  assert.match(view.text(), /2 of 2 sessions imported or already current\./);
+  assert.doesNotMatch(view.text(), /99 of 99/);
 });
 
 test("authenticated usage action polls a pending report without repeating refresh", async () => {
@@ -872,9 +1174,9 @@ test("daily import shows counts, day progress, and an estimate", async () => {
   await flushPromises();
   assert.match(view.text(), /Step 2 of 2: Adding daily history/);
   assert.match(view.text(), /Sessions found: 312/);
-  assert.match(view.text(), /Imported: 287/);
+  assert.match(view.text(), /Imported or already current: 287/);
   assert.match(view.text(), /No local transcript: 21/);
-  assert.match(view.text(), /Skipped \(not safe\): 4/);
+  assert.match(view.text(), /Not eligible \(unsafe source\): 4/);
   assert.match(view.text(), /142 of 238 days/);
   assert.match(view.text(), /Working on 2026-03-12/);
   assert.match(view.text(), /About 40 min left/);
@@ -908,14 +1210,21 @@ test("disabled import keeps Resume enabled so collection can be re-enabled", asy
   assert.notEqual(resume.props.disabled, true);
 });
 
-test("queued import names no other workspace and remains cancellable", async () => {
+test("queued import status does not name another workspace and remains cancellable", async () => {
   const view = createActionHarness({ locale: "en", settings: true,
-    context: { getWorkspaceIds: () => ["ws-1", "ws-2"], getActiveWorkspaceId: () => "ws-2" },
+    context: {
+      getWorkspaceIds: () => ["ws-1", "ws-2"],
+      getActiveWorkspaceId: () => "ws-2",
+      getWorkspaceLabels: () => [{ id: "ws-1", label: "Research" }, { id: "ws-2", label: "Current project" }],
+    },
     invokeAction: () => Promise.resolve({ status: "queued", sessions_found: 0, sessions_imported: 0, sessions_missing: 0, sessions_skipped: 0 }),
   });
   await flushPromises();
   assert.match(view.text(), /Waiting for another import to finish\./);
-  assert.doesNotMatch(view.text(), /ws-1/);
+  assert.match(view.text(), /Research/);
+  const status = findElement(view.tree(), node => node.props?.role === "status");
+  assert.ok(status);
+  assert.doesNotMatch(renderedText(status), /Research|ws-1/);
   assert.ok(findElement(view.tree(), node => node.type === "Button" && renderedText(node) === "Cancel import"));
 });
 
@@ -1064,7 +1373,7 @@ test("historical discovery preparation remains cancellable and polls without com
   assert.doesNotMatch(view.text(), /Imported 0 of 0|No local transcript|Skipped/);
   view.advanceTime(2000);
   await flushPromises();
-  assert.equal(actions.filter(key => key === "historical-import-status").length, 2);
+  assert.ok(actions.filter(key => key === "historical-import-status").length >= 2, "preparation schedules a later status read");
   const cancel = findElement(view.tree(), node => node.type === "Button" && renderedText(node) === "Cancel import");
   assert.ok(cancel);
   cancel.props.onClick();

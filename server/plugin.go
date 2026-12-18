@@ -42,6 +42,7 @@ type plugin struct {
 
 	// Seams injected for tests; production values set in newPlugin.
 	run                runner
+	ownershipSourceRun runner
 	lookPath           func(string) (string, error)
 	now                func() time.Time
 	reportMu           sync.Mutex
@@ -58,12 +59,19 @@ type plugin struct {
 	usageCleanupClosed bool
 	usageCleanupWait   func(context.Context) bool
 	usageMu            sync.Mutex
+	ownershipMu        sync.Mutex
+	ownershipReports   *reportCoordinator
+	ownershipClosed    bool
 	adapter            usageAdapter
 	importWait         func(context.Context) bool
 	collectorMu        sync.Mutex
 	collectorStarted   bool
 	collectorCancel    context.CancelFunc
+	reconcileMu        sync.Mutex
+	reconcileWorkers   map[string]context.CancelFunc
+	reconcileClosed    bool
 	importStateMu      sync.Mutex
+	importRevokedMu    sync.Mutex
 	importRevoked      map[string]bool
 	importMu           sync.Mutex
 	importActive       *activeImportRun
@@ -86,8 +94,7 @@ func newPlugin() *plugin {
 
 func (p *plugin) SetHost(host pluginsdk.Host) {
 	p.UnimplementedPlugin.SetHost(host)
-	ctx, cancel := p.canonicalReadContext(context.Background())
-	defer cancel()
+	ctx := context.Background()
 	if err := p.ensureUsageStatePrivacy(ctx); err != nil {
 		log.Printf("session-cost state cleanup: %v", err)
 		if retryUsageStateCleanup(err) {
@@ -95,8 +102,20 @@ func (p *plugin) SetHost(host pluginsdk.Host) {
 		}
 		return
 	}
+	if err := p.restoreUsageSnapshotRetentions(ctx); err != nil {
+		log.Printf("session-cost snapshot retention restore failed: %s", status.Code(err))
+		if retryUsageStateCleanup(err) {
+			p.startUsageStateCleanup()
+		}
+		return
+	}
+	p.startUsageWorkers()
+}
+
+func (p *plugin) startUsageWorkers() {
 	p.startCollector()
 	p.resumeHistoricalImports()
+	p.resumeUsageReconciliations()
 }
 
 // sessionCostResponse is the authenticated session-usage action payload the
@@ -189,6 +208,8 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 	switch req.ActionKey {
 	case actionKeyImportStart, actionKeyImportStatus, actionKeyImportCancel:
 		return p.handleHistoricalImportAction(ctx, req)
+	case actionKeyReconcileNow, actionKeyReconcileRebuild:
+		return p.handleUsageReconciliationAction(ctx, req)
 	case actionKeySessionUsage:
 		// Continue with the task-scoped saved usage action below.
 	default:
@@ -348,25 +369,36 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 
 func jsonHeaders() map[string]string { return map[string]string{"Content-Type": "application/json"} }
 
-func (p *plugin) runReport(ctx context.Context, cmd resolvedCommand) ([]sessionModelEntry, error) {
+func (p *plugin) reportCoordinator() *reportCoordinator {
 	p.reportMu.Lock()
 	if p.reports == nil {
 		p.reports = newReportCoordinator()
 	}
 	reports := p.reports
 	p.reportMu.Unlock()
-	return reports.run(ctx, cmd, p.run)
+	return reports
+}
+
+func (p *plugin) ownershipCoordinator() *reportCoordinator {
+	p.ownershipMu.Lock()
+	if p.ownershipReports == nil {
+		p.ownershipReports = newReportCoordinator()
+		if p.ownershipClosed {
+			p.ownershipReports.Close()
+		}
+	}
+	coordinator := p.ownershipReports
+	p.ownershipMu.Unlock()
+	return coordinator
+}
+
+func (p *plugin) runReport(ctx context.Context, cmd resolvedCommand) ([]sessionModelEntry, error) {
+	return p.reportCoordinator().run(ctx, cmd, p.run)
 }
 
 func (p *plugin) runDatedReport(ctx context.Context, cmd resolvedCommand, since, until string) ([]sessionModelEntry, error) {
-	p.reportMu.Lock()
-	if p.reports == nil {
-		p.reports = newReportCoordinator()
-	}
-	reports := p.reports
-	p.reportMu.Unlock()
 	scope := "date:" + since + ":" + until
-	return reports.runScoped(ctx, cmd, scope, p.run, "--since", since, "--until", until)
+	return p.reportCoordinator().runScoped(ctx, cmd, scope, p.run, "--since", since, "--until", until)
 }
 
 func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionID string, refresh bool) (*sessionCostResponse, error) {
@@ -383,6 +415,23 @@ func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionI
 	}
 	if hasSaved && (saved.Found || saved.CanonicalPending) && !refresh {
 		return saved, nil
+	}
+	if p.collectionEnabled(ctx) && p.ownershipSourceReady(ctx) {
+		transcript := p.resolveACPSessionID(ctx, taskID, sessionID)
+		if transcript == "" {
+			return p.unavailableSource(saved, sessionID, warn, high, errUsageSourceUnavailable), nil
+		}
+		target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, transcript)
+		if targetErr != nil {
+			return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
+		}
+		if p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
+			return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
+		}
+		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target); writeErr != nil {
+			return p.unavailableSource(saved, sessionID, warn, high, writeErr), nil
+		}
+		return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
 	}
 	response, err := p.calculateSessionCostInScope(ctx, workspaceID, taskID, sessionID)
 	if err != nil {
@@ -406,8 +455,11 @@ func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionI
 		return p.unavailableSource(saved, sessionID, warn, high, errTokscaleMembership), nil
 	}
 	if response.Found && p.collectionEnabled(ctx) {
-		writeErr := p.persistSessionUsage(ctx, workspaceID, taskID, sessionID, response)
-		return p.canonicalUsageAfterWrite(ctx, workspaceID, taskID, sessionID, response, saved, writeErr), nil
+		response.Compatibility = "upgrade_required"
+		response.ReportState = reportStateFailed
+		response.ReportError = reportErrorUnavailable
+		response.Error = errUsageHistoryUnsupported.Error()
+		return response, nil
 	}
 	if hasSaved && !response.Found {
 		saved.Stale = true
@@ -539,7 +591,7 @@ func (p *plugin) persistSessionUsageWithCoverage(ctx context.Context, workspaceI
 	if err != nil {
 		return err
 	}
-	return p.persistTargetUsage(ctx, target, response, coverage)
+	return p.persistOwnershipUsage(ctx, workspaceID, &target, coverage, false, reportPriorityInteractive, reportTimeout)
 }
 
 type usageWriteRejectedError struct {

@@ -23,24 +23,29 @@ const (
 )
 
 type collectorCheckpoint struct {
-	LastDate    string                      `json:"last_date,omitempty"`
-	LastScanAt  string                      `json:"last_scan_at,omitempty"`
-	Initialized bool                        `json:"initialized"`
-	Pending     map[string]collectorPending `json:"pending,omitempty"`
+	ActivationAt string                      `json:"activation_at,omitempty"`
+	LastDate     string                      `json:"last_date,omitempty"`
+	LastScanAt   string                      `json:"last_scan_at,omitempty"`
+	Initialized  bool                        `json:"initialized"`
+	Pending      map[string]collectorPending `json:"pending,omitempty"`
 }
 
+var errCollectorDisabled = errors.New("collector disabled")
+
 type collectorPending struct {
-	ActiveDate     string         `json:"active_date,omitempty"`
-	RolloverDates  []string       `json:"rollover_dates,omitempty"`
-	SubjectBinding string         `json:"subject_binding,omitempty"`
-	TaskID         string         `json:"task_id"`
-	WorkspaceID    string         `json:"workspace_id"`
-	ACPSessionID   string         `json:"acp_session_id"`
-	State          string         `json:"state"`
-	UpdatedAt      string         `json:"updated_at,omitempty"`
-	Attempts       int            `json:"attempts,omitempty"`
-	Dates          []string       `json:"dates,omitempty"`
-	DateAttempts   map[string]int `json:"date_attempts,omitempty"`
+	ActiveDate     string   `json:"active_date,omitempty"`
+	RolloverDates  []string `json:"rollover_dates,omitempty"`
+	SubjectBinding string   `json:"subject_binding,omitempty"`
+	TaskID         string   `json:"task_id"`
+	WorkspaceID    string   `json:"workspace_id"`
+	// The current Host target supplies this value; checkpoints retain only its binding.
+	ACPSessionID      string         `json:"-"`
+	State             string         `json:"state"`
+	UpdatedAt         string         `json:"updated_at,omitempty"`
+	Attempts          int            `json:"attempts,omitempty"`
+	Dates             []string       `json:"dates,omitempty"`
+	DateAttempts      map[string]int `json:"date_attempts,omitempty"`
+	SourceFingerprint string         `json:"source_fingerprint,omitempty"`
 	// Skipped marks a live session the Host currently reports as ineligible.
 	// The entry stays queued for a later pass instead of blocking the others.
 	Skipped bool `json:"skipped,omitempty"`
@@ -115,20 +120,49 @@ func (p *plugin) startCollector() {
 	if p.collectorStarted {
 		return
 	}
+	activationReady := true
+	if err := p.recordCollectorActivation(ctx); err != nil {
+		activationReady = false
+		log.Printf("session-cost collection activation: %v", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.collectorStarted = true
 	p.collectorCancel = cancel
-	go p.collectorLoop(ctx, p.collectionInterval(context.Background()))
+	go p.collectorLoop(ctx, p.collectionInterval(context.Background()), activationReady)
 }
 
-func (p *plugin) collectorLoop(ctx context.Context, interval time.Duration) {
+func (p *plugin) collectorLoop(ctx context.Context, interval time.Duration, activationReady bool) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	wasEnabled := activationReady
 	for {
 		select {
 		case <-ticker.C:
-			if err := p.collectOnce(ctx); err != nil && ctx.Err() == nil {
+			enabled, known := p.collectionSetting(ctx)
+			if !known || !enabled {
+				wasEnabled = false
+				continue
+			}
+			if !wasEnabled {
+				activationCtx, cancel := context.WithTimeout(ctx, p.hostRead)
+				if err := p.recordCollectorActivation(activationCtx); err != nil {
+					log.Printf("session-cost collection activation: %v", err)
+					cancel()
+					continue
+				}
+				cancel()
+				wasEnabled = true
+			}
+			collected, err := p.collectOnceWithStatus(ctx)
+			if !collected {
+				wasEnabled = false
+				continue
+			}
+			if err != nil && ctx.Err() == nil {
 				log.Printf("session-cost collection: %v", err)
+			}
+			if !p.scheduleDueReconciliations(ctx) {
+				wasEnabled = false
 			}
 		case <-ctx.Done():
 			return
@@ -140,6 +174,25 @@ func (p *plugin) collectOnce(ctx context.Context) error {
 	if !p.collectionEnabled(ctx) {
 		return nil
 	}
+	err := p.collectEnabledOnce(ctx)
+	if errors.Is(err, errCollectorDisabled) {
+		return nil
+	}
+	return err
+}
+
+func (p *plugin) collectOnceWithStatus(ctx context.Context) (bool, error) {
+	if !p.collectionEnabled(ctx) {
+		return false, nil
+	}
+	err := p.collectEnabledOnce(ctx)
+	if errors.Is(err, errCollectorDisabled) {
+		return false, nil
+	}
+	return true, err
+}
+
+func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 	host := p.Host()
 	if host == nil {
 		return nil
@@ -151,7 +204,11 @@ func (p *plugin) collectOnce(ctx context.Context) error {
 	previousScan := checkpoint.LastScanAt
 	wasInitialized := checkpoint.Initialized
 	now := p.now().UTC()
-	sessions, err := listCollectorSessions(ctx, host.Sessions(), previousScan, wasInitialized, checkpoint.Pending)
+	terminalSince := checkpoint.ActivationAt
+	if wasInitialized && (terminalSince == "" || previousScan > terminalSince) {
+		terminalSince = previousScan
+	}
+	sessions, err := listCollectorSessions(ctx, host.Sessions(), previousScan, terminalSince, wasInitialized, checkpoint.Pending)
 	if err != nil {
 		return err
 	}
@@ -162,6 +219,7 @@ func (p *plugin) collectOnce(ctx context.Context) error {
 	for _, session := range sessions {
 		liveIDs[session.ID] = true
 	}
+	deletedIDs := make(map[string]bool)
 	for id, pending := range checkpoint.Pending {
 		if liveIDs[id] {
 			continue
@@ -176,24 +234,23 @@ func (p *plugin) collectOnce(ctx context.Context) error {
 		if isActiveState(state) {
 			state = "COMPLETED"
 		}
-		sessions = append(sessions, pluginsdk.Session{ID: id, TaskID: pending.TaskID, ACPSessionID: pending.ACPSessionID, State: state, UpdatedAt: pending.UpdatedAt})
+		deletedIDs[id] = true
+		sessions = append(sessions, pluginsdk.Session{ID: id, TaskID: pending.TaskID, State: state, UpdatedAt: pending.UpdatedAt})
 	}
 	eligible := make([]pluginsdk.Session, 0, len(sessions))
+	targetsBySession := make(map[string]pluginsdk.UsageCollectionTargetV1)
 	for _, session := range sessions {
-		if session.ACPSessionID == "" {
+		if session.ACPSessionID == "" && !deletedIDs[session.ID] {
 			continue
 		}
 		pending, hasPending := checkpoint.Pending[session.ID]
 		stateChanged := hasPending && (pending.State != session.State || pending.UpdatedAt != session.UpdatedAt)
 		if isTerminalState(session.State) {
-			if !hasPending && (!wasInitialized || previousScan == "" || session.UpdatedAt == "" || session.UpdatedAt <= previousScan) {
+			if !hasPending && !sessionEndedAfter(session, terminalSince) {
 				continue
 			}
 			if stateChanged {
 				pending.Attempts = 0
-			}
-			if pending.Attempts >= maxFinalCollectionAttempts && len(pending.Dates) == 0 {
-				continue
 			}
 		} else if !isActiveState(session.State) {
 			continue
@@ -221,34 +278,57 @@ func (p *plugin) collectOnce(ctx context.Context) error {
 				}
 			}
 		}
-		if pending.SubjectBinding == "" {
-			if _, ok := pluginsdk.HostUsageHistory(host); ok {
-				task, taskErr := host.Tasks().Get(ctx, session.TaskID)
-				if taskErr == nil && task != nil {
-					target, targetErr := p.resolveUsageTarget(ctx, task.WorkspaceID, session.TaskID, session.ID, session.ACPSessionID)
-					if targetErr != nil {
-						if !usageSourceIneligible(targetErr) {
-							// A transient Host read aborts the pass without losing
-							// saved work; the next pass retries the same session.
-							return targetErr
-						}
-						pending.Skipped = true
-					} else {
-						pending.SubjectBinding = target.SubjectBinding
-						pending.WorkspaceID = task.WorkspaceID
-						pending.Skipped = false
+		if pending.WorkspaceID == "" {
+			task, taskErr := host.Tasks().Get(ctx, session.TaskID)
+			if taskErr != nil {
+				if usageScopeDenied(taskErr) {
+					pending.Skipped = true
+					if isTerminalState(session.State) {
+						delete(checkpoint.Pending, session.ID)
+						continue
 					}
+					checkpoint.Pending[session.ID] = pending
+					continue
 				}
+				return taskErr
 			}
+			if task == nil {
+				pending.Skipped = true
+				if isTerminalState(session.State) {
+					delete(checkpoint.Pending, session.ID)
+					continue
+				}
+				checkpoint.Pending[session.ID] = pending
+				continue
+			}
+			pending.WorkspaceID = task.WorkspaceID
 		}
-		if pending.Skipped && isTerminalState(session.State) {
-			// A terminal skipped session cannot become eligible while it is
-			// still this state; stop carrying it in the checkpoint.
-			delete(checkpoint.Pending, session.ID)
+		var target pluginsdk.UsageCollectionTargetV1
+		var targetErr error
+		if deletedIDs[session.ID] {
+			target, targetErr = p.resolveCurrentUsageTargetByBinding(ctx, pending.WorkspaceID, session.TaskID, session.ID, pending.SubjectBinding)
+		} else {
+			target, targetErr = p.currentSourceTarget(ctx, pending.WorkspaceID, session.TaskID, session.ID, session.ACPSessionID, pending.SubjectBinding)
+		}
+		if targetErr != nil {
+			if !usageSourceIneligible(targetErr) {
+				return targetErr
+			}
+			pending.Skipped = true
+			if isTerminalState(session.State) {
+				delete(checkpoint.Pending, session.ID)
+				continue
+			}
+			checkpoint.Pending[session.ID] = pending
 			continue
 		}
+		if pending.SubjectBinding == "" {
+			pending.SubjectBinding = target.SubjectBinding
+		}
+		pending.Skipped = false
 		checkpoint.Pending[session.ID] = pending
 		eligible = append(eligible, session)
+		targetsBySession[session.ID] = target
 	}
 	checkpoint.LastScanAt = now.Format(time.RFC3339Nano)
 	checkpoint.Initialized = true
@@ -261,138 +341,120 @@ func (p *plugin) collectOnce(ctx context.Context) error {
 	if err := p.saveCollectorCheckpoint(ctx, host, checkpoint); err != nil {
 		return err
 	}
-	skipped := make(map[string]bool)
+	sessionsByWorkspace := make(map[string][]pluginsdk.Session)
 	for _, session := range eligible {
 		pending := checkpoint.Pending[session.ID]
-		if err := p.preflightSource(ctx, pending.WorkspaceID, session.TaskID, session.ID, session.ACPSessionID); err != nil {
-			if !usageSourceIneligible(err) {
-				return err
-			}
-			markCollectorSessionSkipped(&checkpoint, skipped, session.ID)
-		}
+		sessionsByWorkspace[pending.WorkspaceID] = append(sessionsByWorkspace[pending.WorkspaceID], session)
 	}
-	eligible = withoutSkippedSessions(eligible, skipped)
-	if len(eligible) == 0 {
-		return p.saveCollectorCheckpoint(ctx, host, checkpoint)
+	workspaces := make([]string, 0, len(sessionsByWorkspace))
+	for workspaceID := range sessionsByWorkspace {
+		workspaces = append(workspaces, workspaceID)
 	}
-	warn, high := p.configuredThresholds(ctx)
-	cmd := resolveCommand(p.configuredCommand(ctx), p.lookPath)
-	runCtx, cancel := context.WithTimeout(ctx, reportTimeout)
-	entries, err := p.runReport(runCtx, cmd)
-	cancel()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if !p.collectionEnabled(ctx) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, session := range eligible {
-		response := responseForEntries(session.ID, session.ACPSessionID, entries, warn, high, p.now())
-		if !response.Found {
-			if err := p.checkTokscaleSnapshotCoverage(ctx, &response, usageCoverage{}); err != nil {
-				return err
-			}
-			continue
-		}
-		pending, err := p.persistCollectorUsage(ctx, checkpoint.Pending[session.ID], session, &response, usageCoverage{})
-		if err != nil {
-			if !usageSourceIneligible(err) {
-				return err
-			}
-			markCollectorSessionSkipped(&checkpoint, skipped, session.ID)
-			continue
-		}
-		pending.Skipped = false
-		checkpoint.Pending[session.ID] = pending
-	}
-	eligible = withoutSkippedSessions(eligible, skipped)
-	if len(eligible) == 0 {
-		return p.saveCollectorCheckpoint(ctx, host, checkpoint)
-	}
-
-	date := nextCollectionDate(checkpoint.Pending, eligible, checkpoint.LastDate)
-	if date != "" {
-		for _, session := range eligible {
-			pending := checkpoint.Pending[session.ID]
-			if containsDate(pending.Dates, date) {
-				if err := p.preflightSource(ctx, pending.WorkspaceID, session.TaskID, session.ID, session.ACPSessionID); err != nil {
-					if !usageSourceIneligible(err) {
-						return err
-					}
-					markCollectorSessionSkipped(&checkpoint, skipped, session.ID)
-				}
-			}
-		}
-		eligible = withoutSkippedSessions(eligible, skipped)
-		if len(eligible) == 0 {
-			return p.saveCollectorCheckpoint(ctx, host, checkpoint)
-		}
-		runCtx, cancel := context.WithTimeout(ctx, reportTimeout)
-		dateEntries, dateErr := p.runDatedReport(runCtx, cmd, date, date)
-		cancel()
+	sort.Strings(workspaces)
+	for _, workspaceID := range workspaces {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if !p.collectionEnabled(ctx) {
-			return nil
+			return errCollectorDisabled
 		}
-		if dateErr != nil {
-			return dateErr
-		}
-		checkpoint.LastDate = date
-		for _, session := range eligible {
+		coverageOverrides := make(map[string][]pluginsdk.UsageOwnershipDayRangeV1)
+		admittedBindings := make(map[string]struct{}, len(sessionsByWorkspace[workspaceID]))
+		for _, session := range sessionsByWorkspace[workspaceID] {
+			target := targetsBySession[session.ID]
+			binding := reconciliationBindingHash(target)
+			admittedBindings[target.SubjectBinding] = struct{}{}
 			pending := checkpoint.Pending[session.ID]
-			if !containsDate(pending.Dates, date) {
-				continue
-			}
-			response := responseForEntries(session.ID, session.ACPSessionID, dateEntries, warn, high, p.now())
-			if !response.Found {
-				if err := p.checkTokscaleSnapshotCoverage(ctx, &response, usageCoverage{Date: date, Timezone: sourceTimezone()}); err != nil {
-					return err
-				}
-				finishObservedDate(&pending, date)
-				checkpoint.Pending[session.ID] = pending
-				continue
-			}
-			updated, persistErr := p.persistCollectorUsage(ctx, pending, session, &response, usageCoverage{Date: date, Timezone: sourceTimezone()})
-			if persistErr != nil {
-				if usageSourceIneligible(persistErr) {
-					markCollectorSessionSkipped(&checkpoint, skipped, session.ID)
+			for _, date := range pending.Dates {
+				if date == "" {
 					continue
 				}
-				return persistErr
+				zone := sourceTimezone()
+				if zone == "" {
+					return errors.New("cannot resolve source timezone for collector coverage")
+				}
+				coverageOverrides[binding] = append(coverageOverrides[binding], pluginsdk.UsageOwnershipDayRangeV1{
+					StartDay: date, EndDay: date, SourceTimezone: zone,
+				})
 			}
-			pending = updated
-			pending.Skipped = false
-			if isActiveState(session.State) && date == pending.ActiveDate {
-				pending.Dates = removeDate(pending.Dates, date)
-				delete(pending.DateAttempts, date)
+		}
+		stream, err := p.collectOwnershipUsagePending(ctx, workspaceID, nil, admittedBindings, usageCoverage{}, coverageOverrides, false, reportPriorityCollector, reportTimeout)
+		if err != nil {
+			if errors.Is(err, errUsageCollectionDisabled) || (errors.Is(err, errUsageOwnershipAuthorizationChanged) && !p.collectionEnabled(ctx)) {
+				return errCollectorDisabled
+			}
+			return err
+		}
+		for _, session := range sessionsByWorkspace[workspaceID] {
+			pending := checkpoint.Pending[session.ID]
+			target := targetsBySession[session.ID]
+			result, found := stream.Targets[sourceOwnershipTargetKey(target)]
+			if !found {
+				return errors.New("usage ownership result omitted a collector target")
+			}
+			if result.Status == sourceTargetReady {
+				pending.Skipped = false
+				if result.Fingerprint != "" {
+					pending.SourceFingerprint = sourceFingerprintHash(result.Fingerprint)
+				}
+				for _, date := range append([]string(nil), pending.Dates...) {
+					if err := p.recordCollectedUsageDate(ctx, workspaceID, target, date, result.Fingerprint); err != nil {
+						return err
+					}
+					if isActiveState(session.State) && date == pending.ActiveDate {
+						pending.Dates = removeDate(pending.Dates, date)
+						delete(pending.DateAttempts, date)
+					} else {
+						finishObservedDate(&pending, date)
+					}
+				}
+				if isTerminalState(session.State) {
+					pending.Attempts++
+				}
+			} else if result.Status == sourceTargetMissing {
+				pending.Skipped = false
+				if isTerminalState(session.State) {
+					pending.Attempts++
+				}
 			} else {
-				finishObservedDate(&pending, date)
+				pending.Skipped = true
 			}
-			pending.Attempts = 0
 			checkpoint.Pending[session.ID] = pending
-		}
-	}
-	eligible = withoutSkippedSessions(eligible, skipped)
-	for _, session := range eligible {
-		pending, ok := checkpoint.Pending[session.ID]
-		if !ok {
-			continue
-		}
-		if isTerminalState(session.State) {
-			pending.Attempts++
-			if pending.Attempts >= maxFinalCollectionAttempts && len(pending.Dates) == 0 {
+			if isTerminalState(session.State) && pending.Attempts >= maxFinalCollectionAttempts && len(pending.Dates) == 0 {
 				delete(checkpoint.Pending, session.ID)
-				continue
 			}
 		}
-		checkpoint.Pending[session.ID] = pending
+		if err := p.saveCollectorCheckpoint(ctx, host, checkpoint); err != nil {
+			return err
+		}
+		if err := p.completePendingOwnershipSeal(ctx, workspaceID, stream); err != nil {
+			return err
+		}
 	}
 	return p.saveCollectorCheckpoint(ctx, host, checkpoint)
+}
+
+func sessionEndedAfter(session pluginsdk.Session, timestamp string) bool {
+	if session.EndedAt == nil || *session.EndedAt == "" || timestamp == "" {
+		return false
+	}
+	endedAt, err := time.Parse(time.RFC3339Nano, *session.EndedAt)
+	if err != nil {
+		return false
+	}
+	boundary, err := time.Parse(time.RFC3339Nano, timestamp)
+	return err == nil && endedAt.After(boundary)
+}
+
+func collectorSourceRows(entries []sessionModelEntry, transcriptID, date string) []sessionModelEntry {
+	rows := make([]sessionModelEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !sessionMatches(entry.SessionID, transcriptID) || (date != "" && entry.SourceDate != date) {
+			continue
+		}
+		rows = append(rows, entry)
+	}
+	return rows
 }
 
 func (p *plugin) loadCollectorCheckpoint(ctx context.Context, host pluginsdk.Host) (collectorCheckpoint, error) {
@@ -419,6 +481,19 @@ func (p *plugin) loadCollectorCheckpoint(ctx context.Context, host pluginsdk.Hos
 	return checkpoint, nil
 }
 
+func (p *plugin) recordCollectorActivation(ctx context.Context) error {
+	host := p.Host()
+	if host == nil {
+		return errors.New("Host unavailable")
+	}
+	checkpoint, err := p.loadCollectorCheckpoint(ctx, host)
+	if err != nil {
+		return err
+	}
+	checkpoint.ActivationAt = p.now().UTC().Format(time.RFC3339Nano)
+	return p.saveCollectorCheckpoint(ctx, host, checkpoint)
+}
+
 func (p *plugin) saveCollectorCheckpoint(ctx context.Context, host pluginsdk.Host, checkpoint collectorCheckpoint) error {
 	encoded, err := json.Marshal(checkpoint)
 	if err != nil {
@@ -431,7 +506,7 @@ func (p *plugin) saveCollectorCheckpoint(ctx context.Context, host pluginsdk.Hos
 	return host.SetState(ctx, collectorStateScope, collectorStateID, collectorStateKey, value)
 }
 
-func listCollectorSessions(ctx context.Context, reader pluginsdk.SessionReader, since string, initialized bool, pending map[string]collectorPending) ([]pluginsdk.Session, error) {
+func listCollectorSessions(ctx context.Context, reader pluginsdk.SessionReader, since, terminalSince string, initialized bool, pending map[string]collectorPending) ([]pluginsdk.Session, error) {
 	byID := make(map[string]pluginsdk.Session)
 	activeFilter := pluginsdk.SessionFilter{States: []string{"CREATED", "STARTING", "RUNNING", "IDLE", "WAITING_FOR_INPUT"}}
 	if initialized && since != "" {
@@ -445,8 +520,7 @@ func listCollectorSessions(ctx context.Context, reader pluginsdk.SessionReader, 
 	for _, session := range active {
 		byID[session.ID] = session
 	}
-	if initialized && since != "" {
-		terminalSince := since
+	if terminalSince != "" {
 		terminal, err := listAllSessionsWithFilter(ctx, reader, pluginsdk.SessionFilter{States: []string{"COMPLETED", "FAILED", "CANCELLED"}, UpdatedSince: &terminalSince})
 		if err != nil {
 			return nil, err
@@ -569,6 +643,9 @@ func parseSessionTime(value string) time.Time {
 }
 
 func sourceLocation() *time.Location {
+	if location := tokscaleBucketTimezoneLocation(); location != nil {
+		return location
+	}
 	if name := strings.TrimPrefix(strings.TrimSpace(os.Getenv("TZ")), ":"); name != "" {
 		if location, err := time.LoadLocation(name); err == nil {
 			return location
@@ -695,37 +772,18 @@ func (p *plugin) persistCollectorUsage(ctx context.Context, pending collectorPen
 		}
 		workspace = task.WorkspaceID
 	}
-	target, err := p.resolveUsageTarget(ctx, workspace, session.TaskID, session.ID, session.ACPSessionID, pending.SubjectBinding)
+	var target pluginsdk.UsageCollectionTargetV1
+	var err error
+	if session.ACPSessionID == "" {
+		target, err = p.resolveCurrentUsageTargetByBinding(ctx, workspace, session.TaskID, session.ID, pending.SubjectBinding)
+	} else {
+		target, err = p.resolveUsageTarget(ctx, workspace, session.TaskID, session.ID, session.ACPSessionID, pending.SubjectBinding)
+	}
 	if err != nil {
 		return pending, err
 	}
 	pending.SubjectBinding, pending.WorkspaceID = target.SubjectBinding, workspace
-	return pending, p.persistTargetUsage(ctx, target, response, coverage)
-}
-
-// markCollectorSessionSkipped keeps a per-session source result out of this
-// pass while leaving the entry for a later retry.
-func markCollectorSessionSkipped(checkpoint *collectorCheckpoint, skipped map[string]bool, sessionID string) {
-	skipped[sessionID] = true
-	pending, ok := checkpoint.Pending[sessionID]
-	if !ok {
-		return
-	}
-	pending.Skipped = true
-	checkpoint.Pending[sessionID] = pending
-}
-
-func withoutSkippedSessions(sessions []pluginsdk.Session, skipped map[string]bool) []pluginsdk.Session {
-	if len(skipped) == 0 {
-		return sessions
-	}
-	kept := sessions[:0]
-	for _, session := range sessions {
-		if !skipped[session.ID] {
-			kept = append(kept, session)
-		}
-	}
-	return kept
+	return pending, p.persistOwnershipUsage(ctx, workspace, &target, coverage, false, reportPriorityCollector, reportTimeout)
 }
 
 // Keep only days actually observed active. This bounded queue is not history

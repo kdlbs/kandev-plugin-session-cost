@@ -22,9 +22,14 @@ var errUsageHistoryUnsupported = errors.New("retained usage is unavailable; upda
 
 var errUsageSourceUnavailable = errors.New("the Host has not authorized this aggregate source context")
 
+var errUsageSourceUnsafe = errors.New("the Host reports mixed source scope")
+
+var errUsageSourceUnverified = errors.New("the Host has not verified source scope")
+
 var errUsageTargetsPreparing = errors.New("retained usage targets are preparing")
 
 const maxTargetPreparationSteps = 4
+const maxTargetPreparationResumes = 256
 
 func eligibleUsageSource(target pluginsdk.UsageCollectionTargetV1) bool {
 	return target.SourceScopeStatus == "eligible"
@@ -220,9 +225,59 @@ func targetCacheKey(workspaceID, taskID, sessionID string) string {
 
 type retainedUsageTarget struct {
 	pluginsdk.UsageCollectionTargetV1
-	SnapshotID         string
-	SnapshotUpperBound int64
-	Quarantined        bool
+	ExternalSessionIDHash string
+	SnapshotID            string
+	SnapshotUpperBound    int64
+	Quarantined           bool
+}
+
+func (target retainedUsageTarget) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		SubjectBinding        string  `json:"subject_binding,omitempty"`
+		TaskID                string  `json:"task_id,omitempty"`
+		SessionID             *string `json:"session_id,omitempty"`
+		ExternalSessionIDHash string  `json:"external_session_id_hash,omitempty"`
+		SnapshotID            string  `json:"SnapshotID,omitempty"`
+		SnapshotUpperBound    int64   `json:"SnapshotUpperBound,omitempty"`
+		Quarantined           bool    `json:"Quarantined,omitempty"`
+	}{
+		SubjectBinding: target.SubjectBinding, TaskID: target.TaskID, SessionID: target.SessionID,
+		ExternalSessionIDHash: target.ExternalSessionIDHash, SnapshotID: target.SnapshotID,
+		SnapshotUpperBound: target.SnapshotUpperBound, Quarantined: target.Quarantined,
+	})
+}
+
+func (target *retainedUsageTarget) UnmarshalJSON(data []byte) error {
+	var stored struct {
+		SubjectBinding        string  `json:"subject_binding"`
+		TaskID                string  `json:"task_id"`
+		SessionID             *string `json:"session_id"`
+		ExternalSessionID     *string `json:"external_session_id"`
+		ExternalSessionIDHash string  `json:"external_session_id_hash"`
+		SnapshotID            string  `json:"SnapshotID"`
+		SnapshotUpperBound    int64   `json:"SnapshotUpperBound"`
+		Quarantined           bool    `json:"Quarantined"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	target.UsageCollectionTargetV1 = pluginsdk.UsageCollectionTargetV1{
+		SubjectBinding: stored.SubjectBinding, TaskID: stored.TaskID, SessionID: stored.SessionID,
+		ExternalSessionID: stored.ExternalSessionID,
+	}
+	target.ExternalSessionIDHash = stored.ExternalSessionIDHash
+	if target.ExternalSessionIDHash == "" && stored.ExternalSessionID != nil {
+		target.ExternalSessionIDHash = usageSourceIdentityHash(*stored.ExternalSessionID)
+	}
+	target.SnapshotID, target.SnapshotUpperBound, target.Quarantined = stored.SnapshotID, stored.SnapshotUpperBound, stored.Quarantined
+	return nil
+}
+
+func usageSourceIdentityHash(value string) string {
+	if value == "" {
+		return ""
+	}
+	return stableUsageID("usage-source-id-v1", value)
 }
 
 func (p *plugin) rememberUsageTarget(ctx context.Context, workspaceID string, target pluginsdk.UsageCollectionTargetV1, proof ...pluginsdk.UsageCollectionTargetPageV1) error {
@@ -232,7 +287,14 @@ func (p *plugin) rememberUsageTarget(ctx context.Context, workspaceID string, ta
 	if target.SessionID == nil {
 		return nil
 	}
-	cached := retainedUsageTarget{UsageCollectionTargetV1: target}
+	externalSessionID := ""
+	if target.ExternalSessionID != nil {
+		externalSessionID = *target.ExternalSessionID
+	}
+	cached := retainedUsageTarget{
+		UsageCollectionTargetV1: target,
+		ExternalSessionIDHash:   usageSourceIdentityHash(externalSessionID),
+	}
 	if len(proof) > 0 {
 		cached.SnapshotID, cached.SnapshotUpperBound = proof[0].SnapshotID, proof[0].SnapshotUpperBound
 	}
@@ -255,7 +317,7 @@ func (p *plugin) resolveUsageTarget(ctx context.Context, workspaceID, taskID, se
 		return pluginsdk.UsageCollectionTargetV1{}, err
 	}
 	previous := ""
-	if found && cached.TaskID == taskID && cached.SessionID != nil && *cached.SessionID == sessionID && cached.ExternalSessionID != nil && *cached.ExternalSessionID == externalID {
+	if found && cached.TaskID == taskID && cached.SessionID != nil && *cached.SessionID == sessionID && cached.ExternalSessionIDHash == usageSourceIdentityHash(externalID) {
 		if cached.Quarantined {
 			return pluginsdk.UsageCollectionTargetV1{}, errUsageScopeChanged
 		}
@@ -272,7 +334,7 @@ func (p *plugin) resolveUsageTarget(ctx context.Context, workspaceID, taskID, se
 		// cumulative source with an unconstrained query after revocation or ID reuse.
 		value := retainedUsageTarget{UsageCollectionTargetV1: pluginsdk.UsageCollectionTargetV1{
 			SubjectBinding: previous, TaskID: taskID, SessionID: optionalString(sessionID), ExternalSessionID: optionalString(externalID),
-		}, Quarantined: true}
+		}, ExternalSessionIDHash: usageSourceIdentityHash(externalID), Quarantined: true}
 		if err := p.writeUsageState(ctx, "usage-target-v1", targetCacheKey(workspaceID, taskID, sessionID), value); err != nil {
 			return err
 		}
@@ -307,8 +369,14 @@ func (p *plugin) resolveUsageTarget(ctx context.Context, workspaceID, taskID, se
 		}
 		return pluginsdk.UsageCollectionTargetV1{}, status.Error(codes.FailedPrecondition, "Host current target does not match the exact subject constraints")
 	}
-	if !eligibleUsageSource(target) || target.ExternalSessionID == nil || *target.ExternalSessionID != externalID {
-		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnavailable
+	if !eligibleUsageSource(target) {
+		if target.SourceScopeStatus == "mixed" {
+			return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnsafe
+		}
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnverified
+	}
+	if target.ExternalSessionID == nil || *target.ExternalSessionID != externalID {
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageScopeChanged
 	}
 	if err := p.rememberUsageTarget(ctx, workspaceID, target); err != nil {
 		return pluginsdk.UsageCollectionTargetV1{}, err
@@ -318,6 +386,54 @@ func (p *plugin) resolveUsageTarget(ctx context.Context, workspaceID, taskID, se
 
 func (p *plugin) resolveCurrentUsageTarget(ctx context.Context, workspaceID, taskID, sessionID, externalID string, expected ...string) (pluginsdk.UsageCollectionTargetV1, error) {
 	return p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, externalID, expected...)
+}
+
+func (p *plugin) resolveCurrentUsageTargetByBinding(ctx context.Context, workspaceID, taskID, sessionID, binding string) (pluginsdk.UsageCollectionTargetV1, error) {
+	ctx, cancel := p.canonicalReadContext(ctx)
+	defer cancel()
+	if workspaceID == "" || taskID == "" || sessionID == "" || binding == "" {
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnavailable
+	}
+	reader, err := usageHistory(p.Host())
+	if err != nil {
+		return pluginsdk.UsageCollectionTargetV1{}, err
+	}
+	query := pluginsdk.UsageCollectionTargetQueryV1{
+		WorkspaceID: workspaceID,
+		CurrentTarget: &pluginsdk.UsageCollectionCurrentTargetQueryV1{
+			TaskID: taskID, SessionID: sessionID, SubjectBinding: binding,
+		},
+	}
+	page, err := reader.ListTargets(ctx, query)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return pluginsdk.UsageCollectionTargetV1{}, ctxErr
+	}
+	if err != nil {
+		return pluginsdk.UsageCollectionTargetV1{}, historyError(err)
+	}
+	if err := validateCurrentTargetPage(page); err != nil {
+		return pluginsdk.UsageCollectionTargetV1{}, err
+	}
+	if len(page.Targets) != 1 {
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnavailable
+	}
+	target := page.Targets[0]
+	if target.TaskID != taskID || target.SessionID == nil || *target.SessionID != sessionID || target.SubjectBinding != binding {
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageScopeChanged
+	}
+	if !eligibleUsageSource(target) {
+		if target.SourceScopeStatus == "mixed" {
+			return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnsafe
+		}
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnverified
+	}
+	if target.ExternalSessionID == nil || *target.ExternalSessionID == "" {
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnavailable
+	}
+	if err := p.rememberUsageTarget(ctx, workspaceID, target); err != nil {
+		return pluginsdk.UsageCollectionTargetV1{}, err
+	}
+	return target, nil
 }
 
 // The SDK enforces this shape over gRPC; also enforce it for in-process Hosts.
@@ -351,6 +467,22 @@ func (p *plugin) readUsageTargetPage(ctx context.Context, reader pluginsdk.Usage
 		}
 		if !page.Preparing {
 			return page, nil
+		}
+	}
+	return pluginsdk.UsageCollectionTargetPageV1{}, errUsageTargetsPreparing
+}
+
+func (p *plugin) readUsageTargetPageResumingPreparation(ctx context.Context, reader pluginsdk.UsageHistoryReader, query pluginsdk.UsageCollectionTargetQueryV1, upper int64) (pluginsdk.UsageCollectionTargetPageV1, error) {
+	for attempt := 0; attempt <= maxTargetPreparationResumes; attempt++ {
+		page, err := p.readUsageTargetPage(ctx, reader, query, upper)
+		if !errors.Is(err, errUsageTargetsPreparing) {
+			return page, err
+		}
+		if attempt == maxTargetPreparationResumes || !p.waitTargetPreparation(ctx) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pluginsdk.UsageCollectionTargetPageV1{}, ctxErr
+			}
+			return pluginsdk.UsageCollectionTargetPageV1{}, errUsageTargetsPreparing
 		}
 	}
 	return pluginsdk.UsageCollectionTargetPageV1{}, errUsageTargetsPreparing

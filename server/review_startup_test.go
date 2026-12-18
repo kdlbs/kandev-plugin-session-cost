@@ -13,10 +13,14 @@ import (
 )
 
 type reviewedArchiveHost struct {
-	*usageRecordingHost
+	*retainedFixtureHost
 	lists    atomic.Int32
 	keyLists atomic.Int32
 	keyError error
+}
+
+func (h *reviewedArchiveHost) UsageOwnership() pluginsdk.UsageOwnershipAPI {
+	return h.retainedFixtureHost.UsageOwnership()
 }
 
 func (h *reviewedArchiveHost) ListState(context.Context, string, string) ([]pluginsdk.StateEntry, error) {
@@ -35,8 +39,14 @@ func (h *reviewedArchiveHost) StateKeys() pluginsdk.StateKeyReader {
 }
 
 func TestReviewSDKBrokerRestartUsesDurablePrivacyMarkerWithoutArchiveScan(t *testing.T) {
-	host := &reviewedArchiveHost{usageRecordingHost: &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{session("session-1", "transcript-1")}}, usage: &usageRecordingReader{}}}
-	require.NoError(t, host.SetState(context.Background(), "plugin", "usage-state-privacy-v2", "completed", map[string]any{"json": `{"Version":2,"Complete":true}`}))
+	enableCollectorSourceReader(t)
+	host := &reviewedArchiveHost{
+		retainedFixtureHost: &retainedFixtureHost{
+			usageRecordingHost: &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}, sessions: []pluginsdk.Session{session("session-1", "00000000-0000-7000-8000-000000000001")}}, usage: &usageRecordingReader{}},
+			reader:             retainedProtocolFixture{list: targetPage},
+		},
+	}
+	require.NoError(t, host.SetState(context.Background(), "plugin", "usage-state-privacy-v3", "completed", map[string]any{"json": `{"Version":3,"Complete":true}`}))
 	for i := 0; i < 500; i++ {
 		require.NoError(t, host.SetState(context.Background(), "plugin", "usage-observation-v1", fmt.Sprintf("receipt-%d", i), map[string]any{"json": `{"Version":2,"Accepted":true,"Revision":1,"PayloadDigest":"opaque"}`}))
 	}
@@ -46,6 +56,10 @@ func TestReviewSDKBrokerRestartUsesDurablePrivacyMarkerWithoutArchiveScan(t *tes
 	bridge := sdkBrokerHost(t, host)
 	for process := 0; process < 2; process++ {
 		p := newPlugin()
+		attachProtocolOwnershipFixture(t, p, host.retainedFixtureHost)
+		p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+			return readyCollectorSourceReport(request, "fixture-source", nil, nil)
+		})
 		p.SetHost(bridge)
 		t.Cleanup(p.Close)
 		p.collectorMu.Lock()
@@ -56,7 +70,7 @@ func TestReviewSDKBrokerRestartUsesDurablePrivacyMarkerWithoutArchiveScan(t *tes
 		require.NoError(t, err)
 		require.Equal(t, int64(2), saved.Input)
 		require.True(t, saved.Saved)
-		require.NoError(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`)))
+		require.NoError(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7}]}`)))
 		p.Close()
 	}
 	require.Zero(t, host.lists.Load(), "neither startup nor saved reads may enumerate current-format archive receipts")
@@ -64,7 +78,13 @@ func TestReviewSDKBrokerRestartUsesDurablePrivacyMarkerWithoutArchiveScan(t *tes
 }
 
 func TestReviewSDKBrokerPendingLegacyMigrationDoesNotBlockCanonicalRead(t *testing.T) {
-	host := &reviewedArchiveHost{usageRecordingHost: &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}}, usage: &usageRecordingReader{}}, keyError: status.Error(codes.PermissionDenied, "state capability denied")}
+	host := &reviewedArchiveHost{
+		retainedFixtureHost: &retainedFixtureHost{
+			usageRecordingHost: &usageRecordingHost{fakeHost: &fakeHost{config: map[string]any{configKeyCollect: true}}, usage: &usageRecordingReader{}},
+			reader:             retainedProtocolFixture{list: targetPage},
+		},
+		keyError: status.Error(codes.PermissionDenied, "state capability denied"),
+	}
 	host.usage.canonicalFn = func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
 		return canonicalFixture(2), canonicalReadyPage("published.1", ""), nil
 	}
@@ -81,7 +101,7 @@ func TestReviewSDKBrokerPendingLegacyMigrationDoesNotBlockCanonicalRead(t *testi
 	started := p.collectorStarted
 	p.collectorMu.Unlock()
 	require.False(t, started, "collection waits for successful cleanup")
-	_, found, err := p.Host().GetState(context.Background(), "plugin", "usage-state-privacy-v2", "completed")
+	_, found, err := p.Host().GetState(context.Background(), "plugin", "usage-state-privacy-v3", "completed")
 	require.NoError(t, err)
 	require.False(t, found, "a failed legacy cleanup must never certify the archive as migrated")
 }

@@ -78,6 +78,9 @@ func (p *plugin) readCanonicalSelection(ctx context.Context, filter pluginsdk.Se
 		if ctx.Err() != nil {
 			return nil, projection.preparing(), ctx.Err()
 		}
+		if status.Code(err) == codes.DeadlineExceeded {
+			return nil, projection.preparing(), context.DeadlineExceeded
+		}
 		if status.Code(err) != codes.FailedPrecondition {
 			return items, projection, err
 		}

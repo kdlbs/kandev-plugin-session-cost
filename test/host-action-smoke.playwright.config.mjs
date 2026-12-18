@@ -13,13 +13,15 @@ export default {
   testMatch: [
     "host-action-smoke.spec.mjs",
     "historical-import-smoke.spec.mjs",
+    "historical-import-scale.spec.mjs",
+    "historical-import-process-lifecycle-diagnostic.spec.mjs",
     "mobile-historical-import-smoke.spec.mjs",
     "mobile-session-cost-action-smoke.spec.mjs",
   ],
   projects: [
     {
       name: "chromium",
-      testMatch: ["host-action-smoke.spec.mjs", "historical-import-smoke.spec.mjs", "retained-usage-auth-smoke.spec.mjs"],
+      testMatch: ["host-action-smoke.spec.mjs", "historical-import-smoke.spec.mjs", "historical-import-scale.spec.mjs", "historical-import-process-lifecycle-diagnostic.spec.mjs", "retained-usage-auth-smoke.spec.mjs"],
       use: { browserName: "chromium", viewport: { width: 1280, height: 800 } },
     },
     {

@@ -87,7 +87,7 @@ func TestReviewImportStatusSameScopeReturnsNarrowViewAfterRestart(t *testing.T) 
 	}
 }
 
-func TestReviewImportErasureDiscardsCheckpointBeforeResume(t *testing.T) {
+func TestReviewImportErasureKeepsStatusReadOnlyAndDiscardsBeforeResume(t *testing.T) {
 	p, _ := historyPlugin(t, retainedProtocolFixture{list: func(context.Context, pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
 		return pluginsdk.UsageCollectionTargetPageV1{}, status.Error(codes.NotFound, "scope erased")
 	}})
@@ -101,8 +101,14 @@ func TestReviewImportErasureDiscardsCheckpointBeforeResume(t *testing.T) {
 	require.NotContains(t, string(response.Body), "43")
 	_, found, err := p.loadHistoricalImportState(context.Background(), "ws")
 	require.NoError(t, err)
-	require.False(t, found)
+	require.True(t, found, "a status read leaves Host state untouched")
 	require.ErrorIs(t, p.saveHistoricalImportState(context.Background(), "ws", old), context.Canceled, "an in-flight erased run must not recreate the checkpoint")
+	_, found, err = p.authorizedHistoricalImportState(context.Background(), "ws")
+	require.NoError(t, err)
+	require.False(t, found, "a lifecycle resume removes the invalidated checkpoint")
+	_, found, err = p.loadHistoricalImportState(context.Background(), "ws")
+	require.NoError(t, err)
+	require.False(t, found)
 }
 
 func TestReviewRevokedTargetCannotReuseAcceptedReceiptOrRebindCumulativeUsage(t *testing.T) {
@@ -125,7 +131,7 @@ func TestReviewRevokedTargetCannotReuseAcceptedReceiptOrRebindCumulativeUsage(t 
 		writes++
 		return acceptedBatch(batch), nil
 	}})
-	response := parsedUsage(t, `{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`)
+	response := parsedUsage(t, `{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7}]}`)
 	require.NoError(t, p.persistSessionUsage(context.Background(), "ws", "task-1", "session-1", response))
 	revoked = true
 	for attempt := 0; attempt < 2; attempt++ {
@@ -133,13 +139,13 @@ func TestReviewRevokedTargetCannotReuseAcceptedReceiptOrRebindCumulativeUsage(t 
 		require.Error(t, err, "a cached accepted receipt cannot suppress current authorization")
 		require.Contains(t, err.Error(), "scope")
 	}
-	require.Equal(t, 1, validations, "a revoked exact binding is checked once, then quarantined across retries")
+	require.Equal(t, 2, validations, "the initial write and first revoked retry validate; the second retry is quarantined")
 	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
 	p.now = func() time.Time { return now }
 	host.sessions[0].State = "RUNNING"
 	host.sessions[0].UpdatedAt = now.Format(time.RFC3339)
-	p.run = modelsRunner([]byte(`{"entries":[{"sessionId":"transcript-1","model":"m","input":7}]}`), nil)
-	require.NoError(t, p.saveCollectorCheckpoint(context.Background(), host, collectorCheckpoint{Initialized: true, Pending: map[string]collectorPending{"session-1": {TaskID: "task-1", WorkspaceID: "ws", ACPSessionID: "transcript-1", SubjectBinding: testTarget().SubjectBinding, State: "RUNNING"}}}))
+	p.run = modelsRunner([]byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7}]}`), nil)
+	require.NoError(t, p.saveCollectorCheckpoint(context.Background(), host, collectorCheckpoint{Initialized: true, Pending: map[string]collectorPending{"session-1": {TaskID: "task-1", WorkspaceID: "ws", ACPSessionID: "00000000-0000-7000-8000-000000000001", SubjectBinding: testTarget().SubjectBinding, State: "RUNNING"}}}))
 	require.NoError(t, p.collectOnce(context.Background()), "a revoked session is skipped without aborting the pass")
 	skipped, err := p.loadCollectorCheckpoint(context.Background(), host)
 	require.NoError(t, err)
