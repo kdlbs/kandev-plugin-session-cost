@@ -34,11 +34,12 @@ make "$target" VERSION="$version" PACKAGE_MANIFEST="$tmp/manifest.yaml"
 file="kandev-session-cost-$version.tar.gz"
 mkdir "$tmp/verify"
 tar xzf "$file" -C "$tmp/verify"
-grep -Fx "version: \"$version\"" "$tmp/verify/manifest.yaml"
-grep -Fx 'min_kandev_version: "0.109.1"' "$tmp/verify/manifest.yaml"
+grep -Fx -e "version: $version" -e "version: \"$version\"" "$tmp/verify/manifest.yaml"
+grep -Fx -e 'min_kandev_version: 0.109.1' -e 'min_kandev_version: "0.109.1"' "$tmp/verify/manifest.yaml"
 if [ "$mode" = host ]; then
     sh scripts/verify-package.sh "$tmp/verify" host "$(go env GOOS)-$(go env GOARCH)"
 else
     sh scripts/verify-package.sh "$tmp/verify" full
 fi
+test "$(wc -c < "$file")" -le 104857600 || { echo "Archive exceeds Kandev URL size limit" >&2; exit 1; }
 sha256sum "$file" > "$file.sha256"

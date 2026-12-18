@@ -17,8 +17,8 @@ Ship an opt-in GitHub asset from plugin PR #22 without waiting for core Stable. 
 
 ## Delivery order
 
-- [ ] [Validate pinned preview builds](task-01-build.md)
-- [ ] [Protect stable and package previews](task-02-package.md)
+- [x] [Validate pinned preview builds](task-01-build.md)
+- [x] [Protect stable and package previews](task-02-package.md)
 - [ ] [Verify installation and release](task-03-deliver.md)
 
 ## Validation and recovery

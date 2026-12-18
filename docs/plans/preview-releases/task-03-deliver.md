@@ -2,7 +2,7 @@
 id: 03-deliver
 specification_version: 1
 title: Verify installation and release
-status: pending
+status: in_progress
 wave: 3
 depends_on: ["02-package"]
 finishes_after: []

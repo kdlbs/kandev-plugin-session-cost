@@ -16,6 +16,6 @@ curl -fsSL --retry 3 "$base/$file" -o "$file"
 curl -fsSL --retry 3 "$base/$file.sha256" -o "$file.sha256"
 sha256sum "$file" | cmp - "$file.sha256"
 test "$(wc -c < "$file")" -le 104857600
-tar -xOf "$file" manifest.yaml | grep -Fx "version: \"$version\""
+tar -xOf "$file" manifest.yaml | grep -Fx -e "version: $version" -e "version: \"$version\""
 sha256sum "$file"
 echo "$base/$file"
