@@ -228,43 +228,69 @@ func TestImportRetriesDurablePendingSealAfterRestartWithoutRereading(t *testing.
 }
 
 func TestCancelFinishesDurablePendingOwnershipSeal(t *testing.T) {
-	t.Setenv("TZ", "UTC")
-	target := engineTarget(0, "2026-10-12", "2026-10-12")
-	target.SubjectBinding = "binding-cancel-pending-seal"
-	target.TaskID = "task-cancel-pending-seal"
-	target.SessionID = optionalString("session-cancel-pending-seal")
-	target.ExternalSessionID = optionalString("00000000-0000-7000-8000-000000000092")
-	target.SessionStartedAt = optionalString("2026-10-12T00:00:00Z")
-	target.SessionEndedAt = optionalString("2026-10-12T23:59:59Z")
-	fixture := &importEngineFixture{pageSize: 10, targets: []pluginsdk.UsageCollectionTargetV1{target}}
-	host := newImportLifecycleHost(fixture, true)
-	p := newImportLifecyclePlugin(t, host, fixture, false)
-	api := host.ownershipAPI.(*protocolOwnershipFixture)
-	api.sealPendingOnce = true
-	fullReads := 0
-	p.ownershipSourceRun = ownershipClaimReaderRunner(t, &fullReads)
-	state := historicalImportState{
-		WorkspaceID: "ws", SchemaVersion: importSchemaVersion, RunID: "cancel-pending-run",
-		Status: importStatusRunning, Phase: importPhaseDaily, SnapshotID: "engine-snapshot", SnapshotUpperBound: 99,
-		Intervals: []historicalImportInterval{{Start: "2026-10-12", End: "2026-10-12"}}, DaysTotal: 1, SourceTimezone: "UTC",
-	}
-	index := newImportIndex()
-	require.True(t, index.add(target, "2026-10-12"))
-	step := p.runImportOwnershipGeneration(context.Background(), "ws", &state, index)
-	require.False(t, step.done)
-	require.NotNil(t, state.PendingOwnershipSeal)
-	require.Equal(t, 1, fullReads)
+	for _, test := range []struct {
+		name         string
+		receiptState string
+	}{
+		{name: "sealed receipt", receiptState: pluginsdk.UsageOwnershipReceiptStateSealedV1},
+		{name: "committed receipt", receiptState: pluginsdk.UsageOwnershipReceiptStateCommittedV1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TZ", "UTC")
+			target := engineTarget(0, "2026-10-12", "2026-10-12")
+			target.SubjectBinding = "binding-cancel-pending-seal"
+			target.TaskID = "task-cancel-pending-seal"
+			target.SessionID = optionalString("session-cancel-pending-seal")
+			target.ExternalSessionID = optionalString("00000000-0000-7000-8000-000000000092")
+			target.SessionStartedAt = optionalString("2026-10-12T00:00:00Z")
+			target.SessionEndedAt = optionalString("2026-10-12T23:59:59Z")
+			fixture := &importEngineFixture{pageSize: 10, targets: []pluginsdk.UsageCollectionTargetV1{target}}
+			host := newImportLifecycleHost(fixture, true)
+			p := newImportLifecyclePlugin(t, host, fixture, false)
+			api := host.ownershipAPI.(*protocolOwnershipFixture)
+			api.sealPendingOnce = true
+			fullReads := 0
+			p.ownershipSourceRun = ownershipClaimReaderRunner(t, &fullReads)
+			state := historicalImportState{
+				WorkspaceID: "ws", SchemaVersion: importSchemaVersion, RunID: "cancel-pending-run",
+				Status: importStatusRunning, Phase: importPhaseDaily, SnapshotID: "engine-snapshot", SnapshotUpperBound: 99,
+				Intervals: []historicalImportInterval{{Start: "2026-10-12", End: "2026-10-12"}}, DaysTotal: 1, SourceTimezone: "UTC",
+			}
+			index := newImportIndex()
+			require.True(t, index.add(target, "2026-10-12"))
+			step := p.runImportOwnershipGeneration(context.Background(), "ws", &state, index)
+			require.False(t, step.done)
+			require.NotNil(t, state.PendingOwnershipSeal)
+			require.Equal(t, 1, fullReads)
 
-	response, err := p.cancelHistoricalImport(context.Background(), "ws")
-	require.NoError(t, err)
-	require.Equal(t, 200, response.Status)
-	storedState := importStateOf(t, p, "ws")
-	require.Equal(t, importStatusCancelled, storedState.Status)
-	require.Nil(t, storedState.PendingOwnershipSeal, "cancellation finishes a durable sealed generation")
-	require.Equal(t, 1, fullReads, "cancellation recovery does not reopen transcript payloads")
-	require.Equal(t, 1, api.beginCalls)
-	require.Equal(t, 2, api.sealCalls)
-	require.Equal(t, 1, api.publishCalls)
+			if test.receiptState == pluginsdk.UsageOwnershipReceiptStateCommittedV1 {
+				api.mu.Lock()
+				api.receipt.State = pluginsdk.UsageOwnershipReceiptStateCommittedV1
+				published := int64(1)
+				api.receipt.PublishedScopeGeneration = &published
+				api.mu.Unlock()
+			}
+
+			response, err := p.cancelHistoricalImport(context.Background(), "ws")
+			require.NoError(t, err)
+			require.Equal(t, 200, response.Status)
+			storedState := importStateOf(t, p, "ws")
+			require.Equal(t, importStatusCancelled, storedState.Status)
+			require.Nil(t, storedState.PendingOwnershipSeal, "cancellation confirms the exact durable receipt")
+			require.Equal(t, 1, fullReads, "cancellation recovery does not reopen transcript payloads")
+			require.Equal(t, 1, api.beginCalls)
+			expectedSealCalls := 2
+			if test.receiptState == pluginsdk.UsageOwnershipReceiptStateCommittedV1 {
+				expectedSealCalls = 1
+			}
+			require.Equal(t, expectedSealCalls, api.sealCalls)
+			require.Equal(t, 1, api.abortCalls)
+			require.Equal(t, test.receiptState, api.lastAbortStatus)
+			if test.receiptState == pluginsdk.UsageOwnershipReceiptStateSealedV1 {
+				require.Equal(t, 1, api.publishCalls)
+			}
+		})
+	}
 }
 
 func TestCancelAbortsCheckpointedGenerationBeforeHostSeal(t *testing.T) {

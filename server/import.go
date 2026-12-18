@@ -404,7 +404,7 @@ func (p *plugin) finishCancelledImportOwnershipSeal(workspaceID string, state hi
 	switch abort.Status {
 	case pluginsdk.UsageOwnershipStatusAbortedV1, pluginsdk.UsageOwnershipStatusAlreadyAbortedV1:
 		return p.clearCancelledImportOwnershipSeal(workspaceID, state, pending)
-	case pluginsdk.UsageOwnershipStatusConflictV1:
+	case pluginsdk.UsageOwnershipStatusSealedV1, pluginsdk.UsageOwnershipStatusCommittedV1:
 		// A sealed or committed generation cannot be aborted. Recover only after
 		// the Host confirms the exact durable receipt for this checkpoint.
 	default:

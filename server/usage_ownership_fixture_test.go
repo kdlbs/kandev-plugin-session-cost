@@ -36,6 +36,7 @@ type protocolOwnershipFixture struct {
 	sealResponseError error
 	sealPendingOnce   bool
 	sealPendingSent   bool
+	lastAbortStatus   string
 	beginCalls        int
 	sealCalls         int
 	publishCalls      int
@@ -366,11 +367,18 @@ func (a *protocolOwnershipFixture) AbortGeneration(_ context.Context, _ string) 
 	a.mu.Lock()
 	a.abortCalls++
 	receipt := a.receipt
-	a.mu.Unlock()
-	if receipt != nil && (receipt.State == pluginsdk.UsageOwnershipReceiptStateSealedV1 || receipt.State == pluginsdk.UsageOwnershipReceiptStateCommittedV1) {
-		return pluginsdk.UsageOwnershipAbortResultV1{Status: pluginsdk.UsageOwnershipStatusConflictV1, SupportedSchemaVersion: pluginsdk.UsageOwnershipSchemaVersionV1}, nil
+	status := pluginsdk.UsageOwnershipStatusAbortedV1
+	if receipt != nil {
+		switch receipt.State {
+		case pluginsdk.UsageOwnershipReceiptStateSealedV1:
+			status = pluginsdk.UsageOwnershipStatusSealedV1
+		case pluginsdk.UsageOwnershipReceiptStateCommittedV1:
+			status = pluginsdk.UsageOwnershipStatusCommittedV1
+		}
 	}
-	return pluginsdk.UsageOwnershipAbortResultV1{Status: pluginsdk.UsageOwnershipStatusAbortedV1, SupportedSchemaVersion: pluginsdk.UsageOwnershipSchemaVersionV1}, nil
+	a.lastAbortStatus = status
+	a.mu.Unlock()
+	return pluginsdk.UsageOwnershipAbortResultV1{Status: status, SupportedSchemaVersion: pluginsdk.UsageOwnershipSchemaVersionV1}, nil
 }
 
 func (h *retainedFixtureHost) reportOwnershipObservations(ctx context.Context, observations []pluginsdk.UsageObservationV1) (pluginsdk.UsageObservationBatchResultV1, error) {
@@ -382,6 +390,7 @@ type trackingRetainedFixtureHistory struct{ host *retainedFixtureHost }
 func (r trackingRetainedFixtureHistory) ListTargets(ctx context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
 	page, err := r.host.reader.ListTargets(ctx, query)
 	if err == nil {
+		page.Targets = append([]pluginsdk.UsageCollectionTargetV1(nil), page.Targets...)
 		r.host.targetMu.Lock()
 		for index, target := range page.Targets {
 			if fixture, ok := r.host.ownershipAPI.(*protocolOwnershipFixture); ok {
