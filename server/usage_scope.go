@@ -183,6 +183,12 @@ func (p *plugin) restoreUsageSnapshotRetentions(ctx context.Context) error {
 		workspaceCtx, cancel := p.canonicalReadContext(ctx)
 		err := p.retainWorkspaceUsageSnapshots(workspaceCtx, workspace)
 		cancel()
+		if status.Code(err) == codes.NotFound || status.Code(err) == codes.PermissionDenied {
+			if err := p.updateReconcileWorkspace(ctx, workspace, false); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}

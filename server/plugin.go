@@ -67,6 +67,8 @@ type plugin struct {
 	collectorMu        sync.Mutex
 	collectorStarted   bool
 	collectorCancel    context.CancelFunc
+	reconcileStateMu   [32]sync.Mutex
+	reconcileIndexMu   sync.Mutex
 	reconcileMu        sync.Mutex
 	reconcileWorkers   map[string]context.CancelFunc
 	reconcileClosed    bool

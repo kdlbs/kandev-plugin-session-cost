@@ -583,3 +583,62 @@ func observationForDate(t *testing.T, observations []pluginsdk.UsageObservationV
 	t.Fatalf("no usage observation for source date %s", date)
 	return pluginsdk.UsageObservationV1{}
 }
+
+func TestReconciliationSavePreservesConcurrentCollection(t *testing.T) {
+	p := newPlugin()
+	p.UnimplementedPlugin.SetHost(&fakeHost{})
+	ctx := context.Background()
+	stale := reconciliationCheckpoint{WorkspaceID: "ws", Status: reconcileStatusRunning}
+	require.NoError(t, p.saveReconciliationCheckpoint(ctx, stale))
+	target := testTarget()
+	require.NoError(t, p.recordCollectedUsageDate(ctx, "ws", target, "2026-10-12", "new"))
+	stale.Status = reconcileStatusCompleted
+	require.NoError(t, p.saveReconciliationCheckpoint(ctx, stale))
+	got, _, err := p.loadReconciliationCheckpoint(ctx, "ws")
+	require.NoError(t, err)
+	require.Equal(t, reconcileStatusCompleted, got.Status)
+	require.Equal(t, []historicalImportInterval{{Start: "2026-10-12", End: "2026-10-12"}}, reconciliationRanges(got))
+	require.NotEmpty(t, got.LastCollectedAt)
+	require.NotEmpty(t, got.NextDailyAt)
+}
+
+type unavailableWorkspaceHost struct {
+	*fakeHost
+	seen bool
+	code codes.Code
+}
+
+func (h *unavailableWorkspaceHost) GetState(ctx context.Context, scope, id, key string) (map[string]any, bool, error) {
+	if id == "gone" {
+		return nil, false, status.Error(h.code, "unavailable workspace")
+	}
+	if id == "other" {
+		h.seen = true
+	}
+	return h.fakeHost.GetState(ctx, scope, id, key)
+}
+
+func TestRetentionRestoreSkipsRevokedWorkspace(t *testing.T) {
+	for _, code := range []codes.Code{codes.NotFound, codes.PermissionDenied, codes.Unavailable} {
+		p := newPlugin()
+		h := &unavailableWorkspaceHost{fakeHost: &fakeHost{}, code: code}
+		p.UnimplementedPlugin.SetHost(h)
+		ctx := context.Background()
+		require.NoError(t, p.rememberReconcileWorkspace(ctx, "gone"))
+		require.NoError(t, p.rememberReconcileWorkspace(ctx, "other"))
+		err := p.restoreUsageSnapshotRetentions(ctx)
+		if code == codes.Unavailable {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+			require.True(t, h.seen)
+		}
+		ids, err := p.reconciliationWorkspaces(ctx)
+		require.NoError(t, err)
+		if code == codes.Unavailable {
+			require.Contains(t, ids, "gone")
+		} else {
+			require.Equal(t, []string{"other"}, ids)
+		}
+	}
+}

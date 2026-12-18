@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"log"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kdlbs/kandev/pluginsdk"
@@ -46,6 +49,7 @@ const (
 var reconciliationFailureMessage = "usage reconciliation failed; check collection compatibility and source availability"
 
 type reconciliationCheckpoint struct {
+	CollectionRevision int64                        `json:"collection_revision,string,omitempty"`
 	Version            int                          `json:"version"`
 	WorkspaceID        string                       `json:"workspace_id"`
 	Status             string                       `json:"status,omitempty"`
@@ -64,6 +68,7 @@ type reconciliationCheckpoint struct {
 }
 
 type reconciliationBindingState struct {
+	CollectionRevision    int64                      `json:"collection_revision,string,omitempty"`
 	BindingHash           string                     `json:"binding_hash"`
 	ExternalSessionIDHash string                     `json:"external_session_id_hash,omitempty"`
 	SourceFingerprint     string                     `json:"source_fingerprint,omitempty"`
@@ -220,10 +225,59 @@ func (p *plugin) loadReconciliationCheckpoint(ctx context.Context, workspaceID s
 	return checkpoint, true, nil
 }
 
+// Bound lock storage even when workspaces are deleted. Only Host state
+// operations run under these locks, never target discovery or source reads.
+func (p *plugin) reconciliationLock(workspace string) *sync.Mutex {
+	return &p.reconcileStateMu[crc32.ChecksumIEEE([]byte(workspace))%uint32(len(p.reconcileStateMu))]
+}
+
 func (p *plugin) saveReconciliationCheckpoint(ctx context.Context, checkpoint reconciliationCheckpoint) error {
 	if checkpoint.WorkspaceID == "" {
 		return errors.New("workspace reconciliation scope is unavailable")
 	}
+	mu := p.reconciliationLock(checkpoint.WorkspaceID)
+	mu.Lock()
+	defer mu.Unlock()
+	latest, _, err := p.loadReconciliationCheckpoint(ctx, checkpoint.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	if latest.CollectionRevision > checkpoint.CollectionRevision {
+		checkpoint.mergeConcurrentCollection(latest)
+	}
+	return p.storeReconciliationCheckpoint(ctx, checkpoint)
+}
+
+// A worker can hold a snapshot across many pages. Preserve only bindings
+// touched by collection since that snapshot so intentional removals stick.
+func (c *reconciliationCheckpoint) mergeConcurrentCollection(latest reconciliationCheckpoint) {
+	c.LastCollectedAt = latest.LastCollectedAt
+	if c.NextDailyAt == "" {
+		c.NextDailyAt = latest.NextDailyAt
+	}
+	if c.NextWeeklyAt == "" {
+		c.NextWeeklyAt = latest.NextWeeklyAt
+	}
+	c.Bindings = slices.Clone(c.Bindings)
+	for _, src := range latest.Bindings {
+		if src.CollectionRevision <= c.CollectionRevision {
+			continue
+		}
+		count := len(c.Bindings)
+		dst := reconciliationBinding(c, src.BindingHash)
+		if len(c.Bindings) > count {
+			*dst = src
+			continue
+		}
+		dst.CollectionRevision = src.CollectionRevision
+		dst.CollectedRanges = src.CollectedRanges
+		dst.CollectionFingerprint = src.CollectionFingerprint
+		dst.RetryRanges = mergeImportIntervals(append(slices.Clone(dst.RetryRanges), src.RetryRanges...))
+	}
+	c.CollectionRevision = latest.CollectionRevision
+}
+
+func (p *plugin) storeReconciliationCheckpoint(ctx context.Context, checkpoint reconciliationCheckpoint) error {
 	checkpoint.Version = reconcileSchemaVersion
 	encoded, err := json.Marshal(checkpoint)
 	if err != nil {
@@ -240,30 +294,26 @@ func (p *plugin) rememberReconcileWorkspace(ctx context.Context, workspaceID str
 	if workspaceID == "" {
 		return nil
 	}
-	host := p.Host()
-	if host == nil {
-		return errors.New("host unavailable")
-	}
-	var index reconciliationWorkspaceIndex
-	value, found, err := host.GetState(ctx, "plugin", reconcileWorkspaceIndex, reconcileWorkspaceKey)
+	return p.updateReconcileWorkspace(ctx, workspaceID, true)
+}
+
+func (p *plugin) updateReconcileWorkspace(ctx context.Context, workspaceID string, add bool) error {
+	p.reconcileIndexMu.Lock()
+	defer p.reconcileIndexMu.Unlock()
+	ids, err := p.reconciliationWorkspaces(ctx)
 	if err != nil {
 		return err
 	}
-	if found {
-		encoded, marshalErr := json.Marshal(value)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		if unmarshalErr := json.Unmarshal(encoded, &index); unmarshalErr != nil {
-			return errors.New("invalid reconciliation workspace index")
-		}
+	i := slices.Index(ids, workspaceID)
+	if add == (i >= 0) {
+		return nil
 	}
-	for _, current := range index.Workspaces {
-		if current == workspaceID {
-			return nil
-		}
+	if add {
+		ids = append(ids, workspaceID)
+	} else {
+		ids = slices.Delete(ids, i, i+1)
 	}
-	index.Workspaces = append(index.Workspaces, workspaceID)
+	index := reconciliationWorkspaceIndex{Workspaces: ids}
 	sort.Strings(index.Workspaces)
 	encoded, err := json.Marshal(index)
 	if err != nil {
@@ -273,7 +323,7 @@ func (p *plugin) rememberReconcileWorkspace(ctx context.Context, workspaceID str
 	if err := json.Unmarshal(encoded, &indexValue); err != nil {
 		return err
 	}
-	return host.SetState(ctx, "plugin", reconcileWorkspaceIndex, reconcileWorkspaceKey, indexValue)
+	return p.Host().SetState(ctx, "plugin", reconcileWorkspaceIndex, reconcileWorkspaceKey, indexValue)
 }
 
 func (p *plugin) reconciliationWorkspaces(ctx context.Context) ([]string, error) {
@@ -314,12 +364,19 @@ func reconciliationBinding(checkpoint *reconciliationCheckpoint, hash string) *r
 }
 
 func (p *plugin) recordCollectedUsageDate(ctx context.Context, workspaceID string, target pluginsdk.UsageCollectionTargetV1, date, fingerprint string) error {
+	return p.recordCollectionResult(ctx, workspaceID, target, date, fingerprint, true)
+}
+
+func (p *plugin) recordCollectionResult(ctx context.Context, workspaceID string, target pluginsdk.UsageCollectionTargetV1, date, fingerprint string, confirmed bool) error {
 	if !eligibleUsageSource(target) || date == "" {
 		return nil
 	}
 	if workspaceID == "" {
 		return nil
 	}
+	mu := p.reconciliationLock(workspaceID)
+	mu.Lock()
+	defer mu.Unlock()
 	checkpoint, _, err := p.loadReconciliationCheckpoint(ctx, workspaceID)
 	if err != nil {
 		return err
@@ -331,7 +388,16 @@ func (p *plugin) recordCollectedUsageDate(ctx context.Context, workspaceID strin
 	bound.SourceTimezone = sourceTimezone()
 	bound.ParserVersion = reconcileParserVersion
 	bound.PricingVersion = pinnedTokscale
-	bound.CollectedRanges = mergeImportIntervals(append(bound.CollectedRanges, historicalImportInterval{Start: date, End: date}))
+	checkpoint.CollectionRevision++
+	bound.CollectionRevision = checkpoint.CollectionRevision
+	day := historicalImportInterval{Start: date, End: date}
+	if confirmed {
+		bound.CollectedRanges = mergeImportIntervals(append(bound.CollectedRanges, day))
+		bound.RetryRanges = removeReconciliationDate(bound.RetryRanges, date)
+		checkpoint.LastCollectedAt = nowText
+	} else {
+		bound.RetryRanges = mergeImportIntervals(append(bound.RetryRanges, day))
+	}
 	if fingerprint != "" {
 		if strings.HasPrefix(fingerprint, "sha256:") {
 			bound.CollectionFingerprint = fingerprint
@@ -339,7 +405,7 @@ func (p *plugin) recordCollectedUsageDate(ctx context.Context, workspaceID strin
 			bound.CollectionFingerprint = stableUsageID("codex-file-metadata-v1", fingerprint)
 		}
 	}
-	checkpoint.LastCollectedAt = nowText
+
 	if checkpoint.NextDailyAt == "" {
 		checkpoint.NextDailyAt = now.Add(reconcileDailyInterval).Format(time.RFC3339Nano)
 	}
@@ -352,7 +418,7 @@ func (p *plugin) recordCollectedUsageDate(ctx context.Context, workspaceID strin
 	if bound.NextWeeklyAt == "" {
 		bound.NextWeeklyAt = checkpoint.NextWeeklyAt
 	}
-	if err := p.saveReconciliationCheckpoint(ctx, checkpoint); err != nil {
+	if err := p.storeReconciliationCheckpoint(ctx, checkpoint); err != nil {
 		return err
 	}
 	return p.rememberReconcileWorkspace(ctx, workspaceID)

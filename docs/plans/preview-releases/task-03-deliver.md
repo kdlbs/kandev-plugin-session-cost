@@ -38,7 +38,13 @@ Own the files listed under scenario inputs and the evidence below. No production
     ".github/workflows/build.yml",
     "test/host-action-smoke-helper.mjs",
     "scripts/test-preview-install.sh",
-    "scripts/verify-preview-download.sh"
+    "scripts/verify-preview-download.sh",
+    "server/plugin.go",
+    "server/reconcile.go",
+    "server/reconcile_test.go",
+    "server/usage_scope.go",
+    "server/collector.go",
+    "server/usage_test.go"
   ],
   "scenarios": [
     {
@@ -96,6 +102,10 @@ sh scripts/verify-preview-download.sh v0.11.0-preview.1
 
 Requires 02-package. A working local binary may differ from the distributed package. Smoke test the exact CI archive before publication and recheck downloaded bytes.
 
+## Review corrections
+
+Three review probes reproduced stale saves losing confirmed coverage, one inaccessible workspace blocking restoration, and terminal sessions staying queued after unreadable transcripts. The corrections serialize checkpoint updates, preserve concurrent collection revisions, prune denied or missing scopes, and retain separate repair dates after final attempts. The full server suite, race detector, vet, host archive, and five-platform archive passed with the preview SDK.
+
 ## Results
 
-Pending.
+Pending release verification.

@@ -411,13 +411,19 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 				if isTerminalState(session.State) {
 					pending.Attempts++
 				}
-			} else if result.Status == sourceTargetMissing {
-				pending.Skipped = false
+			} else {
+				pending.Skipped = result.Status != sourceTargetMissing
 				if isTerminalState(session.State) {
 					pending.Attempts++
+					if pending.Attempts >= maxFinalCollectionAttempts {
+						for _, date := range pending.Dates {
+							if err := p.recordCollectionResult(ctx, workspaceID, target, date, "", false); err != nil {
+								return err
+							}
+						}
+						pending.Dates = nil
+					}
 				}
-			} else {
-				pending.Skipped = true
 			}
 			checkpoint.Pending[session.ID] = pending
 			if isTerminalState(session.State) && pending.Attempts >= maxFinalCollectionAttempts && len(pending.Dates) == 0 {

@@ -629,3 +629,50 @@ func TestNextCollectionDatePrioritizesActiveSnapshots(t *testing.T) {
 }
 
 func int64Ptr(value int64) *int64 { return &value }
+
+func TestTerminalCollectionBoundsUnconfirmedDates(t *testing.T) {
+	for _, failure := range []sourceTargetStatus{sourceTargetMissing, sourceTargetReadFailed, sourceTargetUnsupported} {
+		t.Run(string(failure), func(t *testing.T) {
+			enableCollectorSourceReader(t)
+			fixedNow := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
+			p := newPlugin()
+			p.now = func() time.Time { return fixedNow }
+			p.lookPath = noLookPath
+			p.run = collectorSourceRunner(t, func(request sourceReaderRequest, reads int) combinedSourceReport {
+				r := readyCollectorSourceReport(request, "", nil, nil)
+				for k := range r.Targets {
+					r.Targets[k] = sourceTargetResult{Status: failure}
+				}
+				return r
+			})
+			host := &collectorHost{usageRecordingHost: &usageRecordingHost{
+				fakeHost: &fakeHost{
+					config:   map[string]any{configKeyCollect: true},
+					sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: "00000000-0000-7000-8000-000000000001", State: "COMPLETED", StartedAt: fixedNow.Format(time.RFC3339Nano), EndedAt: optionalString(fixedNow.Format(time.RFC3339Nano)), UpdatedAt: fixedNow.Format(time.RFC3339Nano)}},
+				},
+				usage: &usageRecordingReader{},
+			}}
+			retained := &retainedFixtureHost{usageRecordingHost: host.usageRecordingHost, reader: retainedProtocolFixture{list: targetPage}}
+			attachProtocolOwnershipFixture(t, p, retained)
+			p.UnimplementedPlugin.SetHost(&collectorOwnershipHost{collectorHost: host, retained: retained})
+			require.NoError(t, host.SetState(context.Background(), collectorStateScope, collectorStateID, collectorStateKey, map[string]any{
+				"last_scan_at": fixedNow.Add(-time.Hour).Format(time.RFC3339Nano), "initialized": true,
+			}))
+			defer stopPluginWorkers(p)
+
+			require.NoError(t, p.collectOnce(context.Background()))
+			require.NoError(t, p.collectOnce(context.Background()))
+			require.NoError(t, p.collectOnce(context.Background()))
+			require.NoError(t, p.collectOnce(context.Background()))
+			cp, err := p.loadCollectorCheckpoint(context.Background(), host)
+			require.NoError(t, err)
+			require.Empty(t, cp.Pending)
+			saved, found, err := p.loadReconciliationCheckpoint(context.Background(), "ws-1")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Empty(t, reconciliationRanges(saved))
+			require.Len(t, reconciliationRetries(saved), 1)
+
+		})
+	}
+}
