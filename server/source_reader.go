@@ -22,7 +22,7 @@ const (
 	sourceReaderBatchSize           = 128
 	estimateDiscoveryEntryLimit     = 200_000
 	importSourceReaderBatchSize     = 8
-	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
+	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1+vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
 	sourceOwnershipClaimVersion     = 1
 	sourceOwnershipMetadataLimit    = 8_192
 	sourceOwnershipMaxSources       = 1_000_000
@@ -95,6 +95,9 @@ type sourceOwnershipReaderTarget struct {
 	SubjectBindings       []string `json:"subjectBindings,omitempty"`
 	OwnershipSourceHandle []int    `json:"ownershipSourceHandle,omitempty"`
 	SourceOrderRank       *uint64  `json:"sourceOrderRank,omitempty"`
+	// VibeStore marks the target as a Vibe unified-store probe: the reader
+	// resolves root/<transcriptId> instead of scanning CLI transcripts.
+	VibeStore bool `json:"vibeStore,omitempty"`
 }
 
 type sourceOwnershipReaderResponse struct {
@@ -648,6 +651,18 @@ func vibeUnifiedRoot() (string, error) {
 	return filepath.Join(home, "logs", "session", "unified"), nil
 }
 
+// isVibeStoreDir reports whether the transcript resolves to a Vibe
+// unified-store directory. Probe failures read as "not a Vibe store" so the
+// codex scanning path is unchanged on machines without a Vibe home.
+func isVibeStoreDir(transcriptID string) bool {
+	root, err := vibeUnifiedRoot()
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, transcriptID))
+	return err == nil && info.IsDir()
+}
+
 type sourceOwnershipSource struct {
 	key                   string
 	transcriptID          string
@@ -664,6 +679,10 @@ type sourceOwnershipSource struct {
 	readable              bool
 	preserveOnly          bool
 	omitUnverified        bool
+	// vibeStore marks a transcript that resolves to a Vibe unified-store
+	// directory; the reader reads it as a Vibe store instead of scanning
+	// codex transcript roots.
+	vibeStore bool
 }
 
 type sourceOwnershipClaimCounts struct {
@@ -774,6 +793,7 @@ func streamCombinedSourceOwnershipClaims(
 				Key:                   source.key,
 				TranscriptID:          source.transcriptID,
 				OwnershipSourceHandle: sourceOwnershipByteArray(source.handle),
+				VibeStore:             source.vibeStore,
 			})
 		}
 		request := sourceOwnershipReaderRequest{
@@ -905,6 +925,7 @@ func streamCombinedSourceOwnershipClaims(
 					SubjectBindings:       sourceOwnershipBindings(replaceBindings, source.bindings),
 					OwnershipSourceHandle: sourceOwnershipByteArray(source.handle),
 					SourceOrderRank:       &rank,
+					VibeStore:             source.vibeStore,
 				}},
 			}
 			requestStarted := time.Now()
@@ -1131,6 +1152,7 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 				coverageByBinding:     make(map[string][]pluginsdk.UsageOwnershipDayRangeV1),
 				forceReplaceByBinding: make(map[string]bool),
 				admittedByBinding:     make(map[string]bool),
+				vibeStore:             isVibeStoreDir(transcriptID),
 			}
 			byTranscript[transcriptID] = source
 		}
@@ -1230,6 +1252,7 @@ func mergeSourceOwnershipSource(destination, source *sourceOwnershipSource) erro
 	if len(destination.handle) == 0 {
 		destination.handle = append(destination.handle[:0], source.handle...)
 	}
+	destination.vibeStore = destination.vibeStore || source.vibeStore
 	for _, binding := range source.bindings {
 		if _, ok := destination.bindingSet[binding]; !ok {
 			destination.bindingSet[binding] = struct{}{}
