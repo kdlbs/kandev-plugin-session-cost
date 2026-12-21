@@ -22,8 +22,10 @@ system_design:
 
 Extend the embedded Rust reader to parse
 `mistral.vibe.unified-session-store/v1` stores: scan
-`$VIBE_HOME/logs/session/unified/<uuid>/`, join through `meta.json`
-`session_id`, deduplicate mirrored completions by shared `action_id`, and
+`$VIBE_HOME/logs/session/unified/<uuid>/`, join through the store's
+declared `session_id` (`CURRENT`, corroborated by `meta.json`) so a store
+whose declared session mismatches its directory name fails closed as
+unsupported, deduplicate mirrored completions by shared `action_id`, and
 normalize tokens without double-counting subsets. Unknown store versions fail
 closed as unsupported.
 
