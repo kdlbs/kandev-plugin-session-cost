@@ -71,7 +71,7 @@ normalized contract changes.
 
 - [x] [Task 01: Rust unified-store reader with dedup and token normalization](task-01-rust-reader.md)
 - [x] [Task 02: Live composer path, reader-first for eligible Vibe targets](task-02-live-path.md)
-- [ ] [Task 03: Retained collector integration and semantics sync](task-03-retained-path.md)
+- [x] [Task 03: Retained collector integration and semantics sync](task-03-retained-path.md)
 
 ## Verification
 
