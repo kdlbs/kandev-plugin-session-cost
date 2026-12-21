@@ -1,7 +1,7 @@
 ---
 id: "01-rust-reader"
 title: "Rust unified-store reader with dedup and token normalization"
-status: pending
+status: implemented
 wave: 1
 depends_on: []
 plan: "plan.md"
