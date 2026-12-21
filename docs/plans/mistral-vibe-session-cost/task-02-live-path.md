@@ -1,7 +1,7 @@
 ---
 id: "02-live-path"
 title: "Live composer path, reader-first for eligible Vibe targets"
-status: pending
+status: implemented
 wave: 2
 depends_on: ["01-rust-reader"]
 plan: "plan.md"
@@ -83,3 +83,32 @@ make test
 - Reader-first dispatch must not change other clients' behavior; the fallback
   test guards this.
 - Estimate labeling must survive the existing UI projection.
+
+## Implementation
+
+The dispatch is a per-session probe, not a merge inside the shared report
+runner: `probeVibeSession` (`server/source_reader.go`) stats
+`<vibe-home>/logs/session/unified/<acp-session-id>` first, so sessions
+without a store never spawn the reader process and non-Vibe targets keep
+their exact existing behavior. Both live entry points (`readLiveToolbarUsage`
+and `responsiveSessionUsage`) consult it only in automatic mode; an explicit
+operator command retains precedence. The reader resolves `vibeStore` targets
+in `read_vibe_stores` (`reader-rs/src/main.rs`): unknown store formats are
+unsupported, stores with incomplete records fail closed as read_failed
+(partial usage is never presented as complete), and journal records carry no
+wall-clock timestamp, so Vibe entries are lifetime-only. `Entry.cost` is now
+optional end to end: unpriced or unattributed models omit the key, and the Go
+side's existing `costPresent` tracking maps that to unknown rather than zero.
+
+`PARSER_SEMANTICS` and `sourceOwnershipReaderSemantics` are unchanged: they
+version the codex claim-stream contract, and Vibe targets fail closed under
+claim streams. Task 03 re-evaluates semantics versioning when it wires Vibe
+into retained collection.
+
+Verification: 7 new Go tests (reader-first, explicit-command precedence,
+non-UUID gate, probe-error fallback, unpriced cost omission, unsupported
+store, toolbar path) plus the full `go test ./server/...` suite with only the
+two pre-existing environmental failures; 31 Rust tests including 6 new
+dispatch tests; end-to-end run of the built reader against the two real
+checkpoint stores on the host reproduced the exact token totals kandev-core
+recorded for those sessions (16164/33 and 16345/281).
