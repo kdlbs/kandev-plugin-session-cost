@@ -76,7 +76,10 @@ pub struct VibeSubsetError;
 
 /// Reads the store format gate from the `CURRENT` file. A missing or
 /// unparseable `CURRENT` means this is not a Vibe store; a present file with
-/// an unknown `store_format` fails closed as unsupported.
+/// an unknown `store_format` fails closed as unsupported. The store must
+/// also declare the session its directory name claims — a missing or
+/// mismatched `session_id` fails closed so usage is never attributed to the
+/// wrong session.
 pub fn vibe_store_status(dir: &Path) -> VibeStoreStatus {
     let Ok(raw) = fs::read(dir.join("CURRENT")) else {
         return VibeStoreStatus::Missing;
@@ -85,7 +88,13 @@ pub fn vibe_store_status(dir: &Path) -> VibeStoreStatus {
         return VibeStoreStatus::Missing;
     };
     match current.get("store_format").and_then(Value::as_str) {
-        Some(VIBE_STORE_FORMAT) => VibeStoreStatus::Ready,
+        Some(VIBE_STORE_FORMAT) => {}
+        _ => return VibeStoreStatus::Unsupported,
+    }
+    let declared = current.get("session_id").and_then(Value::as_str);
+    let claimed = dir.file_name().and_then(|name| name.to_str());
+    match (declared, claimed) {
+        (Some(declared), Some(claimed)) if declared == claimed => VibeStoreStatus::Ready,
         _ => VibeStoreStatus::Unsupported,
     }
 }
@@ -361,21 +370,17 @@ mod tests {
     use serde_json::json;
 
     /// Builds a minimal store directory under the system temp dir and
-    /// returns its path. `current_format` controls the version gate.
+    /// returns its path. The directory is named after the session_id written
+    /// into CURRENT, matching the identity join the reader enforces;
+    /// `current_format` controls the version gate.
     fn write_store(current_format: &str, files: &[(&str, String)]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "vibe-store-test-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let session_id = unique_session_id();
+        let dir = std::env::temp_dir().join(&session_id);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let current = json!({
             "generation": "0000000000000001",
-            "session_id": "11111111-1111-1111-1111-111111111111",
+            "session_id": session_id,
             "snapshot_sequence": 1,
             "store_format": current_format,
             "store_format_minor": 10,
@@ -387,6 +392,27 @@ mod tests {
             fs::write(&path, content).unwrap();
         }
         dir
+    }
+
+    /// UUID-shaped unique session id per call so parallel tests never share
+    /// a store directory.
+    fn unique_session_id() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+        let hex = format!("{:032x}", (nanos & 0xffffffff_ffffffff) ^ (n << 64));
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        )
     }
 
     fn usage_json(input: i64, cached: i64, cache_write: i64, output: i64, reasoning: i64) -> Value {
@@ -591,6 +617,47 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Missing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- RED: identity join ----------------------------------------------------
+
+    #[test]
+    fn mismatched_session_id_fails_closed() {
+        let dir = std::env::temp_dir().join(unique_session_id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = json!({
+            "generation": "0000000000000001",
+            "session_id": unique_session_id(),
+            "snapshot_sequence": 1,
+            "store_format": VIBE_STORE_FORMAT,
+            "store_format_minor": 10,
+        });
+        fs::write(dir.join("CURRENT"), current.to_string()).unwrap();
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Unsupported);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Unsupported);
+        assert!(outcome.completions.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_session_id_fails_closed() {
+        let dir = std::env::temp_dir().join(unique_session_id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = json!({
+            "generation": "0000000000000001",
+            "snapshot_sequence": 1,
+            "store_format": VIBE_STORE_FORMAT,
+            "store_format_minor": 10,
+        });
+        fs::write(dir.join("CURRENT"), current.to_string()).unwrap();
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Unsupported);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Unsupported);
+        assert!(outcome.completions.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
