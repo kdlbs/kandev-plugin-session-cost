@@ -14,6 +14,11 @@ use tokscale_core::sessions::{CostSource, UnifiedMessage};
 use tokscale_core::{BucketTimezone, ClientId, ScannerSettings, TokenBreakdown};
 use walkdir::WalkDir;
 
+// Task 01 delivers the parser and its fixtures; task 02 wires it into the
+// live dispatch, so the module is intentionally unused by the binary yet.
+#[allow(dead_code)]
+mod vibe;
+
 const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLAIM_SPOOL_BYTES: u64 = 512 * 1024 * 1024;

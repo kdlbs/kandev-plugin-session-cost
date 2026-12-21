@@ -1,0 +1,740 @@
+//! Mistral Vibe unified-session-store reader (task 01 of
+//! docs/plans/mistral-vibe-session-cost).
+//!
+//! Parses `$VIBE_HOME/logs/session/unified/<uuid>/` stores:
+//! version-gated on the `CURRENT` file's `store_format`, deduplicates
+//! mirrored completions by `action_id` (never by token values), normalizes
+//! Vibe's token subsets into [`TokenBreakdown`] without double-counting, and
+//! resolves the model per generation from `runtime-state.json`
+//! `session_metadata.active_model` with `meta.json` `config.active_model` as
+//! fallback. Unknown store versions fail closed as unsupported; records
+//! without stable action identity or with invalid subset relationships are
+//! reported as incomplete coverage rather than guessed.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
+use tokscale_core::TokenBreakdown;
+
+use crate::{read_bounded_jsonl_record, BoundedRecordRead, MAX_JSONL_RECORD_BYTES};
+
+/// The only unified-store format this reader understands. Anything else
+/// fails closed.
+pub const VIBE_STORE_FORMAT: &str = "mistral.vibe.unified-session-store/v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VibeStoreStatus {
+    Ready,
+    Unsupported,
+    Missing,
+}
+
+impl Default for VibeStoreStatus {
+    fn default() -> Self {
+        VibeStoreStatus::Missing
+    }
+}
+
+/// Raw token counts as Vibe records them. `input_tokens` already includes
+/// cached and cache-write subsets; `output_tokens` already includes
+/// reasoning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VibeUsage {
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+}
+
+/// One deduplicated completion with its resolved model attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VibeCompletion {
+    pub action_id: String,
+    pub usage: VibeUsage,
+    pub model: Option<String>,
+    pub model_conflicted: bool,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct VibeParseOutcome {
+    pub status: VibeStoreStatus,
+    pub completions: Vec<VibeCompletion>,
+    /// Records that carried usage but no stable action identity, or whose
+    /// subset relationships were invalid. Coverage is incomplete by this
+    /// count; totals must not be invented for these records.
+    pub incomplete_records: u64,
+}
+
+/// Marker for invalid subset relationships (cached + cache-write exceeding
+/// input, or reasoning exceeding output).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VibeSubsetError;
+
+/// Reads the store format gate from the `CURRENT` file. A missing or
+/// unparseable `CURRENT` means this is not a Vibe store; a present file with
+/// an unknown `store_format` fails closed as unsupported.
+pub fn vibe_store_status(dir: &Path) -> VibeStoreStatus {
+    let Ok(raw) = fs::read(dir.join("CURRENT")) else {
+        return VibeStoreStatus::Missing;
+    };
+    let Ok(current) = serde_json::from_slice::<Value>(&raw) else {
+        return VibeStoreStatus::Missing;
+    };
+    match current.get("store_format").and_then(Value::as_str) {
+        Some(VIBE_STORE_FORMAT) => VibeStoreStatus::Ready,
+        _ => VibeStoreStatus::Unsupported,
+    }
+}
+
+/// Normalizes Vibe's subset-inclusive counts into a [`TokenBreakdown`] whose
+/// `total()` equals Vibe's `input_tokens + output_tokens` exactly, with each
+/// subset counted once. Returns [`VibeSubsetError`] when a subset exceeds its
+/// superset or any count is negative.
+pub fn normalize_vibe_usage(usage: &VibeUsage) -> Result<TokenBreakdown, VibeSubsetError> {
+    if usage.input_tokens < 0
+        || usage.cached_input_tokens < 0
+        || usage.cache_write_tokens < 0
+        || usage.output_tokens < 0
+        || usage.reasoning_tokens < 0
+    {
+        return Err(VibeSubsetError);
+    }
+    let uncached_input =
+        usage.input_tokens - usage.cached_input_tokens - usage.cache_write_tokens;
+    if uncached_input < 0 {
+        return Err(VibeSubsetError);
+    }
+    let non_reasoning_output = usage.output_tokens - usage.reasoning_tokens;
+    if non_reasoning_output < 0 {
+        return Err(VibeSubsetError);
+    }
+    Ok(TokenBreakdown {
+        input: uncached_input,
+        output: non_reasoning_output,
+        cache_read: usage.cached_input_tokens,
+        cache_write: usage.cache_write_tokens,
+        cache_write_1h: 0,
+        reasoning: usage.reasoning_tokens,
+    })
+}
+
+/// One generation's claim over a journal sequence range, with the model its
+/// runtime state recorded.
+struct VibeSegment {
+    first_sequence: u64,
+    model: Option<String>,
+}
+
+/// Parses one unified-store directory into deduplicated completions.
+pub fn parse_vibe_store(dir: &Path) -> VibeParseOutcome {
+    let status = vibe_store_status(dir);
+    if status != VibeStoreStatus::Ready {
+        return VibeParseOutcome {
+            status,
+            ..Default::default()
+        };
+    }
+
+    let session_model = read_session_model(dir);
+    let segments = read_segments(dir);
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut completions = Vec::new();
+    let mut incomplete_records = 0u64;
+
+    let mut journal_files: Vec<std::path::PathBuf> = fs::read_dir(dir.join("journal"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    journal_files.sort();
+
+    for path in journal_files {
+        let Ok(file) = fs::File::open(&path) else {
+            incomplete_records += 1;
+            continue;
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut record = Vec::with_capacity(8 * 1024);
+        loop {
+            match read_bounded_jsonl_record(&mut reader, &mut record, MAX_JSONL_RECORD_BYTES) {
+                Ok(BoundedRecordRead::Eof) => break,
+                Ok(BoundedRecordRead::Oversized) => {
+                    incomplete_records += 1;
+                    break;
+                }
+                Ok(BoundedRecordRead::Line) => {}
+                Err(_) => {
+                    incomplete_records += 1;
+                    break;
+                }
+            }
+            if record.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(&record) else {
+                incomplete_records += 1;
+                continue;
+            };
+            let Some((action_id, usage_obj, sequence)) = extract_completion(&value) else {
+                continue;
+            };
+            if action_id.is_empty() {
+                incomplete_records += 1;
+                continue;
+            }
+            if !seen.insert(action_id.clone()) {
+                // Mirrored record (core_input echoes action_result, or a
+                // replayed journal): count the action once.
+                continue;
+            }
+            let Some(usage) = usage_obj else {
+                incomplete_records += 1;
+                continue;
+            };
+            if normalize_vibe_usage(&usage).is_err() {
+                incomplete_records += 1;
+                continue;
+            }
+            let (model, model_conflicted) = resolve_model(sequence, &segments, &session_model);
+            completions.push(VibeCompletion {
+                action_id,
+                usage,
+                model,
+                model_conflicted,
+                sequence,
+            });
+        }
+    }
+
+    VibeParseOutcome {
+        status: VibeStoreStatus::Ready,
+        completions,
+        incomplete_records,
+    }
+}
+
+/// Extracts `(action_id, usage, sequence)` from a journal record. Returns
+/// `None` for record types that are not completion records. A completion
+/// record whose usage payload is absent or malformed yields `None` usage so
+/// the caller can mark coverage incomplete.
+fn extract_completion(value: &Value) -> Option<(String, Option<VibeUsage>, u64)> {
+    let record_type = value.get("type")?.as_str()?;
+    let payload = value.get("payload")?;
+    let sequence = value.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+    match record_type {
+        "action_result" => {
+            let action_id = payload
+                .get("action_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let result = payload.get("result")?;
+            let inner = result.get("result").unwrap_or(result);
+            let usage = inner.get("usage").map(vibe_usage_from);
+            Some((action_id, usage, sequence))
+        }
+        "core_input" => {
+            let command = payload.get("input")?.get("command")?;
+            // Only command records that echo a completion result carry usage.
+            let result = command.get("result")?;
+            if result.get("usage").is_none() {
+                return None;
+            }
+            let action_id = command
+                .get("action_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let usage = result.get("usage").map(vibe_usage_from);
+            Some((action_id, usage, sequence))
+        }
+        _ => None,
+    }
+}
+
+/// Reads raw Vibe token counts from a usage object. Absent fields default to
+/// zero, matching Vibe's own serde defaults.
+fn vibe_usage_from(value: &Value) -> VibeUsage {
+    let get = |key: &str| value.get(key).and_then(Value::as_i64).unwrap_or(0);
+    VibeUsage {
+        input_tokens: get("input_tokens"),
+        cached_input_tokens: get("cached_input_tokens"),
+        cache_write_tokens: get("cache_write_tokens"),
+        output_tokens: get("output_tokens"),
+        reasoning_tokens: get("reasoning_tokens"),
+    }
+}
+
+/// Reads the session-level fallback model from `meta.json`
+/// `config.active_model`.
+fn read_session_model(dir: &Path) -> Option<String> {
+    let raw = fs::read(dir.join("meta.json")).ok()?;
+    let meta = serde_json::from_slice::<Value>(&raw).ok()?;
+    meta.get("config")
+        .and_then(|c| c.get("active_model"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Reads per-generation segments: each `generations/*/manifest.json` declares
+/// the journal sequence its recovery segment starts at, and the sibling
+/// `runtime-state.json` records the model in `session_metadata.active_model`.
+fn read_segments(dir: &Path) -> Vec<VibeSegment> {
+    let mut segments = Vec::new();
+    let Ok(rd) = fs::read_dir(dir.join("generations")) else {
+        return segments;
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let gen_dir = entry.path();
+        let first_sequence = fs::read(gen_dir.join("manifest.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|m| {
+                m.get("recovery_journal_segment")
+                    .and_then(|s| s.get("first_sequence"))
+                    .and_then(Value::as_u64)
+            });
+        let Some(first_sequence) = first_sequence else {
+            continue;
+        };
+        let model = fs::read(gen_dir.join("runtime-state.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|rs| {
+                rs.get("session_metadata")
+                    .and_then(|s| s.get("active_model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        segments.push(VibeSegment {
+            first_sequence,
+            model,
+        });
+    }
+    segments.sort_by_key(|s| s.first_sequence);
+    segments
+}
+
+/// Resolves the model for a record at `sequence`. The generations with the
+/// latest segment start at or before the sequence cover it; several covering
+/// generations with different models are conflicting evidence and yield an
+/// unknown model. When no generation covers the sequence, or the covering
+/// generation recorded no model, the session-level fallback applies.
+fn resolve_model(
+    sequence: u64,
+    segments: &[VibeSegment],
+    session_model: &Option<String>,
+) -> (Option<String>, bool) {
+    let Some(max_start) = segments
+        .iter()
+        .filter(|s| s.first_sequence <= sequence)
+        .map(|s| s.first_sequence)
+        .max()
+    else {
+        return (session_model.clone(), false);
+    };
+    let models: HashSet<&str> = segments
+        .iter()
+        .filter(|s| s.first_sequence == max_start)
+        .filter_map(|s| s.model.as_deref())
+        .collect();
+    if models.len() > 1 {
+        return (None, true);
+    }
+    match models.iter().next() {
+        Some(model) => (Some((*model).to_string()), false),
+        None => (session_model.clone(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Builds a minimal store directory under the system temp dir and
+    /// returns its path. `current_format` controls the version gate.
+    fn write_store(current_format: &str, files: &[(&str, String)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-store-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = json!({
+            "generation": "0000000000000001",
+            "session_id": "11111111-1111-1111-1111-111111111111",
+            "snapshot_sequence": 1,
+            "store_format": current_format,
+            "store_format_minor": 10,
+        });
+        fs::write(dir.join("CURRENT"), current.to_string()).unwrap();
+        for (rel, content) in files {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        }
+        dir
+    }
+
+    fn usage_json(input: i64, cached: i64, cache_write: i64, output: i64, reasoning: i64) -> Value {
+        json!({
+            "input_tokens": input,
+            "cached_input_tokens": cached,
+            "cache_write_tokens": cache_write,
+            "output_tokens": output,
+            "reasoning_tokens": reasoning,
+            "total_tokens": input + output,
+        })
+    }
+
+    fn action_result_record(seq: u64, action_id: &str, usage: &Value) -> String {
+        json!({
+            "sequence": seq,
+            "type": "action_result",
+            "payload": {
+                "action_id": action_id,
+                "state": "succeeded",
+                "result": {
+                    "action_id": action_id,
+                    "type": "llm",
+                    "result": {
+                        "finish_reason": "stop",
+                        "parts": [],
+                        "usage": usage,
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn core_input_mirror_record(seq: u64, action_id: &str, usage: &Value) -> String {
+        json!({
+            "sequence": seq,
+            "type": "core_input",
+            "payload": {
+                "input": {
+                    "command": {
+                        "action_id": action_id,
+                        "type": "llm",
+                        "result": {
+                            "finish_reason": "stop",
+                            "parts": [],
+                            "usage": usage,
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn journal_line(records: &[String]) -> String {
+        records.join("\n") + "\n"
+    }
+
+    // --- RED: mirrored-action dedup --------------------------------------------
+
+    #[test]
+    fn mirrored_action_records_count_once() {
+        let usage = usage_json(1000, 200, 100, 300, 50);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[
+                    action_result_record(5, "action-aaa", &usage),
+                    core_input_mirror_record(6, "action-aaa", &usage),
+                ]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert_eq!(
+            outcome.completions.len(),
+            1,
+            "mirrored records sharing an action_id must count once"
+        );
+        assert_eq!(outcome.completions[0].action_id, "action-aaa");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_actions_with_identical_tokens_count_twice() {
+        let usage = usage_json(1000, 200, 100, 300, 50);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[
+                    action_result_record(5, "action-bbb", &usage),
+                    action_result_record(7, "action-ccc", &usage),
+                ]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(
+            outcome.completions.len(),
+            2,
+            "distinct action_ids must never merge, even with identical token counts"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- RED: token normalization ------------------------------------------------
+
+    #[test]
+    fn normalization_keeps_subsets_counted_once() {
+        let usage = VibeUsage {
+            input_tokens: 1000,
+            cached_input_tokens: 200,
+            cache_write_tokens: 100,
+            output_tokens: 300,
+            reasoning_tokens: 50,
+        };
+        let breakdown = normalize_vibe_usage(&usage).unwrap();
+        assert_eq!(breakdown.input, 700, "uncached input = 1000 - 200 - 100");
+        assert_eq!(breakdown.cache_read, 200);
+        assert_eq!(breakdown.cache_write, 100);
+        assert_eq!(breakdown.output, 250, "non-reasoning output = 300 - 50");
+        assert_eq!(breakdown.reasoning, 50);
+        assert_eq!(
+            breakdown.total(),
+            1300,
+            "total must equal Vibe's input + output exactly"
+        );
+    }
+
+    #[test]
+    fn invalid_subset_relationships_are_rejected() {
+        let cached_exceeds = VibeUsage {
+            input_tokens: 100,
+            cached_input_tokens: 80,
+            cache_write_tokens: 50,
+            output_tokens: 10,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(
+            normalize_vibe_usage(&cached_exceeds),
+            Err(VibeSubsetError),
+            "cached + cache-write exceeding input is invalid"
+        );
+        let reasoning_exceeds = VibeUsage {
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 100,
+            reasoning_tokens: 150,
+        };
+        assert_eq!(
+            normalize_vibe_usage(&reasoning_exceeds),
+            Err(VibeSubsetError),
+            "reasoning exceeding output is invalid"
+        );
+    }
+
+    #[test]
+    fn invalid_subsets_mark_coverage_incomplete() {
+        let bad = usage_json(100, 80, 50, 10, 0);
+        let good = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[
+                    action_result_record(5, "action-bad", &bad),
+                    action_result_record(7, "action-good", &good),
+                ]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions.len(), 1, "only the valid record counts");
+        assert_eq!(outcome.incomplete_records, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- RED: version gate --------------------------------------------------------
+
+    #[test]
+    fn unknown_store_version_fails_closed() {
+        let dir = write_store("mistral.vibe.unified-session-store/v2", &[]);
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Unsupported);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Unsupported);
+        assert!(outcome.completions.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_current_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-store-test-missing-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Missing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- RED: model attribution ----------------------------------------------------
+
+    fn meta_with_model(model: &str) -> String {
+        json!({
+            "session_id": "11111111-1111-1111-1111-111111111111",
+            "config": { "active_model": model }
+        })
+        .to_string()
+    }
+
+    fn generation_files(seq: u64, first_sequence: u64, model: &str) -> Vec<(String, String)> {
+        let gen_dir = format!("{:016}", seq);
+        vec![
+            (
+                format!("generations/{gen_dir}/manifest.json"),
+                json!({
+                    "generation": seq,
+                    "recovery_journal_segment": {
+                        "first_sequence": first_sequence,
+                        "path": "journal/0000000000000001.jsonl"
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                format!("generations/{gen_dir}/runtime-state.json"),
+                json!({ "session_metadata": { "active_model": model } }).to_string(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn generation_model_beats_session_metadata() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let mut files: Vec<(String, String)> = vec![
+            ("meta.json".to_string(), meta_with_model("session-model")),
+            (
+                "journal/0000000000000001.jsonl".to_string(),
+                journal_line(&[action_result_record(5, "action-aaa", &usage)]),
+            ),
+        ];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions.len(), 1);
+        assert_eq!(
+            outcome.completions[0].model.as_deref(),
+            Some("gen-model"),
+            "per-generation runtime state wins over session metadata"
+        );
+        assert!(!outcome.completions[0].model_conflicted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_generation_evidence_falls_back_to_session_model() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[
+                ("meta.json", meta_with_model("session-model")),
+                (
+                    "journal/0000000000000001.jsonl",
+                    journal_line(&[action_result_record(5, "action-aaa", &usage)]),
+                ),
+            ],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions[0].model.as_deref(), Some("session-model"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflicting_generation_evidence_yields_unknown_model() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let mut files: Vec<(String, String)> = vec![
+            ("meta.json".to_string(), meta_with_model("session-model")),
+            (
+                "journal/0000000000000001.jsonl".to_string(),
+                journal_line(&[action_result_record(5, "action-aaa", &usage)]),
+            ),
+        ];
+        // Two generations claim overlapping segments with different models.
+        files.extend(generation_files(1, 1, "model-one"));
+        files.extend(generation_files(2, 1, "model-two"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions.len(), 1);
+        assert_eq!(
+            outcome.completions[0].model, None,
+            "conflicting evidence must not guess a model"
+        );
+        assert!(outcome.completions[0].model_conflicted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_model_evidence_yields_unknown_model() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[action_result_record(5, "action-aaa", &usage)]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions[0].model, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- records without action identity ------------------------------------------
+
+    #[test]
+    fn usage_without_action_id_is_incomplete_not_counted() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        // action_result without payload.action_id
+        let record = json!({
+            "sequence": 5,
+            "type": "action_result",
+            "payload": {
+                "state": "succeeded",
+                "result": { "result": { "usage": usage } }
+            }
+        })
+        .to_string();
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[("journal/0000000000000001.jsonl", journal_line(&[record]))],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert!(outcome.completions.is_empty());
+        assert_eq!(outcome.incomplete_records, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
