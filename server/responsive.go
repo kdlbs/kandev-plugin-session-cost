@@ -78,7 +78,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		return nil, err
 	}
 	if hasSaved && saved != nil && saved.genuinePreparation && !saved.Found && !saved.Saved {
-		estimate, estimateErr := p.usageEstimateDuringPreparation(ctx, workspaceID, taskID, sessionID, saved, warn, high)
+		estimate, estimateErr := p.usageEstimateDuringPreparation(ctx, workspaceID, taskID, sessionID, saved, refresh, warn, high)
 		if estimateErr != nil {
 			return nil, estimateErr
 		}

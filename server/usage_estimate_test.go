@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -122,37 +123,186 @@ func TestUsageHistoryEstimateServesEligiblePreparationOnce(t *testing.T) {
 	require.Len(t, requests[0].Targets, 1, "only one transcript may be read")
 	require.Equal(t, estimateTranscript, requests[0].Targets[0].TranscriptID)
 
-	for _, refresh := range []bool{false, true, false} {
+	for _, refresh := range []bool{false, false} {
 		again := f.call(t, refresh)
 		require.True(t, again.LiveEstimate)
 		require.False(t, again.Saved)
 		require.True(t, again.CanonicalPending)
 		require.InDelta(t, 0.12, again.Cost, 1e-12)
+		require.Equal(t, response.GeneratedAt, again.GeneratedAt, "warm polls preserve observation time")
 		require.Equal(t, int32(1), f.readerCalls.Load(), "warm polls reuse the matching in-memory estimate")
 	}
+	refreshed := f.call(t, true)
+	require.True(t, refreshed.LiveEstimate)
+	require.Equal(t, int32(2), f.readerCalls.Load(), "explicit refresh performs one bounded new read")
+	require.Equal(t, reportStatePending, f.call(t, false).ReportState)
+	require.Equal(t, int32(2), f.readerCalls.Load())
 	require.Zero(t, f.tokscaleRuns.Load())
 }
 
 // @covers AC-COSTS-USAGE-STARTUP-003.1
 func TestUsageHistoryEstimateReusesMatchingInMemorySnapshot(t *testing.T) {
 	f := newUsageEstimateFixture(t, nil, nil)
+	observedAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	f.p.now = func() time.Time { return observedAt.Add(5 * time.Second) }
 	f.p.toolbar.mu.Lock()
 	f.p.toolbar.snapshot = &reportSnapshot{
-		generatedAt: time.Now(), tokscale: InstallStatus{Installed: true},
+		generatedAt: observedAt, tokscale: InstallStatus{Installed: true, Source: "path", Command: "tokscale"},
 		entries: []sessionModelEntry{
 			{SessionID: "other-transcript", Model: "decoy", Input: 999, Cost: 99},
 			{SessionID: estimateTranscript, Model: "snapshot-model", Input: 7, Cost: 0.5},
 		},
 	}
 	f.p.toolbar.mu.Unlock()
-	response := f.call(t, true)
+	response := f.call(t, false)
 	require.True(t, response.LiveEstimate)
 	require.False(t, response.Saved)
 	require.True(t, response.CanonicalPending)
 	require.InDelta(t, 0.5, response.Cost, 1e-12)
 	require.Equal(t, int64(7), response.Input)
+	require.Equal(t, observedAt.Format(time.RFC3339), response.GeneratedAt, "reused snapshots keep their actual observation time")
 	require.Zero(t, f.readerCalls.Load(), "a matching in-memory result supplies the estimate without a new read")
 	require.Zero(t, f.tokscaleRuns.Load())
+
+	refreshed := f.call(t, true)
+	require.True(t, refreshed.LiveEstimate)
+	require.InDelta(t, 0.12, refreshed.Cost, 1e-12, "explicit refresh does not reuse a stale snapshot")
+	require.Equal(t, int32(1), f.readerCalls.Load())
+}
+
+// @covers AC-COSTS-USAGE-STARTUP-003.1 AC-COSTS-USAGE-STARTUP-003.2
+func TestUsageHistoryEstimateNeverRunsForMixedUnknownOrFailedPublication(t *testing.T) {
+	cases := []struct {
+		name      string
+		canonical func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error)
+		wantError string
+	}{
+		{
+			name: "mixed_ready_generations",
+			canonical: func(_ context.Context, _ pluginsdk.SessionUsageFilter, page pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+				if page.Cursor == "" {
+					return nil, &pluginsdk.PageInfo{HasMore: true, NextCursor: "next", ProjectionStatus: "ready", ProjectionGeneration: "A"}, nil
+				}
+				return nil, &pluginsdk.PageInfo{ProjectionStatus: "ready", ProjectionGeneration: "B"}, nil
+			},
+			wantError: reportErrorInvalidPublication,
+		},
+		{
+			name: "unknown_projection",
+			canonical: func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+				return nil, &pluginsdk.PageInfo{ProjectionStatus: "unknown", ProjectionGeneration: "opaque"}, nil
+			},
+			wantError: reportErrorInvalidPublication,
+		},
+		{
+			name: "unavailable_host",
+			canonical: func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+				return nil, nil, status.Error(codes.Unavailable, "review outage")
+			},
+			wantError: reportErrorSavedUnavailable,
+		},
+		{
+			name: "deadline",
+			canonical: func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+				return nil, nil, status.Error(codes.DeadlineExceeded, "review timeout")
+			},
+			wantError: reportErrorSavedTimeout,
+		},
+		{
+			name: "superseded_publication",
+			canonical: func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+				return nil, nil, status.Error(codes.FailedPrecondition, "publication changed")
+			},
+			wantError: reportErrorSavedUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUsageEstimateFixture(t, nil, nil)
+			f.host.usage.canonicalFn = tc.canonical
+			response := f.call(t, false)
+			require.False(t, response.LiveEstimate)
+			require.False(t, response.Found)
+			require.False(t, response.Saved)
+			require.False(t, response.CostKnown)
+			require.Zero(t, response.Cost)
+			require.False(t, response.CanonicalPending)
+			require.False(t, response.ProjectionPending)
+			require.Equal(t, reportStateFailed, response.ReportState)
+			require.Equal(t, tc.wantError, response.ReportError)
+			require.Zero(t, f.readerCalls.Load(), "publication errors must never launch an estimate read")
+			require.Zero(t, f.tokscaleRuns.Load())
+		})
+	}
+}
+
+// @covers AC-COSTS-USAGE-STARTUP-003.1 AC-COSTS-USAGE-STARTUP-003.2
+func TestUsageHistoryEstimateCacheAgeAndChangedSource(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	f := newUsageEstimateFixture(t, nil, func(_ context.Context, request sourceReaderRequest, call int) (combinedSourceReport, error) {
+		target := request.Targets[0]
+		return combinedSourceReport{
+			Lifetime: []sessionModelEntry{{
+				SessionID: target.TranscriptID, Model: "estimate-model", Input: int64(call) * 10,
+				Cost: float64(call) * 0.12,
+			}},
+			Daily: []sessionModelEntry{},
+			Targets: map[string]sourceTargetResult{
+				target.Key: {Status: sourceTargetReady},
+			},
+		}, nil
+	})
+	f.p.now = func() time.Time { return now }
+	first := f.call(t, false)
+	require.Equal(t, now.Format(time.RFC3339), first.GeneratedAt)
+	require.InDelta(t, 0.12, first.Cost, 1e-12)
+	require.Equal(t, int32(1), f.readerCalls.Load())
+	for step := 1; step <= 10; step++ {
+		now = now.Add(2 * time.Second)
+		polled := f.call(t, false)
+		require.Equal(t, first.GeneratedAt, polled.GeneratedAt)
+		require.InDelta(t, 0.12, polled.Cost, 1e-12)
+		require.Equal(t, int32(1), f.readerCalls.Load(), "automatic polls reuse the bounded cache")
+	}
+	now = now.Add(usageEstimateSuccessTTL)
+	expired := f.call(t, false)
+	require.Equal(t, int32(2), f.readerCalls.Load(), "expired success entries refresh once")
+	require.InDelta(t, 0.24, expired.Cost, 1e-12)
+	require.Equal(t, now.Format(time.RFC3339), expired.GeneratedAt)
+	cachedAgain := f.call(t, false)
+	require.InDelta(t, 0.24, cachedAgain.Cost, 1e-12)
+	require.Equal(t, int32(2), f.readerCalls.Load(), "the refreshed entry is cached again")
+	require.Equal(t, expired.GeneratedAt, cachedAgain.GeneratedAt)
+	now = now.Add(time.Second)
+	explicit := f.call(t, true)
+	require.Equal(t, int32(3), f.readerCalls.Load(), "explicit refresh reads one new observation")
+	require.InDelta(t, 0.36, explicit.Cost, 1e-12)
+	require.Equal(t, now.Format(time.RFC3339), explicit.GeneratedAt)
+}
+
+// @covers AC-COSTS-USAGE-STARTUP-003.1
+func TestUsageHistoryEstimateCacheIsBounded(t *testing.T) {
+	f := newUsageEstimateFixture(t, nil, nil)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	f.p.now = func() time.Time { return now }
+	for index := range usageEstimateCacheLimit * 2 {
+		entry := usageEstimateCacheEntry{
+			workspaceID: fmt.Sprintf("ws-%d", index),
+			taskID:      "task",
+			sessionID:   "session",
+			binding:     fmt.Sprintf("binding-%d", index),
+			transcript:  estimateTranscript,
+			entries:     []sessionModelEntry{{SessionID: estimateTranscript, Cost: 0.01}},
+			generatedAt: now.Add(time.Duration(index) * time.Second),
+			expiresAt:   now.Add(time.Hour + time.Duration(index)*time.Second),
+		}
+		f.p.storeUsageEstimateEntry(fmt.Sprintf("key-%d", index), entry, f.p.estimateEpoch)
+	}
+	f.p.estimateMu.Lock()
+	defer f.p.estimateMu.Unlock()
+	require.Len(t, f.p.estimateCache, usageEstimateCacheLimit)
+	require.Contains(t, f.p.estimateCache, fmt.Sprintf("key-%d", usageEstimateCacheLimit*2-1))
+	require.NotContains(t, f.p.estimateCache, "key-0")
 }
 
 // @covers AC-COSTS-USAGE-STARTUP-003.1 AC-COSTS-USAGE-STARTUP-003.2

@@ -205,7 +205,9 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-It uses that transcript only for the composer estimate and refresh.
+It uses that transcript only for the composer estimate and refresh through one bounded embedded-reader request; it never starts an unfiltered CLI report.
+The reader bounds directory enumeration and reads only matching rollout payloads, so decoy payloads are excluded.
+The fresh result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.
 It matches the task, session, and any saved subject binding.
 If neither the live source context nor the retained interface and point-query acknowledgement is available, the action returns compatibility guidance.
@@ -270,11 +272,16 @@ Currency and cost basis come only from applicable cost rows.
 Cost per turn still requires known canonical Kandev turn evidence.
 Projection status, generation, and pending metadata control saved usage and polling.
 While canonical preparation is genuinely pending without any saved amount, the toolbar can show an explicitly marked live estimate.
+Only an explicit, consistent Host preparing projection permits that estimate; mixed, unknown, invalid, or superseded publications fail instead.
 It resolves the exact current target for the verified session and workspace, then reuses a matching in-memory result or runs one bounded embedded-reader request for that single transcript within the action deadline.
 It never starts a global toolbar load, broad CLI fallback, ownership refresh, import, submission, or history scan for an estimate.
 The response keeps `saved=false`, `canonical_pending=true` and adds `live_estimate=true`; unsupported, ineligible, missing, or ambiguous inputs return a specific reason instead of an invented zero.
+Preparation success entries expire after 30 seconds and the cache is bounded to 32 entries; poll loops reuse the cached observation without another read, while explicit refresh reads once.
+Reused snapshots keep their actual observation time instead of minting a new one on every poll.
 A saved canonical amount always replaces the estimate, and denial, invalid publication, erasure, or a changed target discards provisional results.
+Host unavailability and deadline failures are reported as failures with actionable retry, never as preparation; prior incomplete estimates are discarded, while an authorized completed saved result may remain with refresh feedback.
 The panel polls every two seconds while open under one 130-second budget; expiry aborts the request, clears busy state, shows retry feedback, and enables the retry action.
+The retry control’s accessible name matches its visible text.
 Only a complete authorized page sequence with one publication supplies saved amounts.
 Canonical cursors stay opaque and use the same filter on every page.
 A changed publication restarts at the first page, at most twice within one three-second Host budget.

@@ -377,9 +377,7 @@ function createActionHarness(options = {}) {
     refresh() {
       return findElement(
         react.tree(),
-        (node) =>
-          node.type === "Button" &&
-          ["Refresh session cost", "Atualizar o custo da sessão"].includes(node.props["aria-label"]),
+        (node) => node.type === "Button" && node.props.id === "session-cost-refresh",
       );
     },
     busyRegion() {
@@ -422,7 +420,8 @@ test("new hosts render one localized Action without plugin shell styles", async 
   assert.match(view.text(), /\$1\.25 \/ turno/);
   assert.doesNotMatch(view.text(), /Tokscale model cost estimate|Estimativa do Tokscale para o custo do modelo/);
   assert.match(view.text(), /Entrada10/);
-  assert.equal(view.refresh().props["aria-label"], "Atualizar o custo da sessão");
+  assert.equal(view.refresh().props["aria-label"], "Atualizar");
+  assert.equal(view.refresh().props.id, "session-cost-refresh");
 });
 
 test("no session, renders nothing", () => {

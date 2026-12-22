@@ -23,7 +23,10 @@ const (
 	estimateReasonUpgradeRequired   = "upgrade_required"
 	estimateReasonCanceled          = "canceled"
 	usageEstimateFailureCooldown    = 5 * time.Second
+	usageEstimateSuccessTTL         = 30 * time.Second
+	usageEstimateCacheLimit         = 32
 	usageEstimateCacheKeyDomain     = "usage-estimate-v1"
+	usageLiveEstimateBinding        = "live-source"
 )
 
 type usageEstimateCacheEntry struct {
@@ -144,6 +147,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 	ctx context.Context,
 	workspaceID, taskID, sessionID string,
 	saved *sessionCostResponse,
+	refresh bool,
 	warn, high float64,
 ) (*sessionCostResponse, error) {
 	base := preparingUsageBase(saved)
@@ -192,18 +196,10 @@ func (p *plugin) usageEstimateDuringPreparation(
 	}
 	key := p.usageEstimateKey(workspaceID, taskID, sessionID, target.SubjectBinding, transcript)
 	now := p.now()
-	p.estimateMu.Lock()
-	if p.estimateCache != nil {
-		if entry, ok := p.estimateCache[key]; ok {
-			if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
-				delete(p.estimateCache, key)
-			} else if entry.matches(workspaceID, taskID, sessionID, target.SubjectBinding, transcript) {
-				epoch := p.estimateEpoch
-				p.estimateMu.Unlock()
-				return p.finishUsageEstimate(ctx, base, entry, epoch, workspaceID, taskID, sessionID, transcript, target, warn, high)
-			}
-		}
+	if entry, epoch, ok := p.lookupUsageEstimateEntry(key, workspaceID, taskID, sessionID, target.SubjectBinding, transcript, now, refresh); ok {
+		return p.finishUsageEstimate(ctx, base, entry, epoch, workspaceID, taskID, sessionID, transcript, target, warn, high)
 	}
+	p.estimateMu.Lock()
 	if p.estimateInFlight[key] {
 		p.estimateMu.Unlock()
 		return preparingUsageUnavailable(base, estimateReasonPreparing), nil
@@ -220,7 +216,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 		p.estimateMu.Unlock()
 	}()
 
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript)
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
 	if reason != "" {
 		if reason == estimateReasonCanceled {
 			return base, nil
@@ -239,6 +235,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 		entries:     append([]sessionModelEntry(nil), entries...),
 		tokscale:    tokscale,
 		generatedAt: generatedAt,
+		expiresAt:   generatedAt.Add(usageEstimateSuccessTTL),
 	}
 	if len(entries) == 0 {
 		entry.reason = estimateReasonNoUsage
@@ -272,6 +269,28 @@ func (p *plugin) storeUsageEstimateFailure(key, workspaceID, taskID, sessionID, 
 	p.storeUsageEstimateEntry(key, entry, epoch)
 }
 
+func (p *plugin) lookupUsageEstimateEntry(
+	key, workspaceID, taskID, sessionID, binding, transcript string,
+	now time.Time,
+	refresh bool,
+) (usageEstimateCacheEntry, uint64, bool) {
+	p.estimateMu.Lock()
+	defer p.estimateMu.Unlock()
+	entry, ok := p.estimateCache[key]
+	if !ok {
+		return usageEstimateCacheEntry{}, 0, false
+	}
+	if !entry.matches(workspaceID, taskID, sessionID, binding, transcript) {
+		return usageEstimateCacheEntry{}, 0, false
+	}
+	expired := !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)
+	if expired || refresh {
+		delete(p.estimateCache, key)
+		return usageEstimateCacheEntry{}, 0, false
+	}
+	return entry, p.estimateEpoch, true
+}
+
 func (p *plugin) storeUsageEstimateEntry(key string, entry usageEstimateCacheEntry, epoch uint64) {
 	p.estimateMu.Lock()
 	defer p.estimateMu.Unlock()
@@ -282,6 +301,32 @@ func (p *plugin) storeUsageEstimateEntry(key string, entry usageEstimateCacheEnt
 		p.estimateCache = make(map[string]usageEstimateCacheEntry)
 	}
 	p.estimateCache[key] = entry
+	now := p.now()
+	for candidate, cached := range p.estimateCache {
+		if candidate != key && !cached.expiresAt.IsZero() && !now.Before(cached.expiresAt) {
+			delete(p.estimateCache, candidate)
+		}
+	}
+	for len(p.estimateCache) > usageEstimateCacheLimit {
+		oldestKey := ""
+		var oldestAt time.Time
+		for candidate, cached := range p.estimateCache {
+			if candidate == key {
+				continue
+			}
+			at := cached.expiresAt
+			if at.IsZero() {
+				at = cached.generatedAt
+			}
+			if oldestKey == "" || at.Before(oldestAt) {
+				oldestKey, oldestAt = candidate, at
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(p.estimateCache, oldestKey)
+	}
 }
 
 func (p *plugin) finishUsageEstimate(
@@ -330,11 +375,15 @@ func (p *plugin) finishUsageEstimate(
 	if len(entry.entries) == 0 {
 		return preparingUsageUnavailable(base, estimateReasonNoUsage), nil
 	}
-	response := responseForEntries(sessionID, transcript, entry.entries, warn, high, p.now())
+	observedAt := entry.generatedAt
+	if observedAt.IsZero() {
+		observedAt = p.now()
+	}
+	response := responseForEntries(sessionID, transcript, entry.entries, warn, high, observedAt)
 	if !response.Found {
 		return preparingUsageUnavailable(base, estimateReasonNoUsage), nil
 	}
-	response.GeneratedAt = p.now().UTC().Format(time.RFC3339)
+	response.GeneratedAt = observedAt.UTC().Format(time.RFC3339)
 	response.Saved = false
 	response.CanonicalPending = true
 	response.ProjectionPending = true
@@ -368,7 +417,7 @@ func (p *plugin) finishUsageEstimate(
 	}
 	return &response, nil
 }
-func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string) ([]sessionModelEntry, InstallStatus, time.Time, string) {
+func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool) ([]sessionModelEntry, InstallStatus, time.Time, string) {
 	if target.ExternalSessionID == nil || *target.ExternalSessionID != transcript {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonScopeChanged
 	}
@@ -387,9 +436,10 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		defer cancel()
 		ctx = c
 	}
-	// Reuse a matching in-memory report before launching the bounded reader.
-	if matched, ok := p.matchingToolbarEstimate(transcript); ok {
-		return matched, InstallStatus{Installed: true}, p.now(), ""
+	// Reuse a fresh matching in-memory report before launching the bounded
+	// reader, unless the caller explicitly asked for a refresh.
+	if matched, tokscale, generatedAt, ok := p.matchingToolbarEstimate(transcript, p.now(), refresh); ok {
+		return matched, tokscale, generatedAt, ""
 	}
 	budget := p.hostRead
 	if budget <= 0 {
@@ -456,15 +506,15 @@ func (p *plugin) estimateContext(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, budget)
 }
 
-func (p *plugin) matchingToolbarEstimate(transcript string) ([]sessionModelEntry, bool) {
-	if p.toolbar == nil || transcript == "" {
-		return nil, false
+func (p *plugin) matchingToolbarEstimate(transcript string, now time.Time, refresh bool) ([]sessionModelEntry, InstallStatus, time.Time, bool) {
+	if refresh || p.toolbar == nil || transcript == "" {
+		return nil, InstallStatus{}, time.Time{}, false
 	}
 	p.toolbar.mu.Lock()
 	snapshot := p.toolbar.snapshot
 	p.toolbar.mu.Unlock()
-	if snapshot == nil {
-		return nil, false
+	if snapshot == nil || snapshot.generatedAt.IsZero() || now.Sub(snapshot.generatedAt) >= usageEstimateSuccessTTL {
+		return nil, InstallStatus{}, time.Time{}, false
 	}
 	var matched []sessionModelEntry
 	for _, entry := range snapshot.entries {
@@ -473,7 +523,7 @@ func (p *plugin) matchingToolbarEstimate(transcript string) ([]sessionModelEntry
 		}
 	}
 	if len(matched) == 0 {
-		return nil, false
+		return nil, InstallStatus{}, time.Time{}, false
 	}
-	return matched, true
+	return matched, snapshot.tokscale, snapshot.generatedAt, true
 }

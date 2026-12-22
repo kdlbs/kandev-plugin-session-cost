@@ -356,9 +356,7 @@ function createActionHarness(options = {}) {
     refresh() {
       return findElement(
         react.tree(),
-        (node) =>
-          node.type === "Button" &&
-          ["Refresh session cost", "Atualizar o custo da sessão"].includes(node.props["aria-label"]),
+        (node) => node.type === "Button" && node.props.id === "session-cost-refresh",
       );
     },
     busyRegion() {
@@ -409,7 +407,8 @@ test("new hosts render one localized Action without plugin shell styles", async 
   assert.match(view.text(), /1 turno/);
   assert.match(view.text(), /\$1\.25 \/ turno/);
   assert.match(view.text(), /Entrada10/);
-  assert.equal(view.refresh().props["aria-label"], "Atualizar o custo da sessão");
+  assert.equal(view.refresh().props["aria-label"], "Atualizar");
+  assert.equal(view.refresh().props.id, "session-cost-refresh");
 });
 
 test("older-host mobile fallback keeps a touch target and lets loaded cost content set its width", async () => {
@@ -1017,4 +1016,85 @@ test("poll timeout prioritizes retry feedback over obsolete pending estimate cop
   assert.match(view.text(), /Saved/);
   assert.match(view.text(), /\$0\.20/);
   assert.doesNotMatch(view.text(), /Retry|Cost calculation is taking too long/);
+});
+
+test("canonical outage is distinct from preparation and offers a matching Retry action", async () => {
+  for (const [locale, message] of [
+    ["en", /Saved usage is temporarily unavailable\. Try again\./],
+    ["pt-pt", /A utilização guardada está temporariamente indisponível\. Tente novamente\./],
+  ]) {
+    const view = createActionHarness({ locale });
+    view.trigger().props.onClick();
+    view.requests[0].resolve(costResponse({
+      found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+      report_state: "failed", report_error: "saved_unavailable", error: "saved usage is temporarily unavailable",
+      models: [],
+    }));
+    await flushPromises();
+    assert.match(view.text(), message);
+    assert.doesNotMatch(view.text(), /Saved usage is preparing|Saved usage is updating|Calculating cost/);
+    assert.equal(view.refresh().props.disabled, false);
+    assert.equal(view.refresh().props["aria-label"], locale === "en" ? "Retry" : "Tentar novamente");
+    assert.equal(renderedText(view.refresh()), view.refresh().props["aria-label"]);
+    assert.equal(view.pendingTimers(), 0);
+    view.refresh().props.onClick();
+    assert.equal(view.requests.length, 2);
+    assert.match(view.requests[1].url, /refresh=1/);
+    view.requests[1].resolve(costResponse({ saved: true, report_state: "ready", cost: 0.15, cost_per_turn: 0.15, turns: 1, input: 10, output: 5 }));
+    await flushPromises();
+    assert.match(view.text(), /\$0\.15/);
+    assert.doesNotMatch(view.text(), /Saved usage is temporarily unavailable|Retry/);
+    assert.equal(view.refresh().props["aria-label"], locale === "en" ? "Refresh" : "Atualizar");
+  }
+
+  const timeout = createActionHarness();
+  timeout.trigger().props.onClick();
+  timeout.requests[0].resolve(costResponse({
+    found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+    report_state: "failed", report_error: "saved_timeout", error: "saved usage request timed out", models: [],
+  }));
+  await flushPromises();
+  assert.match(timeout.text(), /Saved usage request timed out\. Try again\./);
+  assert.doesNotMatch(timeout.text(), /Saved usage is preparing|Saved usage is updating/);
+  assert.equal(timeout.refresh().props.disabled, false);
+  assert.equal(timeout.refresh().props["aria-label"], "Retry");
+  assert.equal(timeout.pendingTimers(), 0);
+});
+
+test("canonical outage clears estimates but retains only an authorized completed saved result", async () => {
+  const estimate = createActionHarness();
+  estimate.trigger().props.onClick();
+  estimate.requests[0].resolve(costResponse({
+    found: true, saved: false, live_estimate: true, canonical_pending: true, report_state: "pending",
+    cost: 0.12, cost_per_turn: 0.12, turns: 1, input: 10, output: 5, models: [],
+  }));
+  await flushPromises();
+  assert.match(estimate.text(), /Live estimate/);
+  estimate.advanceTimers(2000);
+  const pollRequest = estimate.requests[estimate.requests.length - 1];
+  pollRequest.resolve(costResponse({
+    found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+    report_state: "failed", report_error: "saved_unavailable", models: [],
+  }));
+  await flushPromises();
+  assert.match(estimate.text(), /Saved usage is temporarily unavailable\. Try again\./);
+  assert.doesNotMatch(estimate.text(), /Live estimate|\$0\.12|Saved usage is preparing/);
+  assert.equal(estimate.refresh().props.disabled, false);
+  assert.equal(estimate.refresh().props["aria-label"], "Retry");
+
+  const saved = createActionHarness();
+  saved.trigger().props.onClick();
+  saved.requests[0].resolve(costResponse({ saved: true, report_state: "ready", cost: 0.15, cost_per_turn: 0.15, turns: 1, input: 10, output: 5 }));
+  await flushPromises();
+  saved.refresh().props.onClick();
+  saved.requests[1].resolve(costResponse({
+    found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+    report_state: "failed", report_error: "saved_timeout", models: [],
+  }));
+  await flushPromises();
+  assert.match(saved.text(), /\$0\.15/);
+  assert.match(saved.text(), /Couldn't refresh cost\. Showing the previous result\. Try again\./);
+  assert.doesNotMatch(saved.text(), /Saved usage is requesting|Saved usage is preparing/);
+  assert.equal(saved.refresh().props.disabled, false);
+  assert.equal(saved.refresh().props["aria-label"], "Retry");
 });

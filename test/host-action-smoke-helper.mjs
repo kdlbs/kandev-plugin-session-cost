@@ -570,12 +570,12 @@ export async function runSessionCostHostSmoke({
     else await action.press("Enter");
     await expect(action).toHaveAttribute("aria-expanded", "true");
     const beforeBlockedRefresh = requests.length;
-    await testPage.getByLabel("Refresh session cost").first().click();
+    await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(beforeBlockedRefresh);
     expect(requests[beforeBlockedRefresh].refresh).toBe(true);
     await expect(tooltip.getByText("Updating cost. Showing the previous result.", { exact: true }).first()).toBeVisible();
     await expect(action).toContainText(/123.*456.*789/);
-    await expect(testPage.getByLabel("Refresh session cost").first()).toBeDisabled();
+    await expect(testPage.locator("#session-cost-refresh").first()).toBeDisabled();
     await expect.poll(() => fs.existsSync(fixture.marker("refresh-started")), { timeout: 10_000 }).toBe(true);
     if (touch) await action.tap();
     else await testPage.keyboard.press("Escape");
@@ -598,14 +598,14 @@ export async function runSessionCostHostSmoke({
     ]);
     fixture.release("fail-next");
     const failedRefreshRequest = requests.length;
-    await testPage.getByLabel("Refresh session cost").first().click();
+    await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(failedRefreshRequest);
     expect(requests.at(-1).refresh).toBe(true);
     await expect(
       tooltip.getByText("Couldn't refresh cost. Showing the previous result. Try again.", { exact: true }).first(),
     ).toBeVisible();
     await expect(action).toContainText("$0.75");
-    await expect(testPage.getByLabel("Refresh session cost").first()).toBeEnabled();
+    await expect(testPage.locator("#session-cost-refresh").first()).toBeEnabled();
     const failureBounds = await tooltip.boundingBox();
     const viewportSize = testPage.viewportSize();
     expect(failureBounds).not.toBeNull();
@@ -622,10 +622,10 @@ export async function runSessionCostHostSmoke({
       reportEntry(secondTranscriptId, 2.5),
     ]);
     const retryRequest = requests.length;
-    await testPage.getByLabel("Refresh session cost").first().click();
+    await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(retryRequest);
     expect(requests.at(-1).refresh).toBe(true);
-    await expect(testPage.getByLabel("Refresh session cost").first()).toBeDisabled();
+    await expect(testPage.locator("#session-cost-refresh").first()).toBeDisabled();
     await expect(action).toContainText("$0.50", { timeout: 15_000 });
 
     await testPage.goto("/settings/plugins");

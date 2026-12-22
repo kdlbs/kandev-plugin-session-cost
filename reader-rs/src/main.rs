@@ -19,6 +19,7 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLAIM_SPOOL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_JSONL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TARGETS: usize = 128;
+const MAX_DISCOVERY_ENTRIES: usize = 200_000;
 const MAX_MANIFEST_TARGETS: usize = 8_192;
 const MAX_KEYLESS_GROUPS_PER_SOURCE: usize = 1_000_000;
 const CLAIM_STREAM_VERSION: u32 = 1;
@@ -1103,9 +1104,21 @@ fn discover_candidates(
     canonical_roots: &[PathBuf],
     targets: &HashMap<String, Vec<String>>,
 ) -> (HashMap<String, Vec<Candidate>>, bool) {
+    let (candidates, scan_failed, _) =
+        discover_candidates_bounded(scan_roots, canonical_roots, targets, MAX_DISCOVERY_ENTRIES);
+    (candidates, scan_failed)
+}
+
+fn discover_candidates_bounded(
+    scan_roots: &[PathBuf],
+    canonical_roots: &[PathBuf],
+    targets: &HashMap<String, Vec<String>>,
+    max_entries: usize,
+) -> (HashMap<String, Vec<Candidate>>, bool, usize) {
     let mut candidates = HashMap::<String, Vec<Candidate>>::new();
     let mut scan_failed = false;
-    for (root_order, root) in scan_roots.iter().enumerate() {
+    let mut scanned = 0usize;
+    'roots: for (root_order, root) in scan_roots.iter().enumerate() {
         let Ok(canonical_root) = fs::canonicalize(root) else {
             if root.exists() {
                 scan_failed = true;
@@ -1116,6 +1129,11 @@ fn discover_candidates(
             continue;
         }
         for entry in WalkDir::new(root).follow_links(false).max_open(16) {
+            if scanned >= max_entries {
+                scan_failed = true;
+                break 'roots;
+            }
+            scanned += 1;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -1128,6 +1146,8 @@ fn discover_candidates(
                     continue;
                 }
             };
+            // Directory enumeration only inspects names. Payload files are
+            // opened later, and only for an exact authorized transcript id.
             if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
                 continue;
             }
@@ -1160,7 +1180,7 @@ fn discover_candidates(
             });
         }
     }
-    (candidates, scan_failed)
+    (candidates, scan_failed, scanned)
 }
 
 fn rollout_uuid(path: &Path) -> Option<(String, bool)> {
@@ -1362,8 +1382,8 @@ fn valid_day(value: &str) -> bool {
 mod tests {
     use super::{
         Aggregate, Entry, GroupKey, PARSED_SOURCE_FILES, Request, SourceClaim, Target,
-        add_token_category, checked_total, finish, merge_keyless_claim, open_claim_spool,
-        read_sources, read_sources_with_spool, rollout_uuid,
+        add_token_category, checked_total, discover_candidates_bounded, finish, merge_keyless_claim,
+        open_claim_spool, read_sources, read_sources_with_spool, rollout_uuid,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::ffi::OsString;
@@ -2187,6 +2207,14 @@ mod tests {
                 > 16 * 1024 * 1024,
             "oversized-record fixture exceeds the former whole-file cap"
         );
+        let decoy_id = "00000000-0000-7000-8000-000000000099";
+        let decoy_path = write_rollout(
+            &sessions,
+            decoy_id,
+            "23-00-00",
+            "{this decoy payload is malformed and must never be read}\n",
+        );
+        assert_ne!(decoy_path, large_path);
 
         PARSED_SOURCE_FILES
             .get_or_init(Default::default)
@@ -2274,6 +2302,10 @@ mod tests {
             .expect("parse counter lock poisoned")
             .clone();
         assert_eq!(parsed_files, vec![large_path]);
+        assert!(
+            !parsed_files.contains(&decoy_path),
+            "an unrelated malformed decoy is enumerated by filename but its payload is never read"
+        );
 
         let _ = env;
     }
@@ -2382,6 +2414,36 @@ mod tests {
         );
 
         let _ = env;
+    }
+
+    #[test]
+    fn discovery_excludes_decoy_payloads_and_bounds_directory_entries() {
+        let root = TestDir::new();
+        let sessions = root.path.join("sessions");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        let target_path = write_rollout(&sessions, ID, "10-00-00", "");
+        let decoy_id = "00000000-0000-7000-8000-000000000002";
+        let decoy_path = write_rollout(&sessions, decoy_id, "11-00-00", "{malformed-decoy}\n");
+        assert_ne!(target_path, decoy_path);
+        let targets = HashMap::from([(ID.to_string(), vec!["source-0".to_string()])]);
+        let scan_roots = vec![sessions.clone()];
+        let canonical_roots = vec![fs::canonicalize(&sessions).expect("canonical sessions root")];
+
+        let (candidates, failed, scanned) =
+            discover_candidates_bounded(&scan_roots, &canonical_roots, &targets, 1024);
+        assert!(!failed, "bounded discovery within the entry budget succeeds");
+        assert!(scanned < 1024);
+        assert!(candidates.contains_key(ID));
+        assert!(
+            !candidates.contains_key(decoy_id),
+            "decoy filenames are enumerated but never become payload candidates"
+        );
+
+        let (limited, limited_failed, limited_scanned) =
+            discover_candidates_bounded(&scan_roots, &canonical_roots, &targets, 1);
+        assert!(limited_failed, "exceeding the directory-entry budget fails closed");
+        assert_eq!(limited_scanned, 1, "enumeration stops at the configured entry limit");
+        assert!(limited.is_empty(), "an incomplete traversal returns no payload candidate");
     }
 
     fn target(key: &str, transcript_id: &str) -> Target {

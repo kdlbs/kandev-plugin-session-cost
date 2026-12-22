@@ -32,6 +32,8 @@ var TRANSLATIONS = {
     amountUnavailable: "Amount unavailable",
     checkingEligibility: "Checking eligibility",
     savedUsageUnavailable: "Saved usage unavailable",
+    savedUnavailable: "Saved usage is temporarily unavailable. Try again.",
+    savedTimeout: "Saved usage request timed out. Try again.",
     couldNotLoad: "Could not load",
     updateTimedOut: "Update timed out",
     retry: "Retry",
@@ -94,6 +96,8 @@ var TRANSLATIONS = {
     amountUnavailable: "Valor indisponível",
     checkingEligibility: "A verificar elegibilidade",
     savedUsageUnavailable: "Utilização guardada indisponível",
+    savedUnavailable: "A utilização guardada está temporariamente indisponível. Tente novamente.",
+    savedTimeout: "O pedido de utilização guardada expirou. Tente novamente.",
     couldNotLoad: "Não foi possível carregar",
     updateTimedOut: "A atualização expirou",
     retry: "Tentar novamente",
@@ -586,6 +590,10 @@ function tooltipBody(h, ui, state, t) {
         ? "savedQueryRejected"
         : d.report_error === "invalid_publication"
         ? "invalidPublication"
+        : d.report_error === "saved_unavailable"
+        ? "savedUnavailable"
+        : d.report_error === "saved_timeout"
+        ? "savedTimeout"
         : d.report_error === "timeout"
         ? "reportTimeout"
         : d.report_error === "unavailable"
@@ -664,6 +672,14 @@ function validToken(data, field) {
   return data[field] === null && data.token_amounts &&
     Object.prototype.hasOwnProperty.call(data.token_amounts, field) &&
     (data.token_amounts[field] === null || /^(0|[1-9][0-9]*)$/.test(data.token_amounts[field]));
+}
+
+function completedUsageResult(data) {
+  if (!data || !data.found || data.live_estimate) return false;
+  if (data.canonical_pending || data.report_state === "pending" || data.estimate_reason) {
+    return Boolean(data.saved);
+  }
+  return true;
 }
 
 function validateCostResponse(data) {
@@ -964,12 +980,27 @@ function makeSessionCostAction(host) {
           }
           setState(function (current) {
             if (current.sessionId !== active) return current;
+            var nextData = data;
+            if (
+              data.report_state === "failed" &&
+              (data.report_error === "saved_unavailable" || data.report_error === "saved_timeout") &&
+              completedUsageResult(current.data)
+            ) {
+              nextData = Object.assign({}, current.data, {
+                report_state: "failed",
+                report_error: data.report_error,
+                error: data.error,
+                stale: true,
+                canonical_pending: false,
+                projection_pending: false,
+              });
+            }
             return {
               sessionId: active,
               loading: false,
-              pending: data.report_state === "pending",
-              stale: Boolean(data.stale),
-              data: data,
+              pending: nextData.report_state === "pending",
+              stale: Boolean(nextData.stale),
+              data: nextData,
               error: null,
             };
           });
@@ -984,12 +1015,13 @@ function makeSessionCostAction(host) {
           var denied = error && [401, 403, 404].includes(error.status);
           setState(function (current) {
             if (current.sessionId !== active) return current;
+            var keep = !denied && completedUsageResult(current.data);
             return {
               sessionId: active,
               loading: false,
               pending: false,
-              stale: denied ? false : Boolean(current.data) || current.stale,
-              data: denied ? null : current.data,
+              stale: keep ? Boolean(current.data.stale) || current.stale : false,
+              data: keep ? current.data : null,
               error: denied ? "access_denied" : "request_failed",
             };
           });
@@ -1149,25 +1181,33 @@ function makeSessionCostAction(host) {
           },
           tooltipBody(h, ui, visibleState, t),
           visiblePinned
-            ? h(
-                Button,
-                {
-                  type: "button",
-                  variant: "ghost",
-                  size: "sm",
-                  className: "min-h-11 w-full cursor-pointer",
-                  "aria-label": translate(t, "refreshSessionCost"),
-                  disabled: visibleState.loading || visibleState.pending,
-                  onClick: function () {
-                    load(true);
-                  },
-                },
-                visibleState.loading || visibleState.pending
+            ? (function () {
+                var failed =
+                  Boolean(visibleState.error) ||
+                  Boolean(visibleState.data && visibleState.data.report_state === "failed");
+                var busy = visibleState.loading || visibleState.pending;
+                var label = busy
                   ? translate(t, "refreshingCost")
-                  : visibleState.error
+                  : failed
                     ? translate(t, "retry")
-                    : translate(t, "refresh"),
-              )
+                    : translate(t, "refresh");
+                return h(
+                  Button,
+                  {
+                    id: "session-cost-refresh",
+                    type: "button",
+                    variant: "ghost",
+                    size: "sm",
+                    className: "min-h-11 w-full cursor-pointer",
+                    "aria-label": label,
+                    disabled: busy,
+                    onClick: function () {
+                      load(true);
+                    },
+                  },
+                  label,
+                );
+              })()
             : null,
         ),
       ),

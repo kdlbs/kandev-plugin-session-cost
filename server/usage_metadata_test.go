@@ -148,7 +148,9 @@ func TestUsageHistoryProjectionRejectsMixedPageGenerations(t *testing.T) {
 	require.False(t, response.Found)
 	require.False(t, response.Saved)
 	require.False(t, response.CostKnown)
-	require.True(t, response.CanonicalPending)
+	require.False(t, response.CanonicalPending)
+	require.Equal(t, reportStateFailed, response.ReportState)
+	require.Equal(t, reportErrorInvalidPublication, response.ReportError)
 	require.Empty(t, response.ProjectionGeneration)
 	host.usage.canonicalFn = func(_ context.Context, _ pluginsdk.SessionUsageFilter, page pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
 		if page.Cursor == "" {
@@ -187,12 +189,22 @@ func TestUsageHistoryProjectionLagAndRestartKeepOnlyCompleteSelection(t *testing
 			defer restarted.Close()
 			response, found := restarted.savedSessionUsage(context.Background(), "ws", "task-1", "session-1", 1, 10)
 			require.True(t, found)
-			require.True(t, response.CanonicalPending)
 			if info.ProjectionStatus == "ready" {
+				require.True(t, response.CanonicalPending)
 				require.Equal(t, int64(2), response.Input)
 				require.True(t, response.Saved)
 				require.Equal(t, "last-complete", response.ProjectionGeneration)
+			} else if info.ProjectionStatus == "preparing" {
+				require.True(t, response.CanonicalPending)
+				require.Zero(t, response.Input)
+				require.False(t, response.Found)
+				require.False(t, response.Saved)
+				require.False(t, response.CostKnown)
+				require.Empty(t, response.ProjectionGeneration)
 			} else {
+				require.False(t, response.CanonicalPending)
+				require.Equal(t, reportStateFailed, response.ReportState)
+				require.Equal(t, reportErrorInvalidPublication, response.ReportError)
 				require.Zero(t, response.Input)
 				require.False(t, response.Found)
 				require.False(t, response.Saved)
@@ -320,7 +332,9 @@ func TestUsageHistoryProjectionConcurrentOlderReadCannotReplaceNewerCompletion(t
 	require.False(t, earlier.Found)
 	require.False(t, earlier.Saved)
 	require.False(t, earlier.CostKnown)
-	require.True(t, earlier.CanonicalPending)
+	require.False(t, earlier.CanonicalPending)
+	require.Equal(t, reportStateFailed, earlier.ReportState)
+	require.Equal(t, reportErrorSavedUnavailable, earlier.ReportError)
 	require.Empty(t, earlier.ProjectionGeneration)
 }
 
