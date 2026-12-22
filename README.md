@@ -269,6 +269,12 @@ Exact model/provider display groups use the same rule.
 Currency and cost basis come only from applicable cost rows.
 Cost per turn still requires known canonical Kandev turn evidence.
 Projection status, generation, and pending metadata control saved usage and polling.
+While canonical preparation is genuinely pending without any saved amount, the toolbar can show an explicitly marked live estimate.
+It resolves the exact current target for the verified session and workspace, then reuses a matching in-memory result or runs one bounded embedded-reader request for that single transcript within the action deadline.
+It never starts a global toolbar load, broad CLI fallback, ownership refresh, import, submission, or history scan for an estimate.
+The response keeps `saved=false`, `canonical_pending=true` and adds `live_estimate=true`; unsupported, ineligible, missing, or ambiguous inputs return a specific reason instead of an invented zero.
+A saved canonical amount always replaces the estimate, and denial, invalid publication, erasure, or a changed target discards provisional results.
+The panel polls every two seconds while open under one 130-second budget; expiry aborts the request, clears busy state, shows retry feedback, and enables the retry action.
 Only a complete authorized page sequence with one publication supplies saved amounts.
 Canonical cursors stay opaque and use the same filter on every page.
 A changed publication restarts at the first page, at most twice within one three-second Host budget.

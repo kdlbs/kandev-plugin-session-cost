@@ -178,6 +178,7 @@ func (p *plugin) loadSavedSessionUsage(ctx context.Context, workspaceID, taskID,
 	key := stableUsageID(workspaceID, taskID, sessionID)
 	items, projection, err := p.readCanonicalSelection(ctx, pluginsdk.SessionUsageFilter{WorkspaceID: workspaceID, TaskIDs: []string{taskID}, SessionIDs: []string{sessionID}})
 	current := p.currentCanonicalRead(key, serial)
+	genuinePreparation := err == nil && current && !projection.readable()
 	switch status.Code(err) {
 	case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
 		return nil, false, err
@@ -225,6 +226,7 @@ func (p *plugin) loadSavedSessionUsage(ctx context.Context, workspaceID, taskID,
 	response.ReportState = reportStatePending
 	response.ProjectionStatus = projection.Status
 	response.PendingProjectionGeneration = projection.Generation
+	response.genuinePreparation = genuinePreparation
 	if err != nil {
 		response.Error = "saved usage is temporarily unavailable"
 	}

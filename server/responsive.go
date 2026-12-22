@@ -51,6 +51,11 @@ func (p *plugin) Close() {
 	if reports != nil {
 		reports.Close()
 	}
+	p.estimateMu.Lock()
+	p.estimateEpoch++
+	p.estimateCache = nil
+	p.estimateInFlight = nil
+	p.estimateMu.Unlock()
 }
 
 // Host calls have one short budget. Reports retain the upstream process-owned
@@ -69,7 +74,18 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	warn, high := usageThresholds(cfg)
 	saved, hasSaved, err := p.loadSavedSessionUsage(ctx, workspaceID, taskID, sessionID, warn, high)
 	if err != nil {
+		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 		return nil, err
+	}
+	if hasSaved && saved != nil && saved.genuinePreparation && !saved.Found && !saved.Saved {
+		estimate, estimateErr := p.usageEstimateDuringPreparation(ctx, workspaceID, taskID, sessionID, saved, warn, high)
+		if estimateErr != nil {
+			return nil, estimateErr
+		}
+		return estimate, nil
+	}
+	if hasSaved {
+		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 	}
 	if hasSaved && savedUsageReadOnly(saved) {
 		return saved, nil

@@ -26,6 +26,16 @@ var TRANSLATIONS = {
     usageUpgrade: "Retained usage isn't available. Update Kandev, or turn on Usage history in Settings > System > Feature Toggles. Previous saved usage is preserved.",
     canonicalPending: "Saved usage is updating. Showing the last completed selection.",
     canonicalPreparing: "Saved usage is preparing.",
+    liveEstimate: "Live estimate",
+    lastSaved: "Last saved",
+    savedLabel: "Saved",
+    amountUnavailable: "Amount unavailable",
+    checkingEligibility: "Checking eligibility",
+    savedUsageUnavailable: "Saved usage unavailable",
+    couldNotLoad: "Could not load",
+    updateTimedOut: "Update timed out",
+    retry: "Retry",
+    liveEstimateUnavailable: "Live estimate is unavailable while saved usage is preparing.",
     savedQueryRejected: "Kandev rejected the saved usage query. Reload Session Cost to try again.",
     invalidPublication: "Kandev returned an invalid saved usage response. Reload Session Cost to try again.",
     usageAccessDenied: "Saved usage is no longer accessible.",
@@ -78,6 +88,16 @@ var TRANSLATIONS = {
     usageUpgrade: "A utilização retida não está disponível. Atualize o Kandev ou ative o Histórico de utilização em Definições > Sistema > Interruptores de funcionalidades. A utilização guardada anteriormente é preservada.",
     canonicalPending: "A utilização guardada está a ser atualizada. A mostrar a última seleção concluída.",
     canonicalPreparing: "A utilização guardada está a ser preparada.",
+    liveEstimate: "Estimativa em direto",
+    lastSaved: "Último valor guardado",
+    savedLabel: "Guardado",
+    amountUnavailable: "Valor indisponível",
+    checkingEligibility: "A verificar elegibilidade",
+    savedUsageUnavailable: "Utilização guardada indisponível",
+    couldNotLoad: "Não foi possível carregar",
+    updateTimedOut: "A atualização expirou",
+    retry: "Tentar novamente",
+    liveEstimateUnavailable: "A estimativa em direto não está disponível enquanto a utilização guardada está a ser preparada.",
     savedQueryRejected: "O Kandev rejeitou a consulta de utilização guardada. Volte a carregar o Session Cost para tentar novamente.",
     invalidPublication: "O Kandev devolveu uma resposta inválida de utilização guardada. Volte a carregar o Session Cost para tentar novamente.",
     usageAccessDenied: "A utilização guardada já não está acessível.",
@@ -267,8 +287,43 @@ function stateShell(h, header, body) {
     "div",
     { style: { display: "flex", flexDirection: "column", gap: "6px", minWidth: "170px" } },
     header,
-    h("div", { style: { fontSize: "12px", opacity: 0.75, lineHeight: 1.35 } }, body),
+    h("div", { role: "status", "aria-live": "polite", style: { fontSize: "12px", opacity: 0.75, lineHeight: 1.35, overflowWrap: "anywhere" } }, body),
   );
+}
+
+function estimateReasonKey(reason) {
+  switch (reason) {
+    case "no_transcript":
+    case "source_missing":
+      return "noAgentTranscript";
+    case "source_ineligible":
+      return "sourceIneligible";
+    case "source_ambiguous":
+    case "source_scope_changed":
+      return "sourceMembershipChanged";
+    case "source_unavailable":
+      return "sourceContextUnavailable";
+    case "no_usage":
+      return "noRecordedUsage";
+    case "preparing":
+    case "canceled":
+      return "checkingEligibility";
+    case "access_denied":
+      return "usageAccessDenied";
+    case "upgrade_required":
+      return "usageUpgrade";
+    case "estimate_failed":
+    default:
+      return "liveEstimateUnavailable";
+  }
+}
+
+function costBasisKey(d) {
+  if (d.live_estimate) return "liveEstimate";
+  if (d.canonical_pending && d.found) return "lastSaved";
+  if (d.cost_basis === "estimated") return "estimatedCost";
+  if (d.saved) return "savedLabel";
+  return null;
 }
 
 function costCard(h, d, t, status) {
@@ -277,19 +332,20 @@ function costCard(h, d, t, status) {
   var rows = [
     headerRow(h, t),
   ];
-  if (status) {
+  var basisKey = costBasisKey(d);
+  if (basisKey) {
     rows.push(
       h(
         "div",
         {
-          role: "status",
-          style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35, overflowWrap: "anywhere" },
+          "data-cost-basis": basisKey,
+          style: { fontSize: "11px", fontWeight: 600, opacity: 0.75, lineHeight: 1.3 },
         },
-        status,
+        translate(t, basisKey),
       ),
     );
   }
-  if (d.cost_is_estimate) {
+  if (d.cost_is_estimate && basisKey !== "liveEstimate") {
     rows.push(
       h(
         "div",
@@ -306,8 +362,28 @@ function costCard(h, d, t, status) {
       costText(d, d.cost, undefined, t),
     ),
   );
-
-  if (d.cost_basis === "estimated") rows.push(h("div", { style: { fontSize: "11px", opacity: 0.7 } }, translate(t, "estimatedCost")));
+  if (status) {
+    rows.push(
+      h(
+        "div",
+        {
+          role: "status",
+          "aria-live": "polite",
+          style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35, overflowWrap: "anywhere" },
+        },
+        status,
+      ),
+    );
+  }
+  if (d.live_estimate && d.cost_is_estimate) {
+    rows.push(
+      h(
+        "div",
+        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
+        translate(t, "tokscaleEstimate"),
+      ),
+    );
+  }
 
   // Cost / turn — the headline secondary metric, computed server-side.
   if (costKnown && d.turns > 0) {
@@ -499,7 +575,9 @@ function tooltipBody(h, ui, state, t) {
           ? translate(t, "reportTimeout")
           : translate(t, "requestFailed");
   } else if (state.pending || (state.loading && hasCost)) {
-    status = translate(t, "updatingCost");
+    status = d && d.live_estimate && d.canonical_pending
+      ? translate(t, "canonicalPreparing")
+      : translate(t, "updatingCost");
   } else if (d && d.report_state === "failed") {
     var reportErrorKey =
       d.report_error === "access_denied"
@@ -517,12 +595,24 @@ function tooltipBody(h, ui, state, t) {
       ? translate(t, "updateFailed")
       : translate(t, reportErrorKey);
   }
-  if (d && d.report_error === "source_ineligible") status = translate(t, "sourceIneligible");
-  else if (d && d.compatibility === "upgrade_required") status = translate(t, "usageUpgrade");
-  else if (d && d.compatibility === "source_context_unavailable") status = translate(t, "sourceContextUnavailable");
-  else if (d && d.compatibility === "source_context_preparing") status = translate(t, "sourceContextPreparing");
-  else if (d && d.compatibility === "source_membership_ambiguous") status = translate(t, "sourceMembershipChanged");
-  else if (d && d.canonical_pending) status = translate(t, d.found ? "canonicalPending" : "canonicalPreparing");
+  if (!state.error) {
+    if (d && d.report_error === "source_ineligible") status = translate(t, "sourceIneligible");
+    else if (d && d.compatibility === "upgrade_required") status = translate(t, "usageUpgrade");
+    else if (d && d.compatibility === "source_context_unavailable") status = translate(t, "sourceContextUnavailable");
+    else if (d && d.compatibility === "source_context_preparing") status = translate(t, "sourceContextPreparing");
+    else if (d && d.compatibility === "source_membership_ambiguous") status = translate(t, "sourceMembershipChanged");
+    else if (d && d.live_estimate) {
+      if (d.canonical_pending) status = translate(t, "canonicalPreparing");
+    } else if (d && d.canonical_pending) {
+      status = d.found
+        ? translate(t, "canonicalPending")
+        : d.estimate_reason
+          ? translate(t, estimateReasonKey(d.estimate_reason))
+          : translate(t, "canonicalPreparing");
+    } else if (d && !d.found && d.estimate_reason) {
+      status = translate(t, estimateReasonKey(d.estimate_reason));
+    }
+  }
   if ((state.loading || state.pending) && !hasCost && !state.error && (!d || (d.report_state !== "failed" && !d.canonical_pending && d.compatibility !== "upgrade_required" && d.compatibility !== "source_context_preparing"))) {
     return stateShell(
       h,
@@ -546,7 +636,6 @@ function tooltipBody(h, ui, state, t) {
   if (!d.found) return stateShell(h, header, translate(t, "noRecordedUsage"));
   return savedTooltipBody(h, ui, state, t);
 }
-
 // inlineCost is the small coloured amount shown next to the icon once loaded,
 // so the chat bar "says the cost" without needing to open the popover.
 function inlineCost(h, d) {
@@ -584,9 +673,16 @@ function validateCostResponse(data) {
   ["projection_status", "projection_generation", "pending_projection_generation"].forEach(function (field) {
     if (data[field] !== undefined && typeof data[field] !== "string") throw new Error("invalid_response");
   });
-  ["projection_pending", "canonical_pending"].forEach(function (field) {
+  ["projection_pending", "canonical_pending", "live_estimate"].forEach(function (field) {
     if (data[field] !== undefined && typeof data[field] !== "boolean") throw new Error("invalid_response");
   });
+  if (data.estimate_reason !== undefined && typeof data.estimate_reason !== "string") throw new Error("invalid_response");
+  if (data.live_estimate === true && data.saved === true) {
+    // A complete saved selection always outranks a provisional estimate.
+    data.live_estimate = false;
+    delete data.estimate_reason;
+  }
+  if (data.live_estimate === true) delete data.estimate_reason;
   if (data.canonical_pending === true || data.projection_pending === true ||
       (data.projection_status !== undefined && !["", "ready"].includes(data.projection_status))) {
     data.canonical_pending = true;
@@ -1035,7 +1131,21 @@ function makeSessionCostAction(host) {
           "div",
           {
             "aria-busy": visibleState.loading || visibleState.pending,
-            style: { display: "flex", flexDirection: "column", gap: "8px", minWidth: 0, maxWidth: "min(90vw, 360px)" },
+            onPointerDown: function (event) {
+              event.stopPropagation();
+            },
+            style: Object.assign(
+              { display: "flex", flexDirection: "column", gap: "8px", minWidth: 0, maxWidth: "min(90vw, 360px)" },
+              ctx.presentation === "mobile"
+                ? {
+                    maxHeight: "min(70dvh, 520px)",
+                    overflowY: "auto",
+                    WebkitOverflowScrolling: "touch",
+                    overscrollBehavior: "contain",
+                    paddingBottom: "env(safe-area-inset-bottom)",
+                  }
+                : {},
+            ),
           },
           tooltipBody(h, ui, visibleState, t),
           visiblePinned
@@ -1052,7 +1162,11 @@ function makeSessionCostAction(host) {
                     load(true);
                   },
                 },
-                visibleState.loading || visibleState.pending ? translate(t, "refreshingCost") : translate(t, "refresh"),
+                visibleState.loading || visibleState.pending
+                  ? translate(t, "refreshingCost")
+                  : visibleState.error
+                    ? translate(t, "retry")
+                    : translate(t, "refresh"),
               )
             : null,
         ),

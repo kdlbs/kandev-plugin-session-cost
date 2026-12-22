@@ -48,15 +48,23 @@ func TestUsageHistoryProjectionPreparingWithoutRowsDoesNotStartTokscale(t *testi
 	host.usage.canonicalFn = func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
 		return nil, &pluginsdk.PageInfo{ProjectionStatus: "preparing", ProjectionGeneration: "opaque-7", ProjectionPending: true}, nil
 	}
-	var calls atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
-		calls.Add(1)
+	var tokscaleCalls, readerCalls atomic.Int32
+	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		for _, arg := range args {
+			if arg == "models" {
+				tokscaleCalls.Add(1)
+				return []byte(`{"entries":[]}`), nil
+			}
+		}
+		readerCalls.Add(1)
 		return []byte(`{"entries":[]}`), nil
 	}
 	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
 	p.Close()
-	require.Zero(t, calls.Load())
+	require.Zero(t, tokscaleCalls.Load(), "preparing must never start the broad tokscale CLI")
+	require.Equal(t, int32(1), readerCalls.Load(), "only the bounded embedded reader may attempt an estimate")
+	require.False(t, response.LiveEstimate, "an invalid reader reply cannot become an estimate")
 	require.True(t, response.CanonicalPending)
 	require.False(t, response.Found)
 	require.False(t, response.CostKnown)

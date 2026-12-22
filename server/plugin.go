@@ -52,6 +52,10 @@ type plugin struct {
 	canonicalMu        sync.Mutex
 	canonicalSerial    uint64
 	canonicalReads     map[string]uint64
+	estimateMu         sync.Mutex
+	estimateEpoch      uint64
+	estimateCache      map[string]usageEstimateCacheEntry
+	estimateInFlight   map[string]bool
 	usageStateMu       sync.Mutex
 	usageStateReady    bool
 	usageCleanupMu     sync.Mutex
@@ -175,6 +179,10 @@ type sessionCostResponse struct {
 	ProjectionGeneration        string `json:"projection_generation,omitempty"`
 	ProjectionPending           bool   `json:"projection_pending,omitempty"`
 	PendingProjectionGeneration string `json:"pending_projection_generation,omitempty"`
+	LiveEstimate                bool   `json:"live_estimate,omitempty"`
+	EstimateReason              string `json:"estimate_reason,omitempty"`
+
+	genuinePreparation bool
 }
 
 type sessionModel struct {
@@ -229,6 +237,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		return p.liveUsageAction(ctx, req.Context, body.Refresh)
 	}
 	if err := p.authorizeSessionUsageActionScope(ctx, req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID); err != nil {
+		p.clearUsageEstimateScope(req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID)
 		if errors.Is(err, errUsageHistoryUnsupported) {
 			response := p.unavailableSource(nil, req.Context.SessionID, defaultWarnThreshold, defaultHighThreshold, errUsageHistoryUnsupported)
 			return sessionCostActionResponse(response)
@@ -407,7 +416,18 @@ func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionI
 	warn, high := p.configuredThresholds(ctx)
 	saved, hasSaved, readErr := p.loadSavedSessionUsage(ctx, workspaceID, taskID, sessionID, warn, high)
 	if readErr != nil {
+		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 		return nil, readErr
+	}
+	if hasSaved && saved != nil && saved.genuinePreparation && !saved.Found && !saved.Saved {
+		estimate, estimateErr := p.usageEstimateDuringPreparation(ctx, workspaceID, taskID, sessionID, saved, warn, high)
+		if estimateErr != nil {
+			return nil, estimateErr
+		}
+		return estimate, nil
+	}
+	if hasSaved {
+		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 	}
 	if hasSaved && savedUsageReadOnly(saved) {
 		return saved, nil

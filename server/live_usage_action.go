@@ -60,5 +60,9 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, cfg map[string]any, s
 	response.Tokscale.Command = commandDisplay(cmd)
 	response.Tokscale.Source = cmd.Source
 	response.Tokscale.Installed = view.errCode != reportErrorUnavailable
+	if response.Found {
+		response.LiveEstimate = true
+		response.Saved = false
+	}
 	return &response
 }
