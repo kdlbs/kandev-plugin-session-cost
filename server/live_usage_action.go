@@ -43,8 +43,10 @@ func (p *plugin) liveUsageAction(ctx context.Context, verified pluginsdk.Verifie
 }
 
 // readLiveToolbarUsage serves a verified history-off transcript through one
-// bounded raw-source read. It never falls back to an unfiltered CLI report.
-func (p *plugin) readLiveToolbarUsage(ctx context.Context, _ map[string]any, workspaceID, taskID, session, transcript string, refresh bool, warn, high float64) *sessionCostResponse {
+// bounded raw-source read for supported Codex transcripts. Sources the scoped
+// reader cannot address (such as non-Codex local transcripts) keep the existing
+// live-only CLI path; ambiguous or unsupported selected files fail closed.
+func (p *plugin) readLiveToolbarUsage(ctx context.Context, cfg map[string]any, workspaceID, taskID, session, transcript string, refresh bool, warn, high float64) *sessionCostResponse {
 	failed := func(message string) *sessionCostResponse {
 		response := responseForEntries(session, transcript, nil, warn, high, p.now())
 		response.ReportState = reportStateFailed
@@ -111,26 +113,15 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, _ map[string]any, wor
 	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
 	if reason != "" {
 		if reason == estimateReasonNoTranscript {
-			observedAt := generatedAt
-			if observedAt.IsZero() {
-				observedAt = p.now()
-			}
-			response := responseForEntries(session, transcript, nil, warn, high, observedAt)
-			response.ReportState = reportStateReady
-			response.Tokscale = InstallStatus{Installed: true}
-			entry := usageEstimateCacheEntry{
-				workspaceID: workspaceID,
-				taskID:      taskID,
-				sessionID:   session,
-				binding:     usageLiveEstimateBinding,
-				transcript:  transcript,
-				tokscale:    response.Tokscale,
-				reason:      reason,
-				generatedAt: observedAt,
-				expiresAt:   observedAt.Add(usageEstimateFailureCooldown),
-			}
-			p.storeUsageEstimateEntry(key, entry, epoch)
-			return &response
+			// No Codex rollout matched this verified transcript. Preserve the
+			// existing live-only operation for other local agent clients.
+			return p.readLiveFallbackUsage(ctx, cfg, session, transcript, refresh, warn, high)
+		}
+		if reason == estimateReasonSourceUnavailable {
+			response := failed("live estimate is unavailable for this source")
+			response.ReportError = "source_unsupported"
+			response.Compatibility = "source_unsupported"
+			return response
 		}
 		if reason == estimateReasonCanceled || errors.Is(ctx.Err(), context.Canceled) {
 			return failed("live usage read was canceled")
@@ -187,5 +178,36 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, _ map[string]any, wor
 		expiresAt:   generatedAt.Add(usageEstimateSuccessTTL),
 	}
 	p.storeUsageEstimateEntry(key, entry, epoch)
+	return &response
+}
+
+// readLiveFallbackUsage keeps the existing live-only Tokscale report path for
+// transcripts that the scoped Codex reader could not address. It preserves the
+// configured command and its existing setup and timeout guidance.
+func (p *plugin) readLiveFallbackUsage(ctx context.Context, cfg map[string]any, session, transcript string, refresh bool, warn, high float64) *sessionCostResponse {
+	command, _ := cfg[configKeyCommand].(string)
+	cmd := resolveCommand(strings.TrimSpace(command), p.lookPath)
+	view := p.toolbar.Request(cmd, refresh)
+	response := responseForEntries(session, transcript, nil, warn, high, p.now())
+	if view.snapshot != nil {
+		response = responseForEntries(session, transcript, view.snapshot.entries, warn, high, view.snapshot.generatedAt)
+		response.Tokscale = view.snapshot.tokscale
+		if err := p.checkTokscaleMembership(ctx, &response, usageCoverage{}, inspectLiveMembership); err != nil {
+			failure := p.canonicalReadFailure(session, warn, high)
+			failure.ReportError = "failed"
+			if errors.Is(err, errTokscaleMembership) {
+				failure.Compatibility = "source_membership_ambiguous"
+			}
+			return failure
+		}
+	}
+	response.ReportState, response.ReportError, response.Stale = view.state, view.errCode, view.stale
+	response.Tokscale.Command = commandDisplay(cmd)
+	response.Tokscale.Source = cmd.Source
+	response.Tokscale.Installed = view.errCode != reportErrorUnavailable
+	if response.Found {
+		response.LiveEstimate = true
+		response.Saved = false
+	}
 	return &response
 }

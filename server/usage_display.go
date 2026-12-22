@@ -164,21 +164,30 @@ func sourceDisplay(response *sessionCostResponse) {
 		response.Models[i].TokenAmounts = amounts
 		known := presence.cost
 		amount := entry.costValue
-		if presence.cost && amount == nil {
+		if known && amount == nil {
 			amount, _ = parseUSDAmount(strconv.FormatFloat(entry.Cost, 'f', 8, 64))
 		}
-		if amount != nil {
+		if known && amount == nil {
+			known = false
+		}
+		if known {
 			text := strconv.FormatInt(*amount, 10)
 			response.Models[i].ExactCost = &text
-			costTotal.Add(costTotal, big.NewInt(*amount))
+			response.Models[i].CostBasis = "estimated"
+			response.Models[i].Currency = "USD"
 			if *amount > maxBrowserInteger {
 				known = false
 				response.CostKnown = false
+			} else {
+				costTotal.Add(costTotal, big.NewInt(*amount))
 			}
+		} else {
+			response.Models[i].CostBasis = "unknown"
+		}
+		if !known {
+			response.CostKnown = false
 		}
 		response.Models[i].CostKnown = &known
-		response.Models[i].CostBasis = "estimated"
-		response.Models[i].Currency = "USD"
 	}
 	response.applyTokenDisplay(sumDisplayTokens(rows))
 	response.CostBasis = "estimated"

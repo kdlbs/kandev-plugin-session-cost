@@ -205,9 +205,10 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-It uses that transcript only for the composer estimate and refresh through one bounded embedded-reader request; it never starts an unfiltered CLI report.
-The reader bounds directory enumeration and reads only matching rollout payloads, so decoy payloads are excluded.
-The fresh result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
+For a supported local Codex transcript, it uses that transcript only for the composer estimate and refresh through one bounded embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report.
+The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
+If no Codex transcript matches (for example another agent client), the action keeps the existing live-only Tokscale command path and its command setup guidance.
+The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.
 It matches the task, session, and any saved subject binding.
 If neither the live source context nor the retained interface and point-query acknowledgement is available, the action returns compatibility guidance.
@@ -276,6 +277,7 @@ Only an explicit, consistent Host preparing projection permits that estimate; mi
 It resolves the exact current target for the verified session and workspace, then reuses a matching in-memory result or runs one bounded embedded-reader request for that single transcript within the action deadline.
 It never starts a global toolbar load, broad CLI fallback, ownership refresh, import, submission, or history scan for an estimate.
 The response keeps `saved=false`, `canonical_pending=true` and adds `live_estimate=true`; unsupported, ineligible, missing, or ambiguous inputs return a specific reason instead of an invented zero.
+Unpriced source rows retain their tokens with `cost_known=false`; mixed priced and unpriced rows keep each known model amount while the session total remains unavailable instead of showing a fake zero.
 Preparation success entries expire after 30 seconds and the cache is bounded to 32 entries; poll loops reuse the cached observation without another read, while explicit refresh reads once.
 Reused snapshots keep their actual observation time instead of minting a new one on every poll.
 A saved canonical amount always replaces the estimate, and denial, invalid publication, erasure, or a changed target discards provisional results.
@@ -437,14 +439,15 @@ HOST_ROOT=$PLUGIN_ROOT/../kandev
 ```
 
 Run both projects separately against the rebuilt package.
-The tests install the archive through the host UI and replace only the external tokscale command.
+The tests install the archive through the host UI and use synthetic report or Codex rollout fixtures.
 The retained flow uses real Host admission, canonical reads, and lifecycle operations.
 The historical import smoke uses non-empty synthetic reports and verifies legacy-session adoption,
 visible progress, a queued workspace, recovery after a plugin restart, and the Token Usage result on
 desktop and phone. It also checks that a different plugin's source-owned read cannot expose Session
 Cost observations.
-The live cost cases restart the disposable Host with Usage History off and check the composer
-with Collect statistics on. Set `SESSION_COST_EXPECT_LIVE_SOURCE=1` for a Host that provides
+The live cost cases restart the disposable Host with Usage History off, write synthetic Codex
+rollouts in an isolated CODEX_HOME, keep a stand-in configured command that must not run, and check
+the composer and action with Collect statistics on. Set `SESSION_COST_EXPECT_LIVE_SOURCE=1` for a Host that provides
 verified live source context.
 The Host binaries, web build, and E2E fixture package must come from the same core source.
 

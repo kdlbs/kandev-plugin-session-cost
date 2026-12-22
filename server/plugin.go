@@ -767,8 +767,11 @@ type sessionModelEntry struct {
 	ServingPlatform    string `json:"servingPlatform,omitempty"`
 	SourceRecordID     string `json:"sourceRecordId,omitempty"`
 	SupersedesRecordID string `json:"supersedesRecordId,omitempty"`
-	costValue          *int64
-	Cost               float64 `json:"cost"`
+	// PriceCoverageComplete is emitted by the packaged scoped reader. Older
+	// CLI output omits it, so nil keeps the established presence-based rule.
+	PriceCoverageComplete *bool `json:"priceCoverageComplete,omitempty"`
+	costValue             *int64
+	Cost                  float64 `json:"cost"`
 
 	presenceRecorded    bool
 	inputPresent        bool
@@ -854,16 +857,24 @@ func usagePresenceKey(model, provider string) string {
 
 func presenceForEntry(entry sessionModelEntry) usagePresence {
 	if !entry.presenceRecorded {
+		costKnown := true
+		if entry.PriceCoverageComplete != nil {
+			costKnown = *entry.PriceCoverageComplete
+		}
 		return usagePresence{
 			input: true, output: true, cacheRead: true, cacheWrite: true,
-			reasoning: true, total: true, cost: true,
+			reasoning: true, total: true, cost: costKnown,
 		}
+	}
+	costKnown := entry.costPresent
+	if entry.PriceCoverageComplete != nil && !*entry.PriceCoverageComplete {
+		costKnown = false
 	}
 	totalKnown := entry.totalPresent
 	return usagePresence{
 		input: entry.inputPresent, output: entry.outputPresent, cacheRead: entry.cacheReadPresent,
 		cacheWrite: entry.cacheWritePresent, reasoning: entry.reasoningPresent,
-		cost:  entry.costPresent,
+		cost:  costKnown,
 		total: totalKnown, totalValue: entry.totalValue,
 	}
 }

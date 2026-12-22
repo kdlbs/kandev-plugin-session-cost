@@ -42,6 +42,7 @@ var TRANSLATIONS = {
     invalidPublication: "Kandev returned an invalid saved usage response. Reload Session Cost to try again.",
     usageAccessDenied: "Saved usage is no longer accessible.",
     sourceContextUnavailable: "Source usage is unavailable for this retained scope. Saved usage remains authoritative.",
+    sourceUnsupported: "Live estimates are unavailable for this source. Only local Codex transcripts are supported while Usage history is off. Enable Usage history to use saved usage.",
     sourceContextPreparing: "Source eligibility is preparing. Saved usage remains authoritative.",
     sourceIneligible: "Cost can't be attributed safely for this session because its transcript may include other work.",
     sourceMembershipChanged: "Source model groups changed. Restore the previous source grouping and refresh.",
@@ -106,6 +107,7 @@ var TRANSLATIONS = {
     invalidPublication: "O Kandev devolveu uma resposta inválida de utilização guardada. Volte a carregar o Session Cost para tentar novamente.",
     usageAccessDenied: "A utilização guardada já não está acessível.",
     sourceContextUnavailable: "A utilização da origem não está disponível para este âmbito guardado. A utilização guardada mantém-se como referência.",
+    sourceUnsupported: "As estimativas em direto não estão disponíveis para esta origem. Só são suportadas transcrições locais do Codex com o Histórico de utilização desativado. Ative o Histórico de utilização para usar a utilização guardada.",
     sourceContextPreparing: "A elegibilidade da origem está a ser preparada. A utilização guardada mantém-se como referência.",
     sourceIneligible: "O custo não pode ser atribuído com segurança a esta sessão porque a transcrição pode incluir outro trabalho.",
     sourceMembershipChanged: "Os grupos de modelos da origem mudaram. Reponha o agrupamento anterior e atualize.",
@@ -607,6 +609,7 @@ function tooltipBody(h, ui, state, t) {
     if (d && d.report_error === "source_ineligible") status = translate(t, "sourceIneligible");
     else if (d && d.compatibility === "upgrade_required") status = translate(t, "usageUpgrade");
     else if (d && d.compatibility === "source_context_unavailable") status = translate(t, "sourceContextUnavailable");
+    else if (d && d.compatibility === "source_unsupported") status = translate(t, "sourceUnsupported");
     else if (d && d.compatibility === "source_context_preparing") status = translate(t, "sourceContextPreparing");
     else if (d && d.compatibility === "source_membership_ambiguous") status = translate(t, "sourceMembershipChanged");
     else if (d && d.live_estimate) {
@@ -1156,6 +1159,7 @@ function makeSessionCostAction(host) {
         {
           side: "top",
           align: "end",
+          "aria-label": actionLabel,
           className: "pointer-events-auto px-3 py-2.5",
           style: { maxWidth: "min(90vw, 360px)", overflowWrap: "anywhere" },
         },

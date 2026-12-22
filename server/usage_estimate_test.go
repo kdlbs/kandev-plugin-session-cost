@@ -122,6 +122,8 @@ func TestUsageHistoryEstimateServesEligiblePreparationOnce(t *testing.T) {
 	require.Len(t, requests, 1)
 	require.Len(t, requests[0].Targets, 1, "only one transcript may be read")
 	require.Equal(t, estimateTranscript, requests[0].Targets[0].TranscriptID)
+	require.Equal(t, estimateDiscoveryEntryLimit, requests[0].DiscoveryEntryLimit,
+		"interactive estimates bound directory discovery explicitly")
 
 	for _, refresh := range []bool{false, false} {
 		again := f.call(t, refresh)
@@ -138,6 +140,82 @@ func TestUsageHistoryEstimateServesEligiblePreparationOnce(t *testing.T) {
 	require.Equal(t, reportStatePending, f.call(t, false).ReportState)
 	require.Equal(t, int32(2), f.readerCalls.Load())
 	require.Zero(t, f.tokscaleRuns.Load())
+}
+
+// @covers AC-COSTS-USAGE-STARTUP-003.1 AC-COSTS-USAGE-STARTUP-003.2
+func TestUsageHistoryEstimatePreservesPriceCoverage(t *testing.T) {
+	knownFalse, knownTrue := false, true
+	replyEntries := func(entries []sessionModelEntry) func(context.Context, sourceReaderRequest, int) (combinedSourceReport, error) {
+		return func(_ context.Context, request sourceReaderRequest, _ int) (combinedSourceReport, error) {
+			target := request.Targets[0]
+			for index := range entries {
+				entries[index].SessionID = target.TranscriptID
+			}
+			return combinedSourceReport{
+				Lifetime: append([]sessionModelEntry(nil), entries...), Daily: []sessionModelEntry{},
+				Targets: map[string]sourceTargetResult{target.Key: {Status: sourceTargetReady}},
+			}, nil
+		}
+	}
+
+	t.Run("unpriced", func(t *testing.T) {
+		f := newUsageEstimateFixture(t, nil, replyEntries([]sessionModelEntry{{
+			Model: "review-unknown-model-991", Input: 12, Output: 3, Cost: 0,
+			PriceCoverageComplete: &knownFalse,
+		}}))
+		response := f.call(t, false)
+		require.True(t, response.LiveEstimate)
+		require.True(t, response.Found)
+		require.False(t, response.CostKnown, "unknown prices must not become a known zero")
+		require.Zero(t, response.Cost)
+		require.Equal(t, int64(12), response.Input)
+		require.Equal(t, int64(3), response.Output)
+		require.Len(t, response.Models, 1)
+		require.NotNil(t, response.Models[0].CostKnown)
+		require.False(t, *response.Models[0].CostKnown)
+		require.Nil(t, response.Models[0].ExactCost)
+		cached := f.call(t, false)
+		require.False(t, cached.CostKnown, "cache preserves unknown price coverage")
+		require.Equal(t, int64(12), cached.Input)
+		require.Equal(t, int64(3), cached.Output)
+		require.Equal(t, int32(1), f.readerCalls.Load())
+	})
+
+	t.Run("mixed priced and unpriced", func(t *testing.T) {
+		f := newUsageEstimateFixture(t, nil, replyEntries([]sessionModelEntry{
+			{Model: "priced-model", Input: 12, Output: 3, Cost: 0.12, PriceCoverageComplete: &knownTrue},
+			{Model: "unpriced-model", Input: 10, Output: 5, Cost: 0, PriceCoverageComplete: &knownFalse},
+		}))
+		response := f.call(t, false)
+		require.True(t, response.LiveEstimate)
+		require.False(t, response.CostKnown, "any unpriced row makes the total unknown")
+		require.Zero(t, response.Cost)
+		require.Equal(t, int64(22), response.Input, "tokens remain available for mixed pricing")
+		require.Equal(t, int64(8), response.Output)
+		require.Len(t, response.Models, 2)
+		require.NotNil(t, response.Models[0].CostKnown)
+		require.True(t, *response.Models[0].CostKnown)
+		require.InDelta(t, 0.12, response.Models[0].Cost, 1e-12)
+		require.NotNil(t, response.Models[0].ExactCost)
+		require.NotNil(t, response.Models[1].CostKnown)
+		require.False(t, *response.Models[1].CostKnown)
+		require.Nil(t, response.Models[1].ExactCost)
+	})
+
+	t.Run("measured zero", func(t *testing.T) {
+		f := newUsageEstimateFixture(t, nil, replyEntries([]sessionModelEntry{{
+			Model: "free-model", Input: 12, Output: 3, Cost: 0,
+			PriceCoverageComplete: &knownTrue,
+		}}))
+		response := f.call(t, false)
+		require.True(t, response.CostKnown, "a fully priced zero stays a known zero")
+		require.Zero(t, response.Cost)
+		require.Len(t, response.Models, 1)
+		require.NotNil(t, response.Models[0].CostKnown)
+		require.True(t, *response.Models[0].CostKnown)
+		require.NotNil(t, response.Models[0].ExactCost)
+		require.Equal(t, "0", *response.Models[0].ExactCost)
+	})
 }
 
 // @covers AC-COSTS-USAGE-STARTUP-003.1
@@ -324,17 +402,16 @@ func TestUsageHistoryEstimateRejectsIneligibleUnsupportedAndMissingEvidence(t *t
 		require.Zero(t, f.tokscaleRuns.Load())
 	})
 
-	t.Run("configured_broad_command_is_not_fallback", func(t *testing.T) {
+	t.Run("configured_command_keeps_scoped_reader_without_broad_cli", func(t *testing.T) {
 		f := newUsageEstimateFixture(t, nil, nil)
-		f.host.config[configKeyCommand] = "custom-tokscale"
+		f.host.config[configKeyCommand] = "/usr/local/bin/tokscale"
 		response := f.call(t, true)
-		require.False(t, response.LiveEstimate)
+		require.True(t, response.LiveEstimate)
 		require.True(t, response.CanonicalPending)
-		require.False(t, response.CostKnown)
-		require.Zero(t, response.Cost)
-		require.Equal(t, estimateReasonSourceUnavailable, response.EstimateReason)
-		require.Zero(t, f.readerCalls.Load())
-		require.Zero(t, f.tokscaleRuns.Load())
+		require.True(t, response.CostKnown)
+		require.InDelta(t, 0.12, response.Cost, 1e-12)
+		require.Equal(t, int32(1), f.readerCalls.Load(), "eligible scoped estimate still runs once")
+		require.Zero(t, f.tokscaleRuns.Load(), "configured broad command is never invoked")
 	})
 
 	t.Run("no_transcript", func(t *testing.T) {

@@ -421,11 +421,9 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 	if target.ExternalSessionID == nil || *target.ExternalSessionID != transcript {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonScopeChanged
 	}
-	// An explicit tokscale command remains the operator's broad report path;
-	// preparation estimates never fall back to it or to generic CLI scans.
-	if p.configuredCommand(ctx) != "" {
-		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable
-	}
+	// The scoped embedded reader is independent of the operator's configured
+	// broad CLI command and never invokes it. A configured command therefore
+	// does not disable eligible scoped estimates.
 	if p.Host() == nil {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable
 	}
@@ -446,7 +444,7 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		budget = canonicalReadTimeout
 	}
 	one := target
-	report, err := runCombinedSourceReaderWithBatchSize(
+	report, err := runCombinedSourceReaderWithOptions(
 		ctx,
 		"",
 		p.sourceReaderRunner(reportPriorityInteractive, budget),
@@ -454,6 +452,7 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		embeddedSourceReader,
 		false,
 		1,
+		estimateDiscoveryEntryLimit,
 	)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {

@@ -1144,6 +1144,57 @@ test("saved applicable unknown cost preserves known tokens without a cost per tu
   assert.doesNotMatch(view.text(), /\$|\/ turn/);
 });
 
+
+test("live estimate with incomplete price coverage keeps tokens without a fake dollar total", async () => {
+  const view = createActionHarness({ action: true, locale: "en" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    live_estimate: true, saved: false, canonical_pending: true, report_state: "pending",
+    cost: 0, cost_known: false, cost_basis: "unknown", turns: 0, total: 15, input: 12, output: 3,
+    models: [{ model: "review-unknown-model-991", cost: 0, cost_known: false, input: 12, output: 3, cache_read: 0 }],
+  }));
+  await flushPromises();
+  assert.match(view.text(), /Live estimate/);
+  assert.match(view.text(), /review-unknown-model-991/);
+  assert.match(view.text(), /Unavailable/);
+  assert.match(view.text(), /12/);
+  assert.match(view.text(), /3/);
+  assert.doesNotMatch(view.text(), /\$0\.00|\$0\.00 /);
+  assert.equal(view.trigger().props.text, undefined);
+});
+
+test("mixed priced and unpriced live models keep known model cost without a fake total", async () => {
+  const view = createActionHarness({ action: true, locale: "en" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    live_estimate: true, saved: false, canonical_pending: true, report_state: "pending",
+    cost: 0, cost_known: false, cost_basis: "unknown", turns: 0, total: 30, input: 22, output: 8,
+    models: [
+      { model: "priced-model", cost: 0.12, cost_known: true, input: 12, output: 3, cache_read: 0 },
+      { model: "unpriced-model", cost: 0, cost_known: false, input: 10, output: 5, cache_read: 0 },
+    ],
+  }));
+  await flushPromises();
+  assert.match(view.text(), /priced-model/);
+  assert.match(view.text(), /unpriced-model/);
+  assert.match(view.text(), /\$0\.12/);
+  assert.match(view.text(), /Unavailable/);
+  assert.doesNotMatch(view.text(), /\$0\.00/);
+});
+
+test("fully priced measured zero still renders as zero", async () => {
+  const view = createActionHarness({ action: true, locale: "en" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    live_estimate: true, saved: false, canonical_pending: true, report_state: "pending",
+    cost: 0, cost_known: true, cost_basis: "estimated", turns: 0, total: 15, input: 12, output: 3,
+    models: [{ model: "free-model", cost: 0, cost_known: true, input: 12, output: 3, cache_read: 0 }],
+  }));
+  await flushPromises();
+  assert.match(view.text(), /\$0\.00/);
+  assert.doesNotMatch(view.text(), /Unavailable/);
+});
+
 test("saved applicable unknown token category preserves independent known cost", async () => {
   const view = createActionHarness({ action: true, locale: "en" });
   const payload = savedCanonicalMetricResponse();
@@ -1321,6 +1372,21 @@ test("authorization denial clears earlier saved amounts and stops polling", asyn
     view.advanceTime(4000);
     assert.equal(view.requests.length, 2);
   }
+});
+
+
+test("unsupported live estimate source explains the compatibility limit", async () => {
+  const view = createActionHarness({ action: true, locale: "en" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    found: false, saved: false, cost_known: false, cost: 0, report_state: "failed",
+    report_error: "source_unsupported", compatibility: "source_unsupported", models: [],
+  }));
+  await flushPromises();
+  assert.match(view.text(), /Live estimates are unavailable for this source/);
+  assert.match(view.text(), /Only local Codex transcripts are supported while Usage history is off/);
+  assert.doesNotMatch(view.text(), /\$0\.00|Couldn't update cost/);
+  assert.equal(view.tooltipContent().props["aria-label"], "Session cost");
 });
 
 test("unsupported source context shows canonical amounts with explicit scope guidance", async () => {

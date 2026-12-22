@@ -19,7 +19,6 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLAIM_SPOOL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_JSONL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TARGETS: usize = 128;
-const MAX_DISCOVERY_ENTRIES: usize = 200_000;
 const MAX_MANIFEST_TARGETS: usize = 8_192;
 const MAX_KEYLESS_GROUPS_PER_SOURCE: usize = 1_000_000;
 const CLAIM_STREAM_VERSION: u32 = 1;
@@ -42,6 +41,8 @@ struct Request {
     namespace_key: Vec<u8>,
     #[serde(default)]
     claim_output_path: Option<PathBuf>,
+    #[serde(default)]
+    discovery_entry_limit: Option<usize>,
     targets: Vec<Target>,
 }
 
@@ -121,6 +122,7 @@ struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     date: Option<String>,
     cost: f64,
+    price_coverage_complete: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -210,6 +212,7 @@ struct Aggregate {
     provider_ids: HashSet<String>,
     first_client: String,
     cost: f64,
+    price_incomplete: bool,
     token_overflowed: bool,
 }
 
@@ -396,7 +399,34 @@ async fn read_sources_with_spool(
     }
 
     let (scan_roots, canonical_roots) = codex_roots(&settings)?;
-    let (candidates, scan_failed) = discover_candidates(&scan_roots, &canonical_roots, &ids);
+    let (candidates, scan_failed, truncated, _) = discover_candidates(
+        scan_roots.as_slice(),
+        &canonical_roots,
+        &ids,
+        request.discovery_entry_limit,
+    );
+    if truncated {
+        // An incomplete directory walk cannot prove uniqueness or absence.
+        // Discard every partial match and publish no aggregate or claims.
+        for result in targets.values_mut() {
+            result.status = TargetStatus::Unsupported;
+            result.fingerprint = None;
+            result.ownership_source_handle = None;
+            result.source_order_rank = None;
+            result.source_order_key = None;
+        }
+        if let Some(mut spool) = claim_spool {
+            spool.flush()?;
+        }
+        return Ok(Response {
+            lifetime: Vec::new(),
+            daily: Vec::new(),
+            targets,
+            claim_stream_version: claim_stream.then_some(CLAIM_STREAM_VERSION),
+            claim_count: claim_stream.then_some(0),
+            claim_bytes: claim_stream.then_some(0),
+        });
+    }
     let mut source_rank_by_id = source_ranks(&candidates);
     if claim_stream && !metadata_only {
         source_rank_by_id.clear();
@@ -631,10 +661,15 @@ async fn read_sources_with_spool(
                 }
             }
         } else {
-            for message in &enriched {
-                add_message(&mut lifetime, message, None);
+            for (ordinal, message) in enriched.iter().enumerate() {
+                add_message(&mut lifetime, message, None, price_coverage[ordinal]);
                 if valid_day(&message.date) {
-                    add_message(&mut daily, message, Some(message.date.to_string()));
+                    add_message(
+                        &mut daily,
+                        message,
+                        Some(message.date.to_string()),
+                        price_coverage[ordinal],
+                    );
                 }
             }
         }
@@ -1103,20 +1138,20 @@ fn discover_candidates(
     scan_roots: &[PathBuf],
     canonical_roots: &[PathBuf],
     targets: &HashMap<String, Vec<String>>,
-) -> (HashMap<String, Vec<Candidate>>, bool) {
-    let (candidates, scan_failed, _) =
-        discover_candidates_bounded(scan_roots, canonical_roots, targets, MAX_DISCOVERY_ENTRIES);
-    (candidates, scan_failed)
+    entry_limit: Option<usize>,
+) -> (HashMap<String, Vec<Candidate>>, bool, bool, usize) {
+    discover_candidates_bounded(scan_roots, canonical_roots, targets, entry_limit)
 }
 
 fn discover_candidates_bounded(
     scan_roots: &[PathBuf],
     canonical_roots: &[PathBuf],
     targets: &HashMap<String, Vec<String>>,
-    max_entries: usize,
-) -> (HashMap<String, Vec<Candidate>>, bool, usize) {
+    entry_limit: Option<usize>,
+) -> (HashMap<String, Vec<Candidate>>, bool, bool, usize) {
     let mut candidates = HashMap::<String, Vec<Candidate>>::new();
     let mut scan_failed = false;
+    let mut truncated = false;
     let mut scanned = 0usize;
     'roots: for (root_order, root) in scan_roots.iter().enumerate() {
         let Ok(canonical_root) = fs::canonicalize(root) else {
@@ -1129,8 +1164,8 @@ fn discover_candidates_bounded(
             continue;
         }
         for entry in WalkDir::new(root).follow_links(false).max_open(16) {
-            if scanned >= max_entries {
-                scan_failed = true;
+            if entry_limit.is_some_and(|limit| scanned >= limit) {
+                truncated = true;
                 break 'roots;
             }
             scanned += 1;
@@ -1180,7 +1215,10 @@ fn discover_candidates_bounded(
             });
         }
     }
-    (candidates, scan_failed, scanned)
+    if truncated {
+        candidates.clear();
+    }
+    (candidates, scan_failed, truncated, scanned)
 }
 
 fn rollout_uuid(path: &Path) -> Option<(String, bool)> {
@@ -1255,6 +1293,7 @@ fn add_message(
     aggregates: &mut HashMap<GroupKey, Aggregate>,
     message: &UnifiedMessage,
     date: Option<String>,
+    price_coverage_complete: bool,
 ) {
     let key = GroupKey {
         session_id: message.session_id.to_string(),
@@ -1298,6 +1337,9 @@ fn add_message(
         entry.first_client = message.client.to_string();
     }
     entry.provider_ids.insert(message.provider_id.to_string());
+    if !price_coverage_complete {
+        entry.price_incomplete = true;
+    }
     if message.cost.is_finite() && message.cost >= 0.0 {
         entry.cost += message.cost;
     }
@@ -1355,7 +1397,12 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
                 client: value.first_client,
                 total,
                 date: key.date,
-                cost: value.cost,
+                cost: if value.price_incomplete {
+                    0.0
+                } else {
+                    value.cost
+                },
+                price_coverage_complete: !value.price_incomplete,
             }
         })
         .collect();
@@ -1382,8 +1429,8 @@ fn valid_day(value: &str) -> bool {
 mod tests {
     use super::{
         Aggregate, Entry, GroupKey, PARSED_SOURCE_FILES, Request, SourceClaim, Target,
-        add_token_category, checked_total, discover_candidates_bounded, finish, merge_keyless_claim,
-        open_claim_spool, read_sources, read_sources_with_spool, rollout_uuid,
+        add_token_category, checked_total, discover_candidates_bounded, finish,
+        merge_keyless_claim, open_claim_spool, read_sources, read_sources_with_spool, rollout_uuid,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::ffi::OsString;
@@ -1493,6 +1540,7 @@ mod tests {
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key: namespace_key.clone(),
             claim_output_path: None,
+            discovery_entry_limit: None,
             targets: vec![target("source-0", ID)],
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1536,6 +1584,7 @@ mod tests {
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key,
             claim_output_path: Some(spool_path.clone()),
+            discovery_entry_limit: None,
             targets: vec![source_target],
         };
         let claims = runtime
@@ -1600,6 +1649,7 @@ mod tests {
                 claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
                 namespace_key: (0_u8..32).collect(),
                 claim_output_path: None,
+                discovery_entry_limit: None,
                 targets: vec![target("source-0", ID)],
             }))
             .expect("refresh metadata for appended transcript");
@@ -1633,6 +1683,7 @@ mod tests {
                     claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
                     namespace_key: (0_u8..32).collect(),
                     claim_output_path: Some(appended_spool_path.clone()),
+                    discovery_entry_limit: None,
                     targets: vec![appended_target],
                 },
                 Some(appended_spool),
@@ -1729,6 +1780,7 @@ mod tests {
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key,
             claim_output_path: Some(spool_path.clone()),
+            discovery_entry_limit: None,
             targets: vec![source_target],
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1979,6 +2031,7 @@ mod tests {
             claim_stream_version: None,
             namespace_key: Vec::new(),
             claim_output_path: None,
+            discovery_entry_limit: None,
             targets: vec![
                 target("openai-target", openai_id),
                 target("openai-alias", openai_id),
@@ -2231,6 +2284,7 @@ mod tests {
             claim_stream_version: None,
             namespace_key: Vec::new(),
             claim_output_path: None,
+            discovery_entry_limit: None,
             targets: vec![
                 target("large-target", large_id),
                 target("oversized-target", oversized_id),
@@ -2264,6 +2318,7 @@ mod tests {
             claim_stream_version: None,
             namespace_key: Vec::new(),
             claim_output_path: None,
+            discovery_entry_limit: None,
             targets: vec![
                 target("large-target", large_id),
                 target("oversized-target", oversized_id),
@@ -2429,9 +2484,16 @@ mod tests {
         let scan_roots = vec![sessions.clone()];
         let canonical_roots = vec![fs::canonicalize(&sessions).expect("canonical sessions root")];
 
-        let (candidates, failed, scanned) =
-            discover_candidates_bounded(&scan_roots, &canonical_roots, &targets, 1024);
-        assert!(!failed, "bounded discovery within the entry budget succeeds");
+        let (candidates, failed, truncated, scanned) =
+            discover_candidates_bounded(&scan_roots, &canonical_roots, &targets, Some(1024));
+        assert!(
+            !failed,
+            "bounded discovery within the entry budget succeeds"
+        );
+        assert!(
+            !truncated,
+            "complete discovery within the entry budget is not truncated"
+        );
         assert!(scanned < 1024);
         assert!(candidates.contains_key(ID));
         assert!(
@@ -2439,11 +2501,201 @@ mod tests {
             "decoy filenames are enumerated but never become payload candidates"
         );
 
-        let (limited, limited_failed, limited_scanned) =
-            discover_candidates_bounded(&scan_roots, &canonical_roots, &targets, 1);
-        assert!(limited_failed, "exceeding the directory-entry budget fails closed");
-        assert_eq!(limited_scanned, 1, "enumeration stops at the configured entry limit");
-        assert!(limited.is_empty(), "an incomplete traversal returns no payload candidate");
+        let (limited, limited_failed, limited_truncated, limited_scanned) =
+            discover_candidates_bounded(&scan_roots, &canonical_roots, &targets, Some(1));
+        assert!(
+            !limited_failed,
+            "truncating the entry budget is not an I/O failure"
+        );
+        assert!(
+            limited_truncated,
+            "exceeding the directory-entry budget marks traversal incomplete"
+        );
+        assert_eq!(
+            limited_scanned, 1,
+            "enumeration stops at the configured entry limit"
+        );
+        assert!(
+            limited.is_empty(),
+            "an incomplete traversal returns no payload candidate"
+        );
+    }
+
+    #[test]
+    fn truncated_duplicate_discovery_fails_closed_before_publishing_usage() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        let archived = codex_home
+            .join("archived_sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&archived).expect("create archived Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("UTC").as_os_str());
+        fs::write(
+            config.join("settings.json"),
+            r#"{"scanner":{"bucketTimezone":"UTC"}}"#,
+        )
+        .expect("write isolated Tokscale settings");
+        fs::write(
+            config.join("custom-pricing.json"),
+            r#"{"models":{"gpt-4o-mini":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":20}}}"#,
+        )
+        .expect("write isolated pricing");
+
+        let payload = concat!(
+            "{\"timestamp\":\"2026-03-08T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"source\":\"exec\",\"originator\":\"codex_exec\",\"model_provider\":\"openai\"}}\n",
+            "{\"timestamp\":\"2026-03-08T10:00:01Z\",\"type\":\"turn.completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}\n",
+        );
+        write_rollout(&sessions, ID, "10-00-00", payload);
+        write_rollout(&archived, ID, "10-00-00", payload);
+        PARSED_SOURCE_FILES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("parse counter lock poisoned")
+            .clear();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+
+        let bounded = runtime
+            .block_on(read_sources(Request {
+                metadata_only: false,
+                claim_stream_version: None,
+                namespace_key: Vec::new(),
+                claim_output_path: None,
+                discovery_entry_limit: Some(5),
+                targets: vec![target("source-0", ID)],
+            }))
+            .expect("read truncated duplicate source");
+        assert_eq!(
+            bounded.targets["source-0"].status,
+            super::TargetStatus::Unsupported,
+            "a partial match cannot be published as ready when traversal is incomplete"
+        );
+        assert!(
+            bounded.lifetime.is_empty() && bounded.daily.is_empty(),
+            "truncated discovery publishes no partial aggregate"
+        );
+        assert!(
+            PARSED_SOURCE_FILES
+                .get_or_init(Default::default)
+                .lock()
+                .expect("parse counter lock poisoned")
+                .is_empty(),
+            "truncated discovery fails closed before reading candidate payloads"
+        );
+
+        let complete = runtime
+            .block_on(read_sources(Request {
+                metadata_only: false,
+                claim_stream_version: None,
+                namespace_key: Vec::new(),
+                claim_output_path: None,
+                discovery_entry_limit: None,
+                targets: vec![target("source-0", ID)],
+            }))
+            .expect("read complete duplicate source");
+        assert_eq!(
+            complete.targets["source-0"].status,
+            super::TargetStatus::Unsupported,
+            "complete discovery rejects the duplicate transcript"
+        );
+        assert!(complete.lifetime.is_empty() && complete.daily.is_empty());
+        let _ = env;
+    }
+
+    #[test]
+    fn finish_keeps_incomplete_price_coverage_distinct_from_measured_zero() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let codex_home = root.path.join("codex");
+        let config = root.path.join("config");
+        let sessions = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("08");
+        fs::create_dir_all(&sessions).expect("create Codex sessions");
+        fs::create_dir_all(&config).expect("create config");
+        fs::create_dir_all(&home).expect("create home");
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CODEX_HOME", codex_home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", config.as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        env.set("TZ", OsString::from("UTC").as_os_str());
+        fs::write(
+            config.join("settings.json"),
+            r#"{"scanner":{"bucketTimezone":"UTC"}}"#,
+        )
+        .expect("write isolated Tokscale settings");
+        let unknown_model = "review-unknown-model-991";
+        write_rollout(
+            &sessions,
+            ID,
+            "10-00-00",
+            &format!(
+                concat!(
+                    "{{\"timestamp\":\"2026-03-08T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{}\",\"source\":\"exec\",\"originator\":\"codex_exec\",\"model_provider\":\"openai\"}}}}\n",
+                    "{{\"timestamp\":\"2026-03-08T10:00:01Z\",\"type\":\"turn.completed\",\"model\":\"{}\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":3}}}}\n",
+                ),
+                ID, unknown_model
+            ),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let response = runtime
+            .block_on(read_sources(Request {
+                metadata_only: false,
+                claim_stream_version: None,
+                namespace_key: Vec::new(),
+                claim_output_path: None,
+                discovery_entry_limit: None,
+                targets: vec![target("source-0", ID)],
+            }))
+            .expect("read unpriced source");
+        assert_eq!(
+            response.targets["source-0"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(response.lifetime.len(), 1);
+        let entry = &response.lifetime[0];
+        assert_eq!(entry.total, Some(15));
+        assert_eq!(entry.cost, 0.0);
+        assert!(
+            !entry.price_coverage_complete,
+            "unpriced tokens must not look like a known zero cost"
+        );
+        let _ = env;
     }
 
     fn target(key: &str, transcript_id: &str) -> Target {

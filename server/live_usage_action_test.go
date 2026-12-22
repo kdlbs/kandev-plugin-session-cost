@@ -39,6 +39,8 @@ func TestSessionUsageActionLiveWithoutHistory(t *testing.T) {
 				var sourceRequest sourceReaderRequest
 				require.NoError(t, json.Unmarshal(body, &sourceRequest))
 				require.False(t, sourceRequest.MetadataOnly)
+				require.Equal(t, estimateDiscoveryEntryLimit, sourceRequest.DiscoveryEntryLimit,
+					"history-off estimates bound directory discovery explicitly")
 				require.Len(t, sourceRequest.Targets, 1, "history-off reads one authorized transcript")
 				require.Equal(t, transcript, sourceRequest.Targets[0].TranscriptID)
 				cost := runs.Add(1)
@@ -108,6 +110,88 @@ func TestSessionUsageActionLiveWithoutHistory(t *testing.T) {
 			p.toolbar.mu.Unlock()
 		})
 	}
+}
+
+func liveRequest(transcript string, refresh bool) *pluginsdk.PluginActionRequest {
+	body := []byte(nil)
+	if refresh {
+		body = []byte(`{"refresh":true}`)
+	}
+	return &pluginsdk.PluginActionRequest{
+		ActionKey: actionKeySessionUsage,
+		Context: pluginsdk.VerifiedActionContext{
+			ActorID: "viewer", WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1",
+			LiveUsageSource: &pluginsdk.LiveUsageSource{Status: pluginsdk.LiveUsageSourceEligible, TranscriptID: transcript},
+		},
+		Body: body,
+	}
+}
+
+func TestLiveWithoutHistoryConfiguredCommandUsesScopedReader(t *testing.T) {
+	f := newUsageEstimateFixture(t, nil, nil)
+	f.host.config[configKeyCommand] = "/usr/local/bin/tokscale"
+	response, err := f.p.HandleAction(t.Context(), liveRequest(estimateTranscript, false))
+	require.NoError(t, err)
+	require.Equal(t, 200, response.Status)
+	decoded := decode(t, response.Body)
+	require.True(t, decoded.LiveEstimate)
+	require.True(t, decoded.Found)
+	require.Equal(t, int32(1), f.readerCalls.Load(), "configured command keeps the scoped reader")
+	require.Zero(t, f.tokscaleRuns.Load(), "configured command is not run as a broad report")
+}
+
+func TestLiveWithoutHistoryNonCodexFallsBackToLiveCommand(t *testing.T) {
+	const claudeTranscript = "claude-session-00000000-1111-7000-8000-000000000001"
+	f := newUsageEstimateFixture(t, nil, func(_ context.Context, request sourceReaderRequest, _ int) (combinedSourceReport, error) {
+		return combinedSourceReport{
+			Lifetime: []sessionModelEntry{}, Daily: []sessionModelEntry{},
+			Targets: map[string]sourceTargetResult{request.Targets[0].Key: {Status: sourceTargetMissing}},
+		}, nil
+	})
+	f.host.config[configKeyCommand] = "/usr/local/bin/tokscale"
+	f.p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		f.tokscaleRuns.Add(1)
+		return []byte(`{"entries":[{"sessionId":"` + claudeTranscript + `","model":"claude-opus-4-8","input":50,"output":20,"cacheRead":0,"cacheWrite":0,"reasoning":0,"messageCount":1,"cost":0.25}]}`), nil
+	}
+	request := liveRequest(claudeTranscript, false)
+	response, err := f.p.HandleAction(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, 200, response.Status)
+	decoded := decode(t, response.Body)
+	if !decoded.Found {
+		waitForReport(t, f.p)
+		response, err = f.p.HandleAction(t.Context(), request)
+		require.NoError(t, err)
+		decoded = decode(t, response.Body)
+	}
+	require.True(t, decoded.Found)
+	require.True(t, decoded.LiveEstimate)
+	require.False(t, decoded.Saved)
+	require.Equal(t, int64(50), decoded.Input)
+	require.InDelta(t, 0.25, decoded.Cost, 1e-12)
+	require.Equal(t, int32(1), f.readerCalls.Load(), "scoped reader is attempted first")
+	require.Positive(t, f.tokscaleRuns.Load(), "existing live-only CLI path supports non-Codex transcripts")
+}
+
+func TestLiveWithoutHistoryUnsupportedSourceFailsWithGuidance(t *testing.T) {
+	f := newUsageEstimateFixture(t, nil, func(_ context.Context, request sourceReaderRequest, _ int) (combinedSourceReport, error) {
+		return combinedSourceReport{
+			Lifetime: []sessionModelEntry{},
+			Daily:    []sessionModelEntry{},
+			Targets:  map[string]sourceTargetResult{request.Targets[0].Key: {Status: sourceTargetUnsupported}},
+		}, nil
+	})
+	response, err := f.p.HandleAction(t.Context(), liveRequest(estimateTranscript, false))
+	require.NoError(t, err)
+	require.Equal(t, 200, response.Status)
+	decoded := decode(t, response.Body)
+	require.Equal(t, reportStateFailed, decoded.ReportState)
+	require.Equal(t, "source_unsupported", decoded.Compatibility)
+	require.False(t, decoded.Found)
+	require.False(t, decoded.CostKnown)
+	require.Zero(t, decoded.Total)
+	require.Equal(t, int32(1), f.readerCalls.Load())
+	require.Zero(t, f.tokscaleRuns.Load(), "unsupported or ambiguous sources never broaden to CLI")
 }
 
 func TestLiveMembershipCheckPreservesRetainedCheckpoint(t *testing.T) {

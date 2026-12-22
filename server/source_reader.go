@@ -20,6 +20,7 @@ import (
 
 const (
 	sourceReaderBatchSize           = 128
+	estimateDiscoveryEntryLimit     = 200_000
 	importSourceReaderBatchSize     = 8
 	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
 	sourceOwnershipClaimVersion     = 1
@@ -304,8 +305,9 @@ type sourceOwnershipStreamResult struct {
 }
 
 type sourceReaderRequest struct {
-	MetadataOnly bool                 `json:"metadataOnly,omitempty"`
-	Targets      []sourceReaderTarget `json:"targets"`
+	MetadataOnly        bool                 `json:"metadataOnly,omitempty"`
+	DiscoveryEntryLimit int                  `json:"discoveryEntryLimit,omitempty"`
+	Targets             []sourceReaderTarget `json:"targets"`
 }
 
 type sourceReaderTarget struct {
@@ -387,6 +389,22 @@ func runCombinedSourceReaderWithBatchSize(
 	metadataOnly bool,
 	batchSize int,
 ) (combinedSourceReport, error) {
+	return runCombinedSourceReaderWithOptions(ctx, configuredCommand, run, targets, readerBinary, metadataOnly, batchSize, 0)
+}
+
+// runCombinedSourceReaderWithOptions optionally caps directory discovery for
+// interactive toolbar estimates. Retained import and ownership reads keep the
+// default unbounded traversal so large histories are not silently truncated.
+func runCombinedSourceReaderWithOptions(
+	ctx context.Context,
+	configuredCommand string,
+	run runner,
+	targets []pluginsdk.UsageCollectionTargetV1,
+	readerBinary []byte,
+	metadataOnly bool,
+	batchSize int,
+	discoveryEntryLimit int,
+) (combinedSourceReport, error) {
 	if len(targets) == 0 {
 		return combinedSourceReport{Targets: map[string]sourceTargetResult{}}, nil
 	}
@@ -425,7 +443,11 @@ func runCombinedSourceReaderWithBatchSize(
 		Targets:  make(map[string]sourceTargetResult),
 	}
 	for index, batch := range batches {
-		request := sourceReaderRequest{MetadataOnly: metadataOnly, Targets: batch}
+		request := sourceReaderRequest{
+			MetadataOnly:        metadataOnly,
+			DiscoveryEntryLimit: discoveryEntryLimit,
+			Targets:             batch,
+		}
 		encodedRequest, err := json.Marshal(request)
 		if err != nil {
 			return combinedSourceReport{}, fmt.Errorf("encoding source-reader request: %w", err)
