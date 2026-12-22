@@ -210,7 +210,11 @@ function appendCodexUsage(rolloutPath, at, inputTokens, outputTokens) {
   );
 }
 
-async function readSessionUsageAction(apiClient, taskId, sessionId, refresh = false) {
+async function readSessionUsageAction(apiClient, backend, taskId, sessionId, transcriptId, refresh = false) {
+  // The mock agent can still emit startup session metadata after the first
+  // transcript id appears. Reapply the synthetic binding right before each
+  // action so the fixture cannot race the Host's live-source read.
+  await setTaskSessionTranscript(backend, taskId, sessionId, transcriptId);
   const response = await apiClient.rawRequest("POST", "/api/plugins/kandev-session-cost/actions/session-usage", {
     taskId,
     sessionId,
@@ -296,10 +300,11 @@ export async function runSessionCostHostSmoke({
         );
         await getACPTranscriptId(apiClient, quickChat.session_id, expect);
         await getACPTranscriptId(apiClient, secondQuickChat.session_id, expect);
+        // Allow the initial session status/metadata events to settle before
+        // substituting synthetic transcripts for the scoped source reads.
+        await new Promise((resolve) => setTimeout(resolve, 250));
         const primaryTranscriptId = "11111111-1111-4111-8111-111111111111";
         const secondTranscriptId = "22222222-2222-4222-8222-222222222222";
-        await setTaskSessionTranscript(backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId);
-        await setTaskSessionTranscript(backend, secondQuickChat.task_id, secondQuickChat.session_id, secondTranscriptId);
         const primaryRollout = codexFixture.writeRollout(primaryTranscriptId, {
           usage: [{ at: "2026-03-12T10:00:00Z", inputTokens: 1000, outputTokens: 500 }],
         });
@@ -307,7 +312,7 @@ export async function runSessionCostHostSmoke({
           usage: [{ at: "2026-03-12T10:00:00Z", inputTokens: 2000, outputTokens: 1000 }],
         });
 
-        const firstRead = await readSessionUsageAction(apiClient, quickChat.task_id, quickChat.session_id);
+        const firstRead = await readSessionUsageAction(apiClient, backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId);
         expect(firstRead).toMatchObject({
           found: true,
           saved: false,
@@ -322,18 +327,18 @@ export async function runSessionCostHostSmoke({
         expect(firstRead.models[0].model).toBe("gpt-4o-mini");
         expect(fs.existsSync(fixture.marker("run-count")), "configured broad command must not run").toBe(false);
 
-        const cachedRead = await readSessionUsageAction(apiClient, quickChat.task_id, quickChat.session_id);
+        const cachedRead = await readSessionUsageAction(apiClient, backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId);
         expect(cachedRead.generated_at).toBe(firstRead.generated_at);
         expect(cachedRead.cost).toBeCloseTo(0.02, 5);
 
         appendCodexUsage(primaryRollout, "2026-03-12T10:00:10Z", 500, 250);
-        const refreshed = await readSessionUsageAction(apiClient, quickChat.task_id, quickChat.session_id, true);
+        const refreshed = await readSessionUsageAction(apiClient, backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId, true);
         expect(refreshed.input).toBe(1500);
         expect(refreshed.output).toBe(750);
         expect(refreshed.cost).toBeCloseTo(0.03, 5);
         expect(fs.existsSync(fixture.marker("run-count")), "refresh must remain on the scoped reader").toBe(false);
 
-        const secondRead = await readSessionUsageAction(apiClient, secondQuickChat.task_id, secondQuickChat.session_id);
+        const secondRead = await readSessionUsageAction(apiClient, backend, secondQuickChat.task_id, secondQuickChat.session_id, secondTranscriptId);
         expect(secondRead).toMatchObject({
           found: true,
           saved: false,
