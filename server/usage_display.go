@@ -215,6 +215,13 @@ func sourceDisplay(response *sessionCostResponse) {
 		response.include(known, true)
 		response.Models[i].include(known, true)
 		response.Models[i].CostKnown = &known
+		if !known && entry.pricedAmount != nil && *entry.pricedAmount <= maxBrowserInteger {
+			subtotal := big.NewInt(*entry.pricedAmount)
+			costTotal.Add(costTotal, subtotal)
+			response.include(true, true)
+			response.Models[i].include(true, true)
+			response.Models[i].subtotal(subtotal)
+		}
 	}
 	response.subtotal(costTotal)
 	response.applyTokenDisplay(sumDisplayTokens(rows))

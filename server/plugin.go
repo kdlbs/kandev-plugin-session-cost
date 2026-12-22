@@ -744,6 +744,8 @@ type sessionModelEntry struct {
 	// CLI output omits it, so nil keeps the established presence-based rule.
 	PriceCoverageComplete *bool `json:"priceCoverageComplete,omitempty"`
 	costValue             *int64
+	PricedUSD             *float64 `json:"pricedUsd,omitempty"`
+	pricedAmount          *int64
 	Cost                  float64 `json:"cost"`
 
 	presenceRecorded    bool
@@ -786,6 +788,13 @@ func (e *sessionModelEntry) UnmarshalJSON(data []byte) error {
 		e.costValue, err = parseUSDAmount(string(fields["cost"]))
 		if err != nil {
 			return fmt.Errorf("parsing tokscale cost: %w", err)
+		}
+	}
+	if hasJSONValue(fields, "pricedUsd") {
+		var err error
+		e.pricedAmount, err = parseUSDAmount(string(fields["pricedUsd"]))
+		if err != nil {
+			return fmt.Errorf("parsing priced usage subtotal: %w", err)
 		}
 	}
 	for _, v := range []int64{e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Reasoning, e.MessageCount} {

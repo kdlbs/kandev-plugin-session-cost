@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"testing"
+	"time"
+
 	"github.com/kdlbs/kandev/pluginsdk"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestPartialSessionCost(t *testing.T) {
@@ -28,4 +31,14 @@ func TestPartialSessionCost(t *testing.T) {
 	require.Equal(t, 136.289, r.Cost)
 	require.Equal(t, 44.7259, r.Models[3].Cost)
 	require.Equal(t, 1, r.Models[3].Unpriced)
+}
+
+func TestScopedPartialCostWithinModel(t *testing.T) {
+	var row sessionModelEntry
+	require.NoError(t, json.Unmarshal([]byte(`{"sessionId":"transcript","model":"same-model","input":15,"cost":0,"priceCoverageComplete":false,"pricedUsd":0.25}`), &row))
+	response := responseForEntries("session", "transcript", []sessionModelEntry{row}, 1, 10, time.Now())
+	require.False(t, response.CostKnown)
+	require.Equal(t, int64(15), response.Input)
+	require.Equal(t, 0.25, *response.Subtotal)
+	require.Equal(t, 0.25, *response.Models[0].Subtotal)
 }

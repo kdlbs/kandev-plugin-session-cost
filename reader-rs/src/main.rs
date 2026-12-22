@@ -126,6 +126,8 @@ struct Entry {
     date: Option<String>,
     cost: f64,
     price_coverage_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priced_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -216,6 +218,7 @@ struct Aggregate {
     first_client: String,
     cost: f64,
     price_incomplete: bool,
+    has_priced_usage: bool,
     token_overflowed: bool,
 }
 
@@ -1346,11 +1349,11 @@ fn add_message(
         entry.first_client = message.client.to_string();
     }
     entry.provider_ids.insert(message.provider_id.to_string());
-    if !price_coverage_complete {
-        entry.price_incomplete = true;
-    }
-    if message.cost.is_finite() && message.cost >= 0.0 {
+    if price_coverage_complete && message.cost.is_finite() && message.cost >= 0.0 {
+        entry.has_priced_usage = true;
         entry.cost += message.cost;
+    } else {
+        entry.price_incomplete = true;
     }
 }
 
@@ -1412,6 +1415,8 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
                     value.cost
                 },
                 price_coverage_complete: !value.price_incomplete,
+                priced_usd: (value.price_incomplete && value.has_priced_usage)
+                    .then_some(value.cost),
             }
         })
         .collect();

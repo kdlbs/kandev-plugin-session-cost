@@ -175,7 +175,10 @@ fn opencode(path: &Path, id: &str) -> Result<Vec<Entry>, Error> {
             *field = field.checked_add(value).ok_or("overflow")?;
         }
         match row.get::<_, Option<f64>>(7)? {
-            Some(v) if v.is_finite() && v >= 0.0 => group.cost += v,
+            Some(v) if v.is_finite() && v >= 0.0 => {
+                group.has_priced_usage = true;
+                group.cost += v;
+            }
             _ => group.price_incomplete = true,
         }
     }
@@ -228,6 +231,11 @@ mod tests {
         let rows = opencode(&path, "ses_ok").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].cost, 0.25);
+        db.execute_batch(r#"INSERT INTO message VALUES ('ses_ok','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":5,"output":2}}');"#).unwrap();
+        let mixed = opencode(&path, "ses_ok").unwrap();
+        assert_eq!(mixed[0].input, 15);
+        assert!(!mixed[0].price_coverage_complete);
+        assert_eq!(mixed[0].priced_usd, Some(0.25));
         assert!(opencode(&path, "ses_other").unwrap().is_empty());
         assert!(opencode(&path, "../").is_err());
         drop(db);

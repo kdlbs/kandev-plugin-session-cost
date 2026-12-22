@@ -149,6 +149,9 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("host unavailable")
 	}
+	if provider != "codex" && hasSaved && saved.Found {
+		return saved, nil
+	}
 	response := responseForEntries(sessionID, acpID, nil, warn, high, p.now())
 	response.ReportState = reportStateReady
 	if acpID == "" {
