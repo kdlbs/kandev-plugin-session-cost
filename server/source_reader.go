@@ -565,14 +565,17 @@ const (
 	// vibeLiveUnsupported means a store exists but its format is unknown; the
 	// design fails closed as explicitly unavailable rather than guessing.
 	vibeLiveUnsupported vibeLiveStatus = "unsupported"
+	// vibeLiveReadFailed means a store exists but its records are incomplete
+	// (rotated journal, unreadable records); it fails closed as explicitly
+	// unavailable instead of falling back to a CLI that cannot read it.
+	vibeLiveReadFailed vibeLiveStatus = "read_failed"
 )
 
 // probeVibeSession asks the embedded reader about one ACP session id. The
-// identity checkpoint proved the ACP session id identical to the Vibe
-// unified-store UUID, so the store directory is root/<transcriptID> and the
-// reader's entries key on the same UUID — sessionMatches attributes them
-// unchanged. Sessions without a store never spawn the reader process, so
-// non-Vibe targets keep their existing CLI behavior and cost nothing extra.
+// store directory is root/<transcriptID> and the reader's entries key on the
+// same id, so sessionMatches attributes them unchanged. Sessions without a
+// store never spawn the reader process, so non-Vibe targets keep their
+// existing CLI behavior and cost nothing extra.
 func probeVibeSession(ctx context.Context, run runner, readerBinary []byte, transcriptID string) ([]sessionModelEntry, vibeLiveStatus, error) {
 	if _, err := uuid.Parse(transcriptID); err != nil {
 		return nil, vibeLiveNotASession, nil
@@ -631,6 +634,8 @@ func probeVibeSession(ctx context.Context, run runner, readerBinary []byte, tran
 		return report.Lifetime, vibeLiveReady, nil
 	case result.Status == sourceTargetUnsupported:
 		return nil, vibeLiveUnsupported, nil
+	case result.Status == sourceTargetReadFailed:
+		return nil, vibeLiveReadFailed, nil
 	default:
 		return nil, vibeLiveNotASession, nil
 	}

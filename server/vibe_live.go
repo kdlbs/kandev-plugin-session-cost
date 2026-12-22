@@ -35,6 +35,11 @@ func (p *plugin) readVibeEstimate(ctx context.Context, transcript string) ([]ses
 		return entries, tokscale, p.now(), "", true
 	case vibeLiveUnsupported:
 		return nil, tokscale, time.Time{}, estimateReasonVibeUnsupported, true
+	case vibeLiveReadFailed:
+		// Records are incomplete (rotated journal, unreadable records): fail
+		// closed as explicitly unavailable with incomplete coverage, distinct
+		// from an unknown store format.
+		return nil, tokscale, time.Time{}, estimateReasonVibeIncomplete, true
 	}
 	return nil, InstallStatus{}, time.Time{}, "", false
 }

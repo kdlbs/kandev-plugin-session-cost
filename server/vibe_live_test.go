@@ -318,3 +318,20 @@ func TestResponsiveSessionUsage_VibeShortcutIsLiveOnly(t *testing.T) {
 		require.Equal(t, 1, recorded, "the ownership refresh target must be recorded so the reading is retained")
 	})
 }
+
+const sampleVibeReaderReadFailedJSON = `{"lifetime":[],"daily":[],"targets":{"live":{"status":"read_failed"}}}`
+
+// A store that exists but whose records are incomplete (rotated journal)
+// must fail closed as explicitly unavailable, never silently fall back to a
+// scoped read that cannot see the store.
+func TestSessionUsageAction_VibeReadFailedStoreIsExplicitlyUnavailable(t *testing.T) {
+	setupVibeStore(t, vibeSessionUUID)
+	p := newVibeActionPlugin(t, vibeSessionUUID, nil,
+		vibeRunner([]byte(sampleVibeReaderReadFailedJSON), nil, nil, nil, nil))
+
+	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
+	require.False(t, d.Found)
+	require.Equal(t, reportStateFailed, d.ReportState)
+	require.Equal(t, reportErrorUnavailable, d.ReportError)
+	require.Equal(t, "incomplete", d.Coverage)
+}

@@ -14,8 +14,6 @@ use tokscale_core::sessions::{CostSource, UnifiedMessage};
 use tokscale_core::{BucketTimezone, ClientId, ScannerSettings, TokenBreakdown};
 use walkdir::WalkDir;
 
-// Task 01 delivers the parser and its fixtures; task 02 wires it into the
-// live dispatch.
 mod vibe;
 
 const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
@@ -3235,7 +3233,6 @@ mod tests {
         }
     }
 
-    // --- RED: task 02 live dispatch (vibeStore targets) -------------------------
 
     /// Builds an isolated environment with a Vibe home and custom pricing for
     /// "mistral-5-0-flash": input $2/M, output $10/M, cache read $0.5/M,
@@ -3699,7 +3696,6 @@ mod tests {
         );
     }
 
-    // --- RED: task 03 retained claims (vibeStore under claim streams) ----------
 
     fn vibe_claim_request(id: &str, namespace_key: &[u8], spool_path: &Path, rank: Option<u64>, handle: Option<Vec<u8>>) -> Request {
         let mut target = serde_json::json!({

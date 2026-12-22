@@ -508,7 +508,6 @@ mod tests {
         records.join("\n") + "\n"
     }
 
-    // --- RED: mirrored-action dedup --------------------------------------------
 
     #[test]
     fn mirrored_action_records_count_once() {
@@ -556,7 +555,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- RED: token normalization ------------------------------------------------
 
     #[test]
     fn normalization_keeps_subsets_counted_once() {
@@ -628,7 +626,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- RED: version gate --------------------------------------------------------
 
     #[test]
     fn unknown_store_version_fails_closed() {
@@ -656,7 +653,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- RED: identity join ----------------------------------------------------
 
     #[test]
     fn mismatched_session_id_fails_closed() {
@@ -697,7 +693,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- RED: model attribution ----------------------------------------------------
 
     fn meta_with_model(model: &str) -> String {
         json!({
