@@ -19,7 +19,7 @@ on:
           - minor
           - major
       dry_run:
-        description: "Calculate the release version without committing, tagging, or publishing"
+        description: "Check the published SDK and calculate the version without publishing"
         required: true
         type: boolean
         default: false
@@ -31,8 +31,35 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  GOWORK: "off"
+
 jobs:
+  stable-sdk:
+    name: Verify published SDK and host compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Check release prerequisites before building native readers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+          fi
+          python3 scripts/stable-sdk.py verify
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          make sdk-check vet
+
   source-reader:
+    needs: stable-sdk
     name: Build source reader (${{ matrix.platform }})
     defaults:
       run:
@@ -63,7 +90,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           path: plugin
-          ref: ${{ github.event_name == 'push' && github.ref || 'main' }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
@@ -92,8 +119,8 @@ jobs:
 
   prepare:
     name: Validate and prepare release candidate
-    needs: source-reader
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && (inputs.dry_run || needs.source-reader.result == 'success') }}
+    needs: [stable-sdk, source-reader]
+    if: ${{ always() && needs.stable-sdk.result == 'success' && github.event_name == 'workflow_dispatch' && (inputs.dry_run || needs.source-reader.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -114,7 +141,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           path: plugin
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Download native source readers
@@ -334,6 +361,12 @@ jobs:
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
           node-version: 24
+
+      - name: Verify committed SDK and host pins
+        working-directory: plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable-sdk.py verify
 
       - name: Run release checks and verify package identity
         working-directory: plugin

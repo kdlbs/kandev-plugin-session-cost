@@ -478,32 +478,18 @@ The stable v0.10.0 package declares v0.109.0 as its minimum Host.
 
 ## CI and releases
 
-### Preview for developers running Kandev main
-
-Use a development build containing [the ownership API](https://github.com/kdlbs/kandev/commit/646780c2ebfc1aee72c57e29e9b9678f1246d198).
-Open the GitHub prerelease and paste the archive link into **Settings → Plugins → Install → URL**.
-Older source builds can skip version checks and lack required methods.
-The preview minimum excludes Stable 0.109.0. It does not certify future releases.
-No SDK or local file server is needed to install the package.
-
-For local builds, sign in with GitHub CLI and run `make preview-check`.
-The SDK comes from the merged commit in `.kandev-preview-ref`. Set
-`KANDEV_PREVIEW_ROOT` to an existing clean checkout at that exact commit to reuse it.
-Keep packaging tooling in a sibling `kandev-pack` checkout at `.kandev-pack-ref`.
-Run `make preview-package-host` for the local platform.
-
-Maintainers run **Build** on plugin main with a version such as `0.11.0-preview.1`.
-Use a fresh sequence number for each publication. The workflow verifies all five platforms,
-uploads the archive and checksum to a draft, then publishes a prerelease.
-Check the public download with `sh scripts/verify-preview-download.sh v0.11.0-preview.1`.
-If publication stops, inspect the draft and its assets before retrying.
-When Kandev Stable advances, review the preview minimum and release guard together.
-
 ### Stable
 
-The published SDK pin in `go.mod` does not yet include ownership support.
-Stable builds remain blocked until the published SDK, checker and Host minimum are updated.
-Stable uses `make sdk-check` and the packaging checkout at `.kandev-pack-ref`.
+Session Cost 0.11.0 requires Kandev 0.110.0 or later. Use the published
+Go SDK v0.10.0 and the packaging revision in `.kandev-pack-ref`.
+The previous 0.11.0 preview was for development builds. Its publication
+guard blocks further previews until the next preview cycle is reviewed.
+
+Run `python3 scripts/stable-sdk.py verify` with GitHub CLI authenticated
+to check the SDK, host and packaging pins. The release workflow checks
+these before building native readers. It never rewrites dependency pins.
+For a future SDK upgrade, update the exact module and checker versions,
+the manifest minimum and the packaging commit together in a PR.
 
 For a version already recorded in the manifest and Makefile, push its matching
 tag on the merged commit to publish it. For a new version, run the release
