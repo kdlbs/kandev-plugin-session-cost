@@ -209,7 +209,12 @@ func TestUsageHistoryCanonicalCursorRPCPreparingRefreshDoesNotStartTokscale(t *t
 		return canonicalFixture(999), &pluginsdk.PageInfo{ProjectionStatus: "preparing", ProjectionPending: true}, nil
 	})
 	var calls atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) { calls.Add(1); return nil, nil }
+	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls.Add(1)
+		require.Len(t, args, 1, "preparing may only start one bounded scoped reader")
+		require.NotContains(t, args, "models")
+		return []byte(`{"lifetime":[],"daily":[],"targets":{"session-1":{"status":"missing"}}}`), nil
+	}
 	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)
 	require.Len(t, requests(), 1)
@@ -217,7 +222,7 @@ func TestUsageHistoryCanonicalCursorRPCPreparingRefreshDoesNotStartTokscale(t *t
 	active := p.toolbar.active
 	p.toolbar.mu.Unlock()
 	require.False(t, active, "preparing reads must not schedule asynchronous source work")
-	require.Zero(t, calls.Load())
+	require.Equal(t, int32(1), calls.Load(), "only the bounded target-scoped reader may run")
 	require.True(t, response.CanonicalPending)
 	require.False(t, response.Found)
 }

@@ -205,10 +205,9 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-For a supported local Codex transcript, it uses that transcript only for the composer estimate and refresh through one bounded embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report.
+For a local Codex transcript, it uses that transcript only for the composer estimate and refresh through one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
 The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
-If no Codex transcript matches (for example another agent client), the action keeps the existing live-only Tokscale command path and its command setup guidance.
-The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
+Missing, non-Codex, or unsupported transcripts return specific safe availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.
 It matches the task, session, and any saved subject binding.
 If neither the live source context nor the retained interface and point-query acknowledgement is available, the action returns compatibility guidance.
@@ -275,8 +274,8 @@ Projection status, generation, and pending metadata control saved usage and poll
 While canonical preparation is genuinely pending without any saved amount, the toolbar can show an explicitly marked live estimate.
 Only an explicit, consistent Host preparing projection permits that estimate; mixed, unknown, invalid, or superseded publications fail instead.
 It resolves the exact current target for the verified session and workspace, then reuses a matching in-memory result or runs one bounded embedded-reader request for that single transcript within the action deadline.
-It never starts a global toolbar load, broad CLI fallback, ownership refresh, import, submission, or history scan for an estimate.
-The response keeps `saved=false`, `canonical_pending=true` and adds `live_estimate=true`; unsupported, ineligible, missing, or ambiguous inputs return a specific reason instead of an invented zero.
+It never starts a global toolbar load, broad CLI fallback, ownership refresh, import, submission, or history scan for an estimate, including when a transcript is missing or unsupported.
+The response keeps `saved=false`, `canonical_pending=true` and adds `live_estimate=true`; unsupported, ineligible, missing, or ambiguous inputs return specific safe guidance instead of an invented zero.
 Unpriced source rows retain their tokens with `cost_known=false`; mixed priced and unpriced rows keep each known model amount while the session total remains unavailable instead of showing a fake zero.
 Preparation success entries expire after 30 seconds and the cache is bounded to 32 entries; poll loops reuse the cached observation without another read, while explicit refresh reads once.
 Reused snapshots keep their actual observation time instead of minting a new one on every poll.

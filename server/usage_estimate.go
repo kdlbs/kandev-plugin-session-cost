@@ -417,6 +417,40 @@ func (p *plugin) finishUsageEstimate(
 	}
 	return &response, nil
 }
+
+// scopedSourceFailureResponse returns safe guidance for a target-scoped read
+// that has no matching result. It never triggers an unscoped CLI report.
+func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, high float64, now time.Time) *sessionCostResponse {
+	response := responseForEntries(sessionID, transcript, nil, warn, high, now)
+	response.ReportState = reportStateFailed
+	response.CostKnown = false
+	response.LiveEstimate = false
+	switch reason {
+	case estimateReasonNoTranscript:
+		response.ReportError = "source_missing"
+		response.Compatibility = "source_missing"
+		response.Error = "no readable local Codex transcript was found for this session"
+	case estimateReasonSourceUnavailable:
+		response.ReportError = "source_unsupported"
+		response.Compatibility = "source_unsupported"
+		response.Error = "this transcript is not supported for live estimates"
+	case estimateReasonEstimateFailed:
+		response.ReportError = "source_read_failed"
+		response.Compatibility = "source_read_failed"
+		response.Error = "the local transcript could not be read safely"
+	case estimateReasonPreparing:
+		response.ReportError = reportErrorTimeout
+		response.Error = "live usage read timed out"
+	case estimateReasonCanceled:
+		response.ReportError = reportErrorFailed
+		response.Error = "live usage read was canceled"
+	default:
+		response.ReportError = reportErrorFailed
+		response.Error = "live usage source is unavailable"
+	}
+	return &response
+}
+
 func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool) ([]sessionModelEntry, InstallStatus, time.Time, string) {
 	if target.ExternalSessionID == nil || *target.ExternalSessionID != transcript {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonScopeChanged
@@ -455,10 +489,10 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		estimateDiscoveryEntryLimit,
 	)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, InstallStatus{}, time.Time{}, estimateReasonCanceled
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, InstallStatus{}, time.Time{}, estimateReasonPreparing
 		}
 		return nil, InstallStatus{}, time.Time{}, estimateReasonEstimateFailed

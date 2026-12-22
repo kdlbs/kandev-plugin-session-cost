@@ -1375,18 +1375,32 @@ test("authorization denial clears earlier saved amounts and stops polling", asyn
 });
 
 
-test("unsupported live estimate source explains the compatibility limit", async () => {
-  const view = createActionHarness({ action: true, locale: "en" });
-  view.trigger().props.onClick();
-  view.requests[0].resolve(costResponse({
+test("missing and unsupported live sources explain safe compatibility guidance", async () => {
+  const cases = [
+    ["source_missing", /No readable local Codex transcript was found for this session/],
+    ["source_unsupported", /This transcript is not supported for live estimates/],
+    ["source_read_failed", /The local transcript could not be read safely/],
+  ];
+  for (const [compatibility, expected] of cases) {
+    const view = createActionHarness({ action: true, locale: "en" });
+    view.trigger().props.onClick();
+    view.requests[0].resolve(costResponse({
+      found: false, saved: false, cost_known: false, cost: 0, report_state: "failed",
+      report_error: compatibility, compatibility, models: [],
+    }));
+    await flushPromises();
+    assert.match(view.text(), expected, compatibility);
+    assert.doesNotMatch(view.text(), /\$0\.00|Couldn't update cost|Calculating/);
+    assert.equal(view.tooltipContent().props["aria-label"], "Session cost");
+  }
+  const portuguese = createActionHarness({ action: true, locale: "pt-pt" });
+  portuguese.trigger().props.onClick();
+  portuguese.requests[0].resolve(costResponse({
     found: false, saved: false, cost_known: false, cost: 0, report_state: "failed",
-    report_error: "source_unsupported", compatibility: "source_unsupported", models: [],
+    report_error: "source_missing", compatibility: "source_missing", models: [],
   }));
   await flushPromises();
-  assert.match(view.text(), /Live estimates are unavailable for this source/);
-  assert.match(view.text(), /Only local Codex transcripts are supported while Usage history is off/);
-  assert.doesNotMatch(view.text(), /\$0\.00|Couldn't update cost/);
-  assert.equal(view.tooltipContent().props["aria-label"], "Session cost");
+  assert.match(portuguese.text(), /Não foi encontrada uma transcrição local do Codex legível/);
 });
 
 test("unsupported source context shows canonical amounts with explicit scope guidance", async () => {

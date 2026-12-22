@@ -183,45 +183,73 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		pending.Tokscale.Installed = true
 		return pending, nil
 	}
-	if err := p.preflightSource(ctx, workspaceID, taskID, sessionID, acpID); err != nil {
-		return p.unavailableSource(saved, sessionID, warn, high, err), nil
+	target, targetErr := p.currentSourceTarget(ctx, workspaceID, taskID, sessionID, acpID)
+	if targetErr != nil {
+		return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
 	}
-	view := p.toolbar.Request(cmd, refresh)
-	if view.snapshot != nil {
-		response = responseForEntries(sessionID, acpID, view.snapshot.entries, warn, high, view.snapshot.generatedAt)
-		response.Tokscale = view.snapshot.tokscale
-		if err := p.checkTokscaleSnapshot(ctx, &response); err != nil {
-			return p.unavailableSource(saved, sessionID, warn, high, err), nil
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, acpID, refresh)
+	if ctx.Err() == nil {
+		revalidated, revalidateErr := p.currentSourceTarget(ctx, workspaceID, taskID, sessionID, acpID)
+		if revalidateErr != nil {
+			return p.unavailableSource(saved, sessionID, warn, high, revalidateErr), nil
+		}
+		if revalidated.SubjectBinding != target.SubjectBinding {
+			return p.unavailableSource(saved, sessionID, warn, high, errUsageScopeChanged), nil
+		}
+	}
+	if reason == "" && ctx.Err() != nil {
+		if ctx.Err() == context.Canceled {
+			reason = estimateReasonCanceled
+		} else {
+			reason = estimateReasonPreparing
+		}
+	}
+	if reason != "" {
+		response = *scopedSourceFailureResponse(sessionID, acpID, reason, warn, high, p.now())
+	} else {
+		if generatedAt.IsZero() {
+			generatedAt = p.now()
+		}
+		response = responseForEntries(sessionID, acpID, entries, warn, high, generatedAt)
+		response.ReportState = reportStateReady
+		response.ReportError = ""
+		if tokscale.Command != "" || tokscale.Source != "" || tokscale.Installed {
+			response.Tokscale = tokscale
+		}
+		if response.Found {
+			if err := p.checkTokscaleSnapshot(ctx, &response); err != nil {
+				return p.unavailableSource(saved, sessionID, warn, high, err), nil
+			}
 		}
 	}
 	if !response.Found && hasSaved {
-		response = *saved
+		retained := *saved
+		retained.Stale = response.ReportState == reportStateFailed || retained.Stale
+		if response.ReportState == reportStateFailed {
+			retained.ReportState = reportStateFailed
+			retained.ReportError = response.ReportError
+			retained.Compatibility = response.Compatibility
+			retained.Error = response.Error
+		}
+		response = retained
 	}
 	if cfg[configKeyCollect] == true {
-		if hasSaved && (!response.Found || response.Saved) {
-			response = *saved
+		if hasSaved {
+			if response.ReportState != reportStateFailed {
+				response = *saved
+			}
 		} else if response.Found {
 			response.Compatibility = "upgrade_required"
 			response.ReportState = reportStateFailed
 			response.ReportError = reportErrorUnavailable
 			response.Error = errUsageHistoryUnsupported.Error()
-		} else {
+		} else if response.Compatibility == "" {
 			response = responseForEntries(sessionID, acpID, nil, warn, high, p.now())
 			response.CostKnown = false
 		}
 	}
-	// Source readiness does not establish successful Host admission/readback.
-	// Keep a failed saved result and its error code through the action response.
-	if response.ReportState != reportStateFailed {
-		response.ReportState = view.state
-		response.ReportError = view.errCode
-	}
 	if response.CanonicalPending {
 		response.ReportState = reportStatePending
 	}
-	response.Stale = response.Stale || view.stale
-	response.Tokscale.Command = commandDisplay(cmd)
-	response.Tokscale.Source = cmd.Source
-	response.Tokscale.Installed = view.errCode != reportErrorUnavailable
 	return &response, nil
 }

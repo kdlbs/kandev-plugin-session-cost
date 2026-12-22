@@ -33,7 +33,7 @@ func (p *plugin) liveUsageAction(ctx context.Context, verified pluginsdk.Verifie
 		response.ReportState = reportStateReady
 		return sessionCostActionResponse(&response)
 	case source.Status == pluginsdk.LiveUsageSourceEligible && source.TranscriptID != "" && strings.TrimSpace(source.TranscriptID) == source.TranscriptID:
-		return sessionCostActionResponse(p.readLiveToolbarUsage(ctx, cfg, verified.WorkspaceID, verified.TaskID, verified.SessionID, source.TranscriptID, refresh, warn, high))
+		return sessionCostActionResponse(p.readLiveToolbarUsage(ctx, verified.WorkspaceID, verified.TaskID, verified.SessionID, source.TranscriptID, refresh, warn, high))
 	default:
 		p.clearUsageEstimateScope(verified.WorkspaceID, verified.TaskID, verified.SessionID)
 		response := p.canonicalReadFailure(verified.SessionID, warn, high)
@@ -43,10 +43,10 @@ func (p *plugin) liveUsageAction(ctx context.Context, verified pluginsdk.Verifie
 }
 
 // readLiveToolbarUsage serves a verified history-off transcript through one
-// bounded raw-source read for supported Codex transcripts. Sources the scoped
-// reader cannot address (such as non-Codex local transcripts) keep the existing
-// live-only CLI path; ambiguous or unsupported selected files fail closed.
-func (p *plugin) readLiveToolbarUsage(ctx context.Context, cfg map[string]any, workspaceID, taskID, session, transcript string, refresh bool, warn, high float64) *sessionCostResponse {
+// bounded, target-scoped raw-source read. It only uses a matching cached result
+// or the scoped reader, and returns safe guidance when the source is missing or
+// unsupported without starting an unscoped CLI report.
+func (p *plugin) readLiveToolbarUsage(ctx context.Context, workspaceID, taskID, session, transcript string, refresh bool, warn, high float64) *sessionCostResponse {
 	failed := func(message string) *sessionCostResponse {
 		response := responseForEntries(session, transcript, nil, warn, high, p.now())
 		response.ReportState = reportStateFailed
@@ -112,24 +112,10 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, cfg map[string]any, w
 	}
 	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
 	if reason != "" {
-		if reason == estimateReasonNoTranscript {
-			// No Codex rollout matched this verified transcript. Preserve the
-			// existing live-only operation for other local agent clients.
-			return p.readLiveFallbackUsage(ctx, cfg, session, transcript, refresh, warn, high)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			reason = estimateReasonCanceled
 		}
-		if reason == estimateReasonSourceUnavailable {
-			response := failed("live estimate is unavailable for this source")
-			response.ReportError = "source_unsupported"
-			response.Compatibility = "source_unsupported"
-			return response
-		}
-		if reason == estimateReasonCanceled || errors.Is(ctx.Err(), context.Canceled) {
-			return failed("live usage read was canceled")
-		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || reason == estimateReasonPreparing {
-			return failed("live usage read timed out")
-		}
-		return failed("live usage source is unavailable")
+		return scopedSourceFailureResponse(session, transcript, reason, warn, high, p.now())
 	}
 	if generatedAt.IsZero() {
 		generatedAt = p.now()
@@ -178,36 +164,5 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, cfg map[string]any, w
 		expiresAt:   generatedAt.Add(usageEstimateSuccessTTL),
 	}
 	p.storeUsageEstimateEntry(key, entry, epoch)
-	return &response
-}
-
-// readLiveFallbackUsage keeps the existing live-only Tokscale report path for
-// transcripts that the scoped Codex reader could not address. It preserves the
-// configured command and its existing setup and timeout guidance.
-func (p *plugin) readLiveFallbackUsage(ctx context.Context, cfg map[string]any, session, transcript string, refresh bool, warn, high float64) *sessionCostResponse {
-	command, _ := cfg[configKeyCommand].(string)
-	cmd := resolveCommand(strings.TrimSpace(command), p.lookPath)
-	view := p.toolbar.Request(cmd, refresh)
-	response := responseForEntries(session, transcript, nil, warn, high, p.now())
-	if view.snapshot != nil {
-		response = responseForEntries(session, transcript, view.snapshot.entries, warn, high, view.snapshot.generatedAt)
-		response.Tokscale = view.snapshot.tokscale
-		if err := p.checkTokscaleMembership(ctx, &response, usageCoverage{}, inspectLiveMembership); err != nil {
-			failure := p.canonicalReadFailure(session, warn, high)
-			failure.ReportError = "failed"
-			if errors.Is(err, errTokscaleMembership) {
-				failure.Compatibility = "source_membership_ambiguous"
-			}
-			return failure
-		}
-	}
-	response.ReportState, response.ReportError, response.Stale = view.state, view.errCode, view.stale
-	response.Tokscale.Command = commandDisplay(cmd)
-	response.Tokscale.Source = cmd.Source
-	response.Tokscale.Installed = view.errCode != reportErrorUnavailable
-	if response.Found {
-		response.LiveEstimate = true
-		response.Saved = false
-	}
 	return &response
 }

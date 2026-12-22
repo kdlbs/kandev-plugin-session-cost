@@ -411,20 +411,20 @@ func TestUsageHistoryProjectionReadyEmptyAllowsManualCalculationWhenDisabled(t *
 		return nil, &pluginsdk.PageInfo{ProjectionStatus: "ready", ProjectionGeneration: "g-empty"}, nil
 	}
 	var calls atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
 		calls.Add(1)
-		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","cost":1,"messageCount":9}]}`), nil
-	}
-	first, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
+		return readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{
+			SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Cost: 1, MessageCount: 9,
+		}}, []sessionModelEntry{})
+	})
+	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
-	require.Equal(t, reportStatePending, first.ReportState)
-	waitForReport(t, p)
-	ready, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
-	require.NoError(t, err)
-	require.True(t, ready.Found)
-	require.False(t, ready.Saved)
-	require.InDelta(t, 1, ready.Cost, 1e-9)
-	require.Zero(t, ready.Turns)
+	require.Equal(t, reportStateReady, response.ReportState)
+	require.True(t, response.Found)
+	require.False(t, response.Saved)
+	require.True(t, response.CostKnown)
+	require.InDelta(t, 1, response.Cost, 1e-9)
+	require.Zero(t, response.Turns)
 	require.Equal(t, int32(1), calls.Load())
 	require.Zero(t, host.usage.upserts)
 }

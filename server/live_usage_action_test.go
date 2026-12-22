@@ -140,8 +140,7 @@ func TestLiveWithoutHistoryConfiguredCommandUsesScopedReader(t *testing.T) {
 	require.Zero(t, f.tokscaleRuns.Load(), "configured command is not run as a broad report")
 }
 
-func TestLiveWithoutHistoryNonCodexFallsBackToLiveCommand(t *testing.T) {
-	const claudeTranscript = "claude-session-00000000-1111-7000-8000-000000000001"
+func TestLiveWithoutHistoryMissingSourceReturnsGuidanceWithoutCLI(t *testing.T) {
 	f := newUsageEstimateFixture(t, nil, func(_ context.Context, request sourceReaderRequest, _ int) (combinedSourceReport, error) {
 		return combinedSourceReport{
 			Lifetime: []sessionModelEntry{}, Daily: []sessionModelEntry{},
@@ -149,28 +148,19 @@ func TestLiveWithoutHistoryNonCodexFallsBackToLiveCommand(t *testing.T) {
 		}, nil
 	})
 	f.host.config[configKeyCommand] = "/usr/local/bin/tokscale"
-	f.p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		f.tokscaleRuns.Add(1)
-		return []byte(`{"entries":[{"sessionId":"` + claudeTranscript + `","model":"claude-opus-4-8","input":50,"output":20,"cacheRead":0,"cacheWrite":0,"reasoning":0,"messageCount":1,"cost":0.25}]}`), nil
-	}
-	request := liveRequest(claudeTranscript, false)
-	response, err := f.p.HandleAction(t.Context(), request)
-	require.NoError(t, err)
-	require.Equal(t, 200, response.Status)
-	decoded := decode(t, response.Body)
-	if !decoded.Found {
-		waitForReport(t, f.p)
-		response, err = f.p.HandleAction(t.Context(), request)
+	for attempt := 0; attempt < 2; attempt++ {
+		response, err := f.p.HandleAction(t.Context(), liveRequest(estimateTranscript, attempt == 1))
 		require.NoError(t, err)
-		decoded = decode(t, response.Body)
+		require.Equal(t, 200, response.Status)
+		decoded := decode(t, response.Body)
+		require.Equal(t, reportStateFailed, decoded.ReportState)
+		require.Equal(t, "source_missing", decoded.ReportError)
+		require.Equal(t, "source_missing", decoded.Compatibility)
+		require.False(t, decoded.Found)
+		require.False(t, decoded.CostKnown)
 	}
-	require.True(t, decoded.Found)
-	require.True(t, decoded.LiveEstimate)
-	require.False(t, decoded.Saved)
-	require.Equal(t, int64(50), decoded.Input)
-	require.InDelta(t, 0.25, decoded.Cost, 1e-12)
-	require.Equal(t, int32(1), f.readerCalls.Load(), "scoped reader is attempted first")
-	require.Positive(t, f.tokscaleRuns.Load(), "existing live-only CLI path supports non-Codex transcripts")
+	require.Equal(t, int32(2), f.readerCalls.Load(), "cold and refresh checks use the scoped reader")
+	require.Zero(t, f.tokscaleRuns.Load(), "missing sources never fall back to an unscoped CLI report")
 }
 
 func TestLiveWithoutHistoryUnsupportedSourceFailsWithGuidance(t *testing.T) {
@@ -181,16 +171,19 @@ func TestLiveWithoutHistoryUnsupportedSourceFailsWithGuidance(t *testing.T) {
 			Targets:  map[string]sourceTargetResult{request.Targets[0].Key: {Status: sourceTargetUnsupported}},
 		}, nil
 	})
-	response, err := f.p.HandleAction(t.Context(), liveRequest(estimateTranscript, false))
-	require.NoError(t, err)
-	require.Equal(t, 200, response.Status)
-	decoded := decode(t, response.Body)
-	require.Equal(t, reportStateFailed, decoded.ReportState)
-	require.Equal(t, "source_unsupported", decoded.Compatibility)
-	require.False(t, decoded.Found)
-	require.False(t, decoded.CostKnown)
-	require.Zero(t, decoded.Total)
-	require.Equal(t, int32(1), f.readerCalls.Load())
+	for attempt := 0; attempt < 2; attempt++ {
+		response, err := f.p.HandleAction(t.Context(), liveRequest(estimateTranscript, attempt == 1))
+		require.NoError(t, err)
+		require.Equal(t, 200, response.Status)
+		decoded := decode(t, response.Body)
+		require.Equal(t, reportStateFailed, decoded.ReportState)
+		require.Equal(t, "source_unsupported", decoded.ReportError)
+		require.Equal(t, "source_unsupported", decoded.Compatibility)
+		require.False(t, decoded.Found)
+		require.False(t, decoded.CostKnown)
+		require.Zero(t, decoded.Total)
+	}
+	require.Equal(t, int32(2), f.readerCalls.Load())
 	require.Zero(t, f.tokscaleRuns.Load(), "unsupported or ambiguous sources never broaden to CLI")
 }
 
@@ -213,16 +206,13 @@ func TestResponsiveRefreshKeepsLiveOnlyCostsWhenOwnershipCapabilityIsMissing(t *
 	p, host := historyPlugin(t, retainedProtocolFixture{})
 	host.ownershipAPI = nil
 	host.config[configKeyCollect] = true
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
-		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"model","input":42,"cost":0.25}]}`), nil
-	}
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+		return readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{
+			SessionID: "00000000-0000-7000-8000-000000000001", Model: "model", Input: 42, Cost: 0.25,
+		}}, []sessionModelEntry{})
+	})
 	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)
-	if response.ReportState == reportStatePending {
-		waitForReport(t, p)
-		response, err = p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
-		require.NoError(t, err)
-	}
 	require.True(t, response.Found)
 	require.False(t, response.Saved)
 	require.Equal(t, int64(42), response.Input)
