@@ -252,3 +252,69 @@ func TestLiveToolbarUsage_VibeReaderFirstInAutomaticMode(t *testing.T) {
 	require.Equal(t, int64(14116), d.Input)
 	require.InDelta(t, 0.000123, d.Cost, 1e-12)
 }
+
+// --- responsive path: the Vibe reader shortcut is live-only -------------------
+
+func newResponsiveVibePlugin(t *testing.T, collect bool, readerCalls *atomic.Int32) (*plugin, *retainedFixtureHost) {
+	t.Helper()
+	swapEmbeddedReader(t, []byte("fixture-reader-binary"))
+	host := &retainedFixtureHost{
+		usageRecordingHost: &usageRecordingHost{
+			fakeHost: &fakeHost{
+				config:   map[string]any{configKeyCollect: collect},
+				sessions: []pluginsdk.Session{session("kandev-sess", vibeSessionUUID)},
+			},
+			usage: &usageRecordingReader{},
+		},
+		reader: retainedProtocolFixture{list: func(_ context.Context, q pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+			// The Host registers a current target when the session starts; the
+			// responsive path resolves that existing target rather than
+			// creating one.
+			target := pluginsdk.UsageCollectionTargetV1{
+				SourceScopeStatus:      "eligible",
+				SubjectBinding:         "vibe-binding",
+				TaskID:                 "task-1",
+				SessionID:              optionalString("kandev-sess"),
+				ExternalSessionID:      optionalString(vibeSessionUUID),
+				ActorAttributionStatus: "unknown",
+			}
+			return fixtureCurrentTargetPage(q, pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "fixed", SnapshotUpperBound: 17, Targets: []pluginsdk.UsageCollectionTargetV1{target}}), nil
+		}},
+	}
+	p := newPlugin()
+	p.lookPath = noLookPath
+	attachProtocolOwnershipFixture(t, p, host)
+	p.run = vibeRunner([]byte(sampleVibeReaderJSON), nil, nil, readerCalls, nil)
+	p.importWait = func(context.Context) bool { return true }
+	p.SetHost(host)
+	t.Cleanup(p.Close)
+	return p, host
+}
+
+func TestResponsiveSessionUsage_VibeShortcutIsLiveOnly(t *testing.T) {
+	setupVibeStore(t, vibeSessionUUID)
+
+	t.Run("collection disabled keeps the reader shortcut", func(t *testing.T) {
+		var readerCalls atomic.Int32
+		p, _ := newResponsiveVibePlugin(t, false, &readerCalls)
+		resp, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "kandev-sess", false)
+		require.NoError(t, err)
+		require.True(t, resp.Found, "live-only mode answers from the embedded reader")
+		require.Equal(t, int64(14116), resp.Input)
+		require.Positive(t, readerCalls.Load(), "the live-only shortcut consults the embedded reader")
+	})
+
+	t.Run("collection enabled saves through the ownership flow", func(t *testing.T) {
+		var readerCalls atomic.Int32
+		p, host := newResponsiveVibePlugin(t, true, &readerCalls)
+		resp, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "kandev-sess", false)
+		require.NoError(t, err)
+		require.Equal(t, reportStatePending, resp.ReportState,
+			"with collection enabled the responsive path enqueues the ownership refresh instead of returning an unsaved reader estimate")
+		require.False(t, resp.Found)
+		host.targetMu.Lock()
+		recorded := len(host.recordedTargets)
+		host.targetMu.Unlock()
+		require.Equal(t, 1, recorded, "the ownership refresh target must be recorded so the reading is retained")
+	})
+}

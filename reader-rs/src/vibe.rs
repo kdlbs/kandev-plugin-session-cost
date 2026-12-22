@@ -165,6 +165,22 @@ pub fn parse_vibe_store(dir: &Path) -> VibeParseOutcome {
         .unwrap_or_default();
     journal_files.sort();
 
+    // Journal files are numbered per store starting at 1, and Vibe rotation
+    // keeps only the newest files, deleting early history. When the oldest
+    // surviving file is not the first, earlier completions are gone from
+    // disk: the remaining totals would undercount, so coverage counts as
+    // incomplete and readers fail closed instead of presenting partial usage
+    // as complete (the collector preserves prior claims for non-ready
+    // targets instead of replacing them).
+    if journal_files
+        .iter()
+        .filter_map(|p| journal_file_sequence(p))
+        .min()
+        .is_some_and(|min| min > 1)
+    {
+        incomplete_records += 1;
+    }
+
     for path in journal_files {
         let Ok(file) = fs::File::open(&path) else {
             incomplete_records += 1;
@@ -230,6 +246,12 @@ pub fn parse_vibe_store(dir: &Path) -> VibeParseOutcome {
     }
 }
 
+/// Parses the per-store sequence number from a journal file name
+/// ("0000000000000083.jsonl" -> 83). Non-numeric names yield None.
+fn journal_file_sequence(path: &Path) -> Option<u64> {
+    path.file_stem()?.to_str()?.parse::<u64>().ok()
+}
+
 /// Extracts `(action_id, usage, sequence)` from a journal record. Returns
 /// `None` for record types that are not completion records. A completion
 /// record whose usage payload is absent or malformed yields `None` usage so
@@ -240,12 +262,26 @@ fn extract_completion(value: &Value) -> Option<(String, Option<VibeUsage>, u64)>
     let sequence = value.get("sequence").and_then(Value::as_u64).unwrap_or(0);
     match record_type {
         "action_result" => {
+            let result = payload.get("result")?;
+            // Only LLM completion results carry token usage. Tool results,
+            // hook outputs, filesystem events and failed tools are normal
+            // journal records without usage; counting them as incomplete
+            // coverage would fail the whole store closed on every session
+            // that used a tool. Unknown types keep the usage-based rule
+            // below so a record that does carry usage is never dropped.
+            if let Some(t) = result.get("type").and_then(Value::as_str) {
+                if matches!(
+                    t,
+                    "tool_succeeded" | "tool_failed" | "hook_completed" | "filesystem_succeeded"
+                ) {
+                    return None;
+                }
+            }
             let action_id = payload
                 .get("action_id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let result = payload.get("result")?;
             let inner = result.get("result").unwrap_or(result);
             let usage = inner.get("usage").map(vibe_usage_from);
             Some((action_id, usage, sequence))
@@ -435,7 +471,7 @@ mod tests {
                 "state": "succeeded",
                 "result": {
                     "action_id": action_id,
-                    "type": "llm",
+                    "type": "completion_succeeded",
                     "result": {
                         "finish_reason": "stop",
                         "parts": [],
@@ -455,7 +491,7 @@ mod tests {
                 "input": {
                     "command": {
                         "action_id": action_id,
-                        "type": "llm",
+                        "type": "completion_succeeded",
                         "result": {
                             "finish_reason": "stop",
                             "parts": [],
@@ -802,6 +838,139 @@ mod tests {
         let outcome = parse_vibe_store(&dir);
         assert!(outcome.completions.is_empty());
         assert_eq!(outcome.incomplete_records, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- non-completion action results must not poison coverage -------------------
+
+    /// Builds an action_result record with a real journal result type and
+    /// inner payload, matching the shapes Vibe actually writes.
+    fn typed_action_result_record(seq: u64, action_id: &str, result_type: &str, inner: Value) -> String {
+        json!({
+            "sequence": seq,
+            "type": "action_result",
+            "payload": {
+                "action_id": action_id,
+                "state": "succeeded",
+                "result": {
+                    "action_id": action_id,
+                    "type": result_type,
+                    "result": inner,
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn tool_hook_and_filesystem_results_do_not_poison_coverage() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[
+                    action_result_record(5, "action-llm", &usage),
+                    typed_action_result_record(
+                        6,
+                        "action-tool",
+                        "tool_succeeded",
+                        json!({"_meta": {}, "content": [], "structured_content": null, "type": "success"}),
+                    ),
+                    typed_action_result_record(
+                        7,
+                        "action-hook",
+                        "hook_completed",
+                        json!({"hook": "session-end", "output": "ok"}),
+                    ),
+                    typed_action_result_record(
+                        8,
+                        "action-fs",
+                        "filesystem_succeeded",
+                        json!({"model_path": "/models/x", "type": "load"}),
+                    ),
+                    typed_action_result_record(
+                        9,
+                        "action-tool-failed",
+                        "tool_failed",
+                        json!({"content": [], "error": "boom", "type": "error"}),
+                    ),
+                ]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions.len(), 1, "only the LLM completion counts");
+        assert_eq!(
+            outcome.incomplete_records, 0,
+            "normal tool/hook/filesystem records are not coverage gaps"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_record_without_usage_still_marks_coverage_incomplete() {
+        // A completion-typed record that lost its usage payload is a real
+        // coverage gap and must keep failing the store closed.
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[typed_action_result_record(
+                    5,
+                    "action-llm",
+                    "completion_succeeded",
+                    json!({"finish_reason": "stop", "parts": []}),
+                )]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert!(outcome.completions.is_empty());
+        assert_eq!(outcome.incomplete_records, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- journal rotation -----------------------------------------------------------
+
+    #[test]
+    fn rotated_journal_marks_coverage_incomplete() {
+        // Vibe rotation deletes early journal files; a store whose oldest
+        // surviving file is not the first has lost history, so coverage must
+        // fail closed rather than present the surviving totals as complete.
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[(
+                "journal/0000000000000083.jsonl",
+                journal_line(&[action_result_record(5, "action-llm", &usage)]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert!(
+            outcome.incomplete_records > 0,
+            "a rotated journal must signal incomplete coverage"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intact_journal_from_file_one_is_not_rotation() {
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store(
+            VIBE_STORE_FORMAT,
+            &[
+                (
+                    "journal/0000000000000001.jsonl",
+                    journal_line(&[action_result_record(5, "action-a", &usage)]),
+                ),
+                (
+                    "journal/0000000000000083.jsonl",
+                    journal_line(&[action_result_record(6, "action-b", &usage)]),
+                ),
+            ],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.completions.len(), 2);
+        assert_eq!(outcome.incomplete_records, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
