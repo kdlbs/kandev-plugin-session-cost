@@ -501,9 +501,29 @@ When Kandev Stable advances, review the preview minimum and release guard togeth
 
 ### Stable
 
-The published SDK pin in `go.mod` does not yet include ownership support.
-Stable builds remain blocked until the published SDK, checker and Host minimum are updated.
-Stable uses `make sdk-check` and the packaging checkout at `.kandev-pack-ref`.
+Session Cost 0.11.0 requires Kandev to publish `pluginsdk/v0.10.0` and its
+matching Stable host first. Until then use `make check-format preview-check`
+for local development. Stable never falls back to the preview SDK.
+
+Once Kandev has published both releases, run **release** on plugin `main`
+with **minor** and **dry_run** enabled. Before building any native readers,
+the workflow checks both public tags against the same commit, reads the
+minimum host from the downloaded SDK, runs the compatibility checker and
+vets the plugin. A dry run performs this in a disposable checkout and
+reports the proposed plugin version. If Go cannot yet resolve the new
+module, wait for publication to finish and repeat the dry run.
+
+After confirming the proposed version and testing on the minimum host,
+run **release** again with **minor** and **dry_run** disabled. The first
+upgrade from SDK 0.9.0 records the exact Go dependency, checksums, manifest
+minimum and packaging revision in the validated release commit. Later
+releases and direct tags must already match these pins. PR checks switch
+to published SDK builds once that commit lands.
+
+To rehearse locally after SDK publication, use a clean disposable checkout
+with GitHub CLI authenticated. Run `python3 scripts/stable-sdk.py prepare`,
+inspect `git diff`, then use the packaging checkout and checks above.
+Run `python3 scripts/stable-sdk.py verify` for a read-only pin check.
 
 For a version already recorded in the manifest and Makefile, push its matching
 tag on the merged commit to publish it. For a new version, run the release

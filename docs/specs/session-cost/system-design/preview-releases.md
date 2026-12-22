@@ -27,3 +27,17 @@ For REQ-SESSION-COST-PREVIEW-002, exclude preview tags from the stable v* trigge
 Kandev skips release comparisons on dev and git-describe builds. A version string cannot prove the ownership API exists. Use a preview-only numeric minimum above current stable 0.109.0, derived by incrementing the current stable patch, to reject existing incompatible releases. This is a lower bound for exclusion, not a promise of support for the next release. Recheck the latest stable at publication and stop if the boundary moved. Document the required source ancestry and test an isolated Host at the pin plus a compatible descendant when available. Published Nightly uses a separate version check and is outside this guarantee.
 
 Use synthetic replayed messages across two transcripts. Verify one credit on import, repeat and restart. Test upgrade from the current stable plugin with preserved settings. Check rejection on stable Host before replacement. Record only revision IDs, digests, public URLs and synthetic observations. No data migration or loader changes. A user can reinstall the previous stable archive without uninstalling and deleting plugin state. Verify this recovery in isolation before recommending it.
+
+## Transition to stable SDK 0.10.0
+
+For AC-SESSION-COST-PREVIEW-002.2, a read-only workflow job rehearses the
+upgrade before native builds. It requires public stable releases for the SDK
+and the host named in the module record, with both tags resolving to one
+commit. The record sets the manifest minimum. The commit pins plugin-pack.
+The SDK checker and vet must succeed with the published dependency.
+
+Only a dispatch from the previous SDK pin prepares new files. The release
+job repeats preparation at the dispatch SHA, stages the pins, and checks
+the packaged minimum before the existing atomic push. A direct tag verifies
+the committed pins without upgrading them. PRs retain preview verification
+until the stable pins land, then verify the stable host and full archive.

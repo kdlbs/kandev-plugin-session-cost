@@ -38,10 +38,11 @@ check-reader-artifacts:
 
 ## Check installed SDK metadata against the manifest host floor and API version.
 sdk-check:
-	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.9.0 --manifest manifest.yaml
+	go run github.com/kdlbs/kandev/pluginsdk/cmd/kandev-sdk-check@v0.10.0 --manifest manifest.yaml
 
 ## Run Go, browser-bundle, package-verifier, and release-version checks.
 test:
+	python3 scripts/test-stable-sdk.py
 	cargo test --manifest-path reader-rs/Cargo.toml --target-dir "$(RUST_TARGET_DIR)" --locked
 	go test ./server/...
 	node --test test/*.test.mjs
