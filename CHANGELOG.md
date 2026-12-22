@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.0] - 2026-12-22
+
+### Changed
+
+- fix(release): verify Session Cost against Kandev 0.110.0 and SDK 0.10.0 (#25) (b17b532)
+- feat(costs): show live estimates while saved usage prepares (#24) (cd955a7)
+- feat(costs): import Codex history once and reconcile changed sessions (#22) (5a575f8)
+
+
 ## [0.10.0] - 2026-12-16
 
 ### Changed
