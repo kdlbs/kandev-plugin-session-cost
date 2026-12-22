@@ -12,3 +12,4 @@ sha2 = "0.10.9"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 walkdir = "2.5"
 tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "5569a0397b52c6c445e346814747a772fc3c0a11" }
+rusqlite = "0.32.1"

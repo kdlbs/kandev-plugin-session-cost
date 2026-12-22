@@ -369,7 +369,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     await testPage.goto(`/settings/plugins/${pluginId}`);
     const card = testPage.getByTestId("historical-import-settings");
     await expect(card).toBeVisible({ timeout: 30_000 });
-    await expect(card).toContainText("Enable Collect statistics and save changes.");
+    await expect(card).toContainText("Turn on automatic tracking and save changes to import past usage.");
     await expect(card.getByRole("button", { name: "Import disabled", exact: true })).toBeDisabled();
     const workspacePicker = card.getByRole("combobox", { name: "Workspace", exact: true });
     await expect(workspacePicker).toBeVisible();
@@ -378,12 +378,15 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
       await testPage.getByRole("option", { name: label, exact: true }).click();
     };
 
-    await configure(apiClient, true, 1, expect);
-    // The collector reads settings when its host binding starts; restart this
-    // disposable backend so the one-minute test interval takes effect.
-    await backend.restart(fixture.environment(backend.tmpDir));
-    await testPage.reload();
-    await expect(card.getByRole("button", { name: "Import history", exact: true })).toBeVisible();
+    await testPage.locator("#plugin-config-collection_interval_minutes").fill("1");
+    await testPage.locator("#plugin-config-collect_statistics").click();
+    await testPage.getByRole("button", { name: /^Save( changes)?$/i }).first().click();
+    await expect(card.getByRole("button", { name: "Import past usage", exact: true })).toBeEnabled({ timeout: 30000 });
+    await expect(card).toContainText("Kandev database");
+    await expect(card.getByRole("link", { name: /Open Stats/ })).toHaveAttribute("href", /stats\/token-usage/);
+    if (process.env.SESSION_COST_SMOKE_ARTIFACT_DIR) {
+      await card.screenshot({path: path.join(process.env.SESSION_COST_SMOKE_ARTIFACT_DIR, touch ? "phone-settings.png" : "desktop-settings.png")});
+    }
     let preImportStatus = await waitForCollectedCoverage(apiClient, seedData.workspaceId, expect);
     expect(preImportStatus).toMatchObject({
       status: "not_started",
@@ -423,10 +426,10 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     const localizedCard = testPage.getByTestId("historical-import-settings");
     await expect(testPage.locator("html")).toHaveAttribute("lang", "pt-pt");
     await expect(localizedCard).toContainText("A recolher desde");
-    await expect(localizedCard.getByRole("button", { name: "Reconciliar agora", exact: true })).toBeEnabled();
+    await expect(localizedCard.getByRole("button", { name: "Procurar nova utilização", exact: true })).toBeEnabled();
     await testPage.context().addCookies([{ name: "kandev_locale", value: "en", url: origin }]);
     await testPage.reload();
-    await expect(card.getByRole("button", { name: "Import history", exact: true })).toBeVisible();
+    await expect(card.getByRole("button", { name: "Import past usage", exact: true })).toBeVisible();
 
     const unavailableRolloutPath = `${firstRolloutPath}.temporarily-unavailable`;
     fs.renameSync(firstRolloutPath, unavailableRolloutPath);
@@ -464,7 +467,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     expect(successfulReconciliation.coverage_gaps ?? []).toEqual([]);
     await expect(card).toContainText("Last checked");
     await expect(card).toContainText("Last successful check");
-    await expect(card.getByRole("button", { name: "Import history", exact: true })).toBeVisible();
+    await expect(card.getByRole("button", { name: "Import past usage", exact: true })).toBeVisible();
 
     await workspacePicker.click();
     await expect(testPage.getByRole("option", { name: renamedWorkspaceName, exact: true })).toBeVisible();
@@ -472,7 +475,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     await workspacePicker.focus();
     await expect(workspacePicker).toBeFocused();
     await workspacePicker.press("Tab");
-    await expect(card.getByRole("button", { name: "Import history", exact: true })).toBeFocused();
+    await expect(card.getByRole("button", { name: "Import past usage", exact: true })).toBeFocused();
 
     await selectWorkspace(renamedWorkspaceName);
     await expect(workspacePicker).toContainText(renamedWorkspaceName);
@@ -482,8 +485,8 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     expect(secondWorkspaceStatus?.imported_ranges ?? []).toEqual([]);
     await selectWorkspace(seedWorkspace.name);
     await expect(card).toContainText("Last successful check");
-    await expect(card.getByRole("button", { name: "Import history", exact: true })).toBeVisible();
-    await card.getByRole("button", { name: "Import history", exact: true }).click();
+    await expect(card.getByRole("button", { name: "Import past usage", exact: true })).toBeVisible();
+    await card.getByRole("button", { name: "Import past usage", exact: true }).click();
     const completed = await waitForImportStatus(apiClient, seedData.workspaceId, "completed", expect);
     expect(completed).toMatchObject({
       sessions_found: 2,
@@ -598,7 +601,8 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     await testPage.context().addCookies([{ name: "kandev_locale", value: "pt-pt", url: new URL(testPage.url()).origin }]);
     await testPage.reload();
     await selectWorkspace(seedWorkspace.name);
-    const rebuildButton = card.getByRole("button", { name: "Reconstruir histórico", exact: true });
+    await card.locator("summary").click();
+    const rebuildButton = card.getByRole("button", { name: "Reconstruir histórico de utilização", exact: true });
     await rebuildButton.click();
     const rebuildDialog = testPage.getByTestId("rebuild-history-dialog");
     await expect(rebuildDialog).toBeVisible();
@@ -617,7 +621,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     await rebuildDialog.getByTestId("rebuild-history-cancel").click();
     await expect(rebuildDialog).toBeHidden();
     expect(rebuildResponses).toEqual([]);
-    await card.getByRole("button", { name: "Reconstruir histórico", exact: true }).click();
+    await card.getByRole("button", { name: "Reconstruir histórico de utilização", exact: true }).click();
     await testPage.getByTestId("rebuild-history-dialog").getByTestId("rebuild-history-confirm").click();
     await expect.poll(() => rebuildResponses.length, { timeout: 15_000 }).toBe(1);
     expect(rebuildResponses[0]).toBe(202);
@@ -641,6 +645,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     }
 
     await testPage.goto(`/t/${skippedTask.task.id}`);
+    if (touch) await testPage.getByRole("button", { name: "More actions", exact: true }).tap();
     const costAction = testPage.getByRole("button", { name: "Session cost", exact: true });
     await expect(costAction).toBeVisible();
     if (touch) await costAction.tap();
@@ -648,7 +653,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
       await costAction.focus();
       await costAction.press("Enter");
     }
-    await expect(testPage.getByRole("tooltip")).toContainText("Cost can't be attributed safely for this session");
+    await expect(testPage.locator('[data-slot="tooltip-content"]:visible')).toContainText("Cost can't be attributed safely for this session");
 
     const modelReport = await usage.readUsage(testPage, seedData.workspaceId, {
       group: "model",
@@ -694,7 +699,12 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     };
     testPage.on("response", capturePageUsageResponse);
     try {
-      await testPage.goto(`/stats/token-usage?workspaceId=${seedData.workspaceId}&range=all`);
+      await testPage.goto(`/settings/plugins/${pluginId}`);
+      await selectWorkspace(seedWorkspace.name);
+      const statsLink = card.getByRole("link", { name: /Open Stats/ });
+      await expect(statsLink).toHaveAttribute("href", `/stats/token-usage?range=all&workspace=${seedData.workspaceId}`);
+      if (touch) await statsLink.tap();
+      else await statsLink.press("Enter");
       const summary = testPage.getByTestId("token-usage-summary");
       await expect(testPage.getByRole("tab", { name: "Token Usage", exact: true })).toBeVisible();
       await expect(summary).toContainText("1,620");
@@ -715,7 +725,7 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
 
     await configure(apiClient, false, 1, expect);
     await testPage.goto(`/settings/plugins/${pluginId}`);
-    await expect(card).toContainText("Enable Collect statistics and save changes.");
+    await expect(card).toContainText("Turn on automatic tracking and save changes to import past usage.");
     const disabledAction = card.getByRole("button", { name: "Import disabled", exact: true });
     await expect(disabledAction).toBeDisabled();
     await expect(
@@ -742,5 +752,42 @@ export async function runHistoricalImportSmoke({ testPage, apiClient, seedData, 
     } finally {
       fixture.cleanup();
     }
+  }
+}
+
+// Hold the activity view at a deterministic point. The separate restart
+// journey exercises real admission, publication and Stats readback.
+export async function checkImportActivity({ testPage, apiClient, expect, touch }) {
+  await installSessionCostPackage(testPage, process.env.SESSION_COST_PACKAGE_PATH, expect);
+  const pattern = "**/actions/historical-import-status";
+  let failed = false;
+  try {
+    await testPage.route(pattern, (route) => route.fulfill({ json: {
+      collection_setting_known: true, collection_enabled: true,
+      status: failed ? "failed" : "running", phase: "daily",
+      days_done: 0, days_total: 197, current_day: "2026-06-09",
+      started_at: new Date(Date.now() - 150_000).toISOString(),
+      sessions_found: 3248, attempt: failed ? 3 : 1, attempt_limit: 3,
+      timed_out: failed, eta_seconds: failed ? undefined : 420,
+      progress: { stage: "reading", done: 812, total: 3248, chunks: 187,
+        bytes: 145000, updated_at: new Date().toISOString() },
+    }}));
+    await testPage.goto(`/settings/plugins/${pluginId}`);
+    const card = testPage.getByTestId("historical-import-settings");
+    await expect(card).toContainText("812 of 3248 sources");
+    await expect(card).not.toContainText("0 of 197");
+    const toggle = card.locator("summary").filter({ hasText: "Activity details" });
+    if (touch) await toggle.tap();
+    else await toggle.press("Enter");
+    await expect(card.getByText(/Embedded reader/)).toBeVisible();
+    if (process.env.SESSION_COST_SMOKE_ARTIFACT_DIR) {
+      await card.screenshot({path: path.join(process.env.SESSION_COST_SMOKE_ARTIFACT_DIR, touch ? "phone-progress.png" : "desktop-progress.png")});
+    }
+    failed = true;
+    await expect(card).toContainText("The operation timed out", {timeout: 15000});
+    await expect(card.getByRole("button", {name: /Resume/})).toBeEnabled();
+  } finally {
+    await testPage.unroute(pattern);
+    await apiClient.rawRequest("DELETE", "/api/plugins/kandev-session-cost");
   }
 }

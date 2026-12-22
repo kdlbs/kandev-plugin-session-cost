@@ -193,18 +193,18 @@ async function setTaskSessionTranscript(backend, taskId, sessionId, transcriptId
     const acp = metadata.acp && typeof metadata.acp === "object" ? metadata.acp : {};
     acp.session_id = transcriptId;
     metadata.acp = acp;
-    db.prepare("UPDATE task_sessions SET metadata = ? WHERE id = ?").run(JSON.stringify(metadata), sessionId);
+    db.prepare("UPDATE task_sessions SET metadata = ?, agent_profile_snapshot = json_set(coalesce(agent_profile_snapshot, '{}'), '$.agent_name', 'codex-app-server') WHERE id = ?").run(JSON.stringify(metadata), sessionId);
   });
 }
 
-function appendCodexUsage(rolloutPath, at, inputTokens, outputTokens) {
+function appendCodexUsage(rolloutPath, at, inputTokens, outputTokens, model = "gpt-4o-mini") {
   fs.chmodSync(rolloutPath, 0o600);
   fs.appendFileSync(
     rolloutPath,
     `${JSON.stringify({
       timestamp: at,
       type: "turn.completed",
-      model: "gpt-4o-mini",
+      model,
       usage: { input_tokens: inputTokens, cached_input_tokens: 0, output_tokens: outputTokens },
     })}\n`,
   );
@@ -381,6 +381,13 @@ export async function runSessionCostHostSmoke({
         else await refresh.click();
         await expect(action).toContainText("$0.05", { timeout: 15_000 });
         expect(fs.existsSync(fixture.marker("run-count")), "UI refresh must not invoke the configured command").toBe(false);
+        appendCodexUsage(primaryRollout, "2026-03-12T10:00:30Z", 50, 25, "fixture-unpriced");
+        if (touch) await refresh.tap();
+        else await refresh.click();
+        await expect(action).toContainText("≈$0.05+", { timeout: 15_000 });
+        await expect(tooltip).toContainText("fixture-unpriced");
+        await expect(tooltip).toContainText("Unavailable");
+        await expect(tooltip).not.toContainText("Cache write");
         if (testInfo) await captureTaskComposerScreenshot(testPage, testInfo, touch);
       } finally {
         await releaseEnvironment();

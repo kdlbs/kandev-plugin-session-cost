@@ -3,7 +3,7 @@ api_version: 1
 min_kandev_version: "0.110.0"
 version: "0.11.0"
 display_name: "Session Cost"
-description: "Adds a cost icon to the chat bar with pinnable spend details and explicit refresh — resolved from the agent transcript by the tokscale CLI."
+description: "See session costs in chat and track spending by day and model in Stats."
 author: "kandev"
 repo_url: "https://github.com/kdlbs/kandev-plugin-session-cost"
 categories: ["analytics"]
@@ -68,8 +68,9 @@ ui:
 config_schema:
   type: object
   x-kandev-settings:
-    order: [warn_threshold, high_threshold, command]
-    advanced: [command]
+    form_first: true
+    order: [collect_statistics, collection_interval_minutes, warn_threshold, high_threshold, command]
+    advanced: [warn_threshold, high_threshold, command]
   properties:
     command:
       type: string
@@ -90,8 +91,8 @@ config_schema:
       default: 10
     collect_statistics:
       type: boolean
-      title: "Collect statistics"
-      description: "Periodically save token and cost measurements for the statistics page. Default off."
+      title: "Automatically track usage"
+      description: "Save new token counts and costs in the Kandev database for Stats. Import past usage separately."
       default: false
     collection_interval_minutes:
       type: integer

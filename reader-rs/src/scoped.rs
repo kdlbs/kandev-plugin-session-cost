@@ -1,0 +1,244 @@
+use super::*;
+use rusqlite::{Connection, OpenFlags};
+type Error = Box<dyn std::error::Error>;
+
+pub(super) fn read(request: &Request, pricing: &PricingService) -> Result<Response, Error> {
+    let t = &request.targets[0];
+    let home = tokscale_core::paths::home_dir().ok_or("no home")?;
+    let id = t.transcript_id.as_str();
+    let entries = match request.provider.as_str() {
+        "claude" => claude(
+            &provider_root("CLAUDE_CONFIG_DIR", home.join(".claude")).join("projects"),
+            id,
+            request.discovery_entry_limit.unwrap_or(0),
+            pricing,
+        ),
+        "opencode" => opencode(
+            &provider_root("XDG_DATA_HOME", home.join(".local/share")).join("opencode/opencode.db"),
+            id,
+        ),
+        _ => Err("unsupported provider".into()),
+    };
+    let (status, lifetime) = match entries {
+        Ok(rows) if rows.is_empty() => (TargetStatus::Missing, vec![]),
+        Ok(rows) => (TargetStatus::Ready, rows),
+        Err(_) => (TargetStatus::Unsupported, vec![]),
+    };
+    Ok(Response {
+        lifetime,
+        daily: vec![],
+        targets: BTreeMap::from([(
+            t.key.clone(),
+            TargetResult {
+                status,
+                fingerprint: None,
+                ownership_source_handle: None,
+                source_order_rank: None,
+                source_order_key: None,
+            },
+        )]),
+        claim_stream_version: None,
+        claim_count: None,
+        claim_bytes: None,
+    })
+}
+
+fn provider_root(name: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(fallback)
+}
+
+fn claude(
+    root: &Path,
+    id: &str,
+    limit: usize,
+    pricing: &PricingService,
+) -> Result<Vec<Entry>, Error> {
+    let Some(uuid) = normalize_uuid(id) else {
+        return Err("invalid session".into());
+    };
+    if !root.exists() {
+        return Ok(vec![]);
+    }
+    if root.symlink_metadata()?.file_type().is_symlink() {
+        return Err("ambiguous root".into());
+    }
+    let mut matched = None;
+    for (i, entry) in fs::read_dir(root)?.enumerate() {
+        if i >= limit.min(200_000) {
+            return Err("discovery incomplete".into());
+        }
+        let dir = entry?;
+        if !dir.file_type()?.is_dir() {
+            continue;
+        }
+        let path = dir.path().join(format!("{uuid}.jsonl"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(m) if m.is_file() && m.len() <= 512 * 1024 * 1024 && matched.is_none() => {
+                matched = Some((path, fingerprint(&m)))
+            }
+            _ => return Err("ambiguous transcript".into()),
+        }
+    }
+    let Some((path, before)) = matched else {
+        return Ok(vec![]);
+    };
+    validate_codex_jsonl(&path).map_err(|_| "invalid session")?;
+    let mut result = HashMap::new();
+    let mut seen = HashSet::new();
+    for mut m in tokscale_core::sessions::claudecode::parse_claude_file_with_home(&path, None) {
+        if m.session_id.as_str() != id {
+            return Err("session changed".into());
+        }
+        if let Some(key) = &m.dedup_key {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+        }
+        let priced = if m.cost_source == CostSource::ProviderReported {
+            true
+        } else {
+            let estimate = pricing.estimate_message(&m);
+            m.cost = estimate.cost;
+            estimate.coverage
+        };
+        add_message(&mut result, &m, None, priced);
+    }
+    if fingerprint(&fs::symlink_metadata(&path)?) != before {
+        return Err("source changed".into());
+    }
+    Ok(finish(result))
+}
+
+// Only select numeric usage and model fields for the authorized session.
+// The legacy message schema stores provider USD cost alongside token counters.
+fn opencode(path: &Path, id: &str) -> Result<Vec<Entry>, Error> {
+    if !id.starts_with("ses_")
+        || id.len() > 160
+        || id.len() <= 4
+        || !id[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("invalid session".into());
+    }
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    if !path.symlink_metadata()?.is_file() {
+        return Err("invalid store".into());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    let mut stmt=db.prepare("SELECT json_extract(data,'$.modelID'),json_extract(data,'$.providerID'),json_extract(data,'$.tokens.input'),json_extract(data,'$.tokens.output'),json_extract(data,'$.tokens.cache.read'),json_extract(data,'$.tokens.cache.write'),json_extract(data,'$.tokens.reasoning'),json_extract(data,'$.cost') FROM message WHERE session_id=?1 AND json_extract(data,'$.role')='assistant' LIMIT 100001")?;
+    let mut rows = stmt.query([id])?;
+    let mut result = HashMap::<GroupKey, Aggregate>::new();
+    let mut n = 0;
+    while let Some(row) = rows.next()? {
+        n += 1;
+        if n > 100000 {
+            return Err("session exceeds limit".into());
+        }
+        let model: String = row.get(0)?;
+        let provider: String = row.get(1)?;
+        let group = result
+            .entry(GroupKey {
+                session_id: id.into(),
+                model,
+                date: None,
+            })
+            .or_default();
+        group.first_client = "opencode".into();
+        group.provider_ids.insert(provider);
+        group.message_count += 1;
+        for (idx, field) in [
+            &mut group.input,
+            &mut group.output,
+            &mut group.cache_read,
+            &mut group.cache_write,
+            &mut group.reasoning,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = row
+                .get::<_, Option<i64>>(idx + 2)?
+                .or(if idx >= 2 { Some(0) } else { None })
+                .filter(|n| *n >= 0)
+                .ok_or("missing tokens")?;
+            *field = field.checked_add(value).ok_or("overflow")?;
+        }
+        match row.get::<_, Option<f64>>(7)? {
+            Some(v) if v.is_finite() && v >= 0.0 => {
+                group.has_priced_usage = true;
+                group.cost += v;
+            }
+            _ => group.price_incomplete = true,
+        }
+    }
+    Ok(finish(result))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn claude_requires_one_matching_session() {
+        tokscale_core::network::go_offline();
+        let pricing = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(PricingService::get_or_init())
+            .unwrap();
+        let id = "00000000-0000-7000-8000-000000000001";
+        let root = std::env::temp_dir().join(format!(
+            "cost-project-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("a")).unwrap();
+        let file = root.join("a").join(format!("{id}.jsonl"));
+        let row = serde_json::json!({"type":"assistant","sessionId":id,"timestamp":"2026-12-01T10:00:00Z","requestId":"req","message":{"role":"assistant","id":"msg1","type":"message","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}});
+        fs::write(&file, format!("{row}\n{row}\n")).unwrap();
+        let result = claude(&root, id, 100, &pricing).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].input, 10);
+        fs::create_dir(root.join("b")).unwrap();
+        fs::copy(&file, root.join("b").join(format!("{id}.jsonl"))).unwrap();
+        assert!(claude(&root, id, 100, &pricing).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn filters_by_authorized_session() {
+        let path = std::env::temp_dir().join(format!(
+            "cost-source-{}-{}.db",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(r#"CREATE TABLE message(session_id TEXT,data TEXT);
+ INSERT INTO message VALUES ('ses_ok','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":10,"output":2},"cost":0.25}'),('ses_other','{}');"#).unwrap();
+        let rows = opencode(&path, "ses_ok").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost, 0.25);
+        db.execute_batch(r#"INSERT INTO message VALUES ('ses_ok','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":5,"output":2}}');"#).unwrap();
+        let mixed = opencode(&path, "ses_ok").unwrap();
+        assert_eq!(mixed[0].input, 15);
+        assert!(!mixed[0].price_coverage_complete);
+        assert_eq!(mixed[0].priced_usd, Some(0.25));
+        assert!(opencode(&path, "ses_other").unwrap().is_empty());
+        assert!(opencode(&path, "../").is_err());
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
+}

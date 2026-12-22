@@ -763,7 +763,7 @@ test("Refresh error renders in place and re-enables the native button", async ()
 
 test("localized Action keeps unpriced saved usage unavailable without a success tone", async () => {
   const view = createActionHarness({ action: true, locale: "pt-pt" });
-  assert.equal(view.translations().en.importTitle, "Import historical usage");
+  assert.equal(view.translations().en.importTitle, "Import past usage");
   view.trigger().props.onClick();
   view.requests[0].resolve(costResponse({ cost: 0, cost_known: false, cache_write: 12, reasoning: 4, total: 36 }));
   await flushPromises();
@@ -859,9 +859,9 @@ test("pre-import reconciliation status shows collection, gaps, and localized che
     await flushPromises();
 
     for (const label of expected) assert.ok(view.text().includes(label), `${locale} status includes ${label}`);
-    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Import history" : "Importar histórico")));
-    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Reconcile now" : "Reconciliar agora")));
-    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Rebuild history" : "Reconstruir histórico")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Import past usage" : "Importar utilização anterior")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Check for new usage" : "Procurar nova utilização")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Rebuild usage history" : "Reconstruir histórico de utilização")));
     assert.doesNotMatch(view.text(), /2026-03-11T03:15:00Z|2026-03-11T10:05:00Z/);
   }
 });
@@ -915,14 +915,14 @@ test("reconcile uses the selected workspace and rebuild invokes only after confi
   });
   await flushPromises();
 
-  const reconcile = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Reconcile now");
+  const reconcile = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Check for new usage");
   assert.ok(reconcile);
   reconcile.props.onClick();
   await flushPromises();
   assert.ok(calls.some((call) => call.key === "usage-reconcile-now" && call.input.workspaceId === "ws-2"));
 
-  const importAction = findElement(view.tree(), (node) => node.type === "Button" && ["Import history", "Import again"].includes(renderedText(node)));
-  const rebuildAction = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  const importAction = findElement(view.tree(), (node) => node.type === "Button" && ["Import past usage", "Import again"].includes(renderedText(node)));
+  const rebuildAction = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild usage history");
   assert.equal(importAction.props.disabled, true);
   assert.equal(rebuildAction.props.disabled, true);
 
@@ -930,7 +930,7 @@ test("reconcile uses the selected workspace and rebuild invokes only after confi
   view.advanceTime(2000);
   await flushPromises();
 
-  const openRebuild = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  const openRebuild = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild usage history");
   openRebuild.props.onClick();
   const dialog = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-dialog");
   assert.ok(dialog);
@@ -944,7 +944,7 @@ test("reconcile uses the selected workspace and rebuild invokes only after confi
   await flushPromises();
   assert.equal(calls.filter((call) => call.key === "usage-reconcile-rebuild").length, 0);
 
-  const reopen = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  const reopen = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild usage history");
   reopen.props.onClick();
   const confirm = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-confirm");
   confirm.props.onClick();
@@ -962,7 +962,7 @@ test("disabled collection gives exact save guidance and disables import", async 
   await flushPromises();
   await flushPromises();
 
-  assert.match(view.text(), /Enable Collect statistics and save changes\./);
+  assert.match(view.text(), /Turn on automatic tracking and save changes to import past usage\./);
   const blocked = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Import disabled");
   assert.ok(blocked);
   assert.equal(blocked.props.disabled, true);
@@ -1111,7 +1111,7 @@ test("retained categories preserve unknown and exact integers", async () => {
   await flushPromises();
   assert.match(view.text(), /9,223,372,036,854,775,807/);
   assert.match(view.text(), /Unavailable/);
-  assert.match(view.text(), /Cache read0/);
+  assert.doesNotMatch(view.text(), /Cache read0/);
   assert.doesNotMatch(view.text(), /9,223,372,036,854,776,000/);
 });
 
@@ -1377,9 +1377,9 @@ test("authorization denial clears earlier saved amounts and stops polling", asyn
 
 test("missing and unsupported live sources explain safe compatibility guidance", async () => {
   const cases = [
-    ["source_missing", /No readable local Codex transcript was found for this session/],
-    ["source_unsupported", /This transcript is not supported for live estimates/],
-    ["source_read_failed", /The local transcript could not be read safely/],
+    ["source_missing", /No readable local transcript was found for this session/],
+    ["source_unsupported", /Live estimates are unavailable for this source/],
+    ["source_read_failed", /Could not read this session/],
   ];
   for (const [compatibility, expected] of cases) {
     const view = createActionHarness({ action: true, locale: "en" });
@@ -1400,7 +1400,7 @@ test("missing and unsupported live sources explain safe compatibility guidance",
     report_error: "source_missing", compatibility: "source_missing", models: [],
   }));
   await flushPromises();
-  assert.match(portuguese.text(), /Não foi encontrada uma transcrição local do Codex legível/);
+  assert.match(portuguese.text(), /Não foi encontrada uma transcrição local legível/);
 });
 
 test("unsupported source context shows canonical amounts with explicit scope guidance", async () => {
@@ -1582,4 +1582,35 @@ test("preparation estimate reasons stay distinct, localized and free of invented
   }));
   await flushPromises();
   assert.match(portuguese.text(), /A verificar elegibilidade/);
+});
+
+test("saved settings revision rechecks collection without remounting", async () => {
+  let enabled = false;
+  const view = createActionHarness({settings:true,locale:"en",slotProps:{savedRevision:0},
+    context:{getWorkspaceIds:()=>["ws"]},
+    invokeAction:()=>Promise.resolve({status:"not_started",collection_setting_known:true,collection_enabled:enabled})});
+  await flushPromises();
+  assert.match(view.text(), /save changes/i);
+  enabled = true; view.rerender({savedRevision:1});
+  await flushPromises();
+  assert.doesNotMatch(view.text(),/Import disabled/);
+  assert.match(view.text(),/Kandev database/);
+  assert.doesNotMatch(view.text(),/save changes/i);
+});
+test("retry uses measured sources and hides misleading dates", async () => {
+ const view=createActionHarness({settings:true,locale:"en",context:{getWorkspaceIds:()=>["ws"]},invokeAction:()=>Promise.resolve({
+ status:"running",phase:"daily",current_day:"2026-06-09",days_done:0,days_total:197,attempt:2,attempt_limit:3,timed_out:true,
+ progress:{stage:"reading",done:90,total:300,updated_at:new Date().toISOString(),chunks:4}})});
+ await flushPromises();
+ assert.match(view.text(),/Attempt 2 of 3/);
+ assert.match(view.text(),/90 of 300/);
+ assert.doesNotMatch(view.text(),/0 of 197|2026-06-09/);
+});
+test("partial session preserves the known estimate in both locations",async()=>{
+ const view=createActionHarness({action:true,locale:"en"});
+ view.trigger().props.onClick();
+ view.requests[0].resolve(costResponse({saved:true,cost_known:false,priced_usd:136.289,unpriced_count:1,includes_estimates:true}));
+ await flushPromises();
+ assert.match(view.text(),/≈\$136.29\+/);
+ assert.equal(view.trigger().props.text,"≈$136.29+");
 });

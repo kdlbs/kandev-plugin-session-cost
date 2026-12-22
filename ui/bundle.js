@@ -42,9 +42,9 @@ var TRANSLATIONS = {
     invalidPublication: "Kandev returned an invalid saved usage response. Reload Session Cost to try again.",
     usageAccessDenied: "Saved usage is no longer accessible.",
     sourceContextUnavailable: "Source usage is unavailable for this retained scope. Saved usage remains authoritative.",
-    sourceMissing: "No readable local Codex transcript was found for this session. Enable Usage history to use saved usage.",
-    sourceUnsupported: "This transcript is not supported for live estimates; Session Cost reads only verified local Codex transcripts. Enable Usage history to use saved usage.",
-    sourceReadFailed: "The local transcript could not be read safely. Try again.",
+    sourceMissing: "No readable local transcript was found for this session.",
+    sourceUnsupported: "Live estimates are unavailable for this source.",
+    sourceReadFailed: "Could not read this session. Try again.",
     sourceContextPreparing: "Source eligibility is preparing. Saved usage remains authoritative.",
     sourceIneligible: "Cost can't be attributed safely for this session because its transcript may include other work.",
     sourceMembershipChanged: "Source model groups changed. Restore the previous source grouping and refresh.",
@@ -59,6 +59,7 @@ var TRANSLATIONS = {
     pollingTimeout: "Cost calculation is taking too long. Refresh to try again.",
     pollingTimeoutPrevious: "Cost calculation is taking too long. Showing the previous result. Refresh to try again.",
     requestTimeout: "The session cost request took too long. Try again.",
+    unpriced: "Unpriced records · {{number}}",
     actionLabel: "Session cost",
     calculatingCost: "Calculating cost…",
     loadCostError: "Couldn't load cost: {{error}}",
@@ -77,6 +78,7 @@ var TRANSLATIONS = {
     reasoning: "Reasoning",
     total: "Total",
     unavailable: "Unavailable",
+    staleAt: "Last saved {{date}}. Recent usage may be missing.",
     savedAt: "Saved {{date}}",
     refreshFailed: "Refresh failed: {{error}}",
     modelInput: "In {{count}}",
@@ -109,9 +111,9 @@ var TRANSLATIONS = {
     invalidPublication: "O Kandev devolveu uma resposta inválida de utilização guardada. Volte a carregar o Session Cost para tentar novamente.",
     usageAccessDenied: "A utilização guardada já não está acessível.",
     sourceContextUnavailable: "A utilização da origem não está disponível para este âmbito guardado. A utilização guardada mantém-se como referência.",
-    sourceMissing: "Não foi encontrada uma transcrição local do Codex legível para esta sessão. Ative o Histórico de utilização para usar a utilização guardada.",
-    sourceUnsupported: "Esta transcrição não é suportada para estimativas em direto; o Session Cost lê apenas transcrições locais do Codex verificadas. Ative o Histórico de utilização para usar a utilização guardada.",
-    sourceReadFailed: "Não foi possível ler a transcrição local em segurança. Tente novamente.",
+    sourceMissing: "Não foi encontrada uma transcrição local legível para esta sessão.",
+    sourceUnsupported: "As estimativas em direto não estão disponíveis para esta origem.",
+    sourceReadFailed: "Não foi possível ler esta sessão. Tente novamente.",
     sourceContextPreparing: "A elegibilidade da origem está a ser preparada. A utilização guardada mantém-se como referência.",
     sourceIneligible: "O custo não pode ser atribuído com segurança a esta sessão porque a transcrição pode incluir outro trabalho.",
     sourceMembershipChanged: "Os grupos de modelos da origem mudaram. Reponha o agrupamento anterior e atualize.",
@@ -126,6 +128,7 @@ var TRANSLATIONS = {
     pollingTimeout: "O cálculo do custo está a demorar demasiado. Atualize para tentar novamente.",
     pollingTimeoutPrevious: "O cálculo do custo está a demorar demasiado. A mostrar o resultado anterior. Atualize para tentar novamente.",
     requestTimeout: "O pedido do custo da sessão demorou demasiado. Tente novamente.",
+    unpriced: "Registos sem preço · {{number}}",
     actionLabel: "Custo da sessão",
     calculatingCost: "A calcular o custo…",
     loadCostError: "Não foi possível carregar o custo: {{error}}",
@@ -144,6 +147,7 @@ var TRANSLATIONS = {
     reasoning: "Raciocínio",
     total: "Total",
     unavailable: "Indisponível",
+    staleAt: "Última gravação em {{date}}. Pode faltar utilização recente.",
     savedAt: "Guardado em {{date}}",
     refreshFailed: "A atualização falhou: {{error}}",
     modelInput: "Entrada {{count}}",
@@ -206,7 +210,18 @@ function fmtUSD(n, maxFrac) {
 }
 
 function costText(data, value, maxFrac, t) {
-  return data && data.cost_known === false ? translate(t, "unavailable") : fmtUSD(value, maxFrac);
+  var partial = partialPrice(data);
+  if (!partial && data.cost_known === false) return translate(t, "unavailable");
+  var estimate = data.cost_is_estimate || data.includes_estimates || data.cost_basis === "estimated";
+  return (estimate ? "≈" : "") + fmtUSD(partial ? data.priced_usd : value, maxFrac) + (partial ? "+" : "");
+}
+
+function partialPrice(data) {
+  return data.cost_known === false && validNumber(data.priced_usd) && data.unpriced_count > 0;
+}
+
+function displayPrice(data) {
+  return partialPrice(data) ? data.priced_usd : data.cost;
 }
 
 // fmtCompact renders large token counts as 1.2K / 3.4M / 5.6B.
@@ -338,40 +353,16 @@ function costBasisKey(d) {
 
 function costCard(h, d, t, status) {
   var costKnown = d.cost_known !== false;
-  var color = costKnown ? tierColor(d.cost, d.warn_threshold, d.high_threshold) : undefined;
-  var rows = [
-    headerRow(h, t),
-  ];
+  var color = costKnown || partialPrice(d) ? tierColor(displayPrice(d), d.warn_threshold, d.high_threshold) : undefined;
   var basisKey = costBasisKey(d);
-  if (basisKey) {
-    rows.push(
-      h(
-        "div",
-        {
-          "data-cost-basis": basisKey,
-          style: { fontSize: "11px", fontWeight: 600, opacity: 0.75, lineHeight: 1.3 },
-        },
-        translate(t, basisKey),
-      ),
-    );
-  }
-  if (d.cost_is_estimate && basisKey !== "liveEstimate") {
-    rows.push(
-      h(
-        "div",
-        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
-        translate(t, "tokscaleEstimate"),
-      ),
-    );
-  }
-  rows.push(
-    // Headline amount, coloured by spend tier.
-    h(
-      "div",
-      { style: { fontSize: "22px", fontWeight: 700, lineHeight: 1.1, color: color, fontVariantNumeric: "tabular-nums" } },
-      costText(d, d.cost, undefined, t),
-    ),
-  );
+  var basis = basisKey ? translate(t, basisKey) : "";
+  var rows = [h("div", { style: { display: "flex", alignItems: "center", gap: "8px", justifyContent: "space-between", flexWrap: "wrap" } },
+    headerRow(h, t),
+    h("span", { title: basis, "data-cost-basis": basisKey, style: { fontSize: "16px", fontWeight: 700, color: color, fontVariantNumeric: "tabular-nums" } },
+      basis ? h("span", {className:"sr-only"}, basis) : null,
+      costText(d,d.cost,undefined,t)))];
+  if (partialPrice(d)) rows.push(h("span", {style: {fontSize:"11px", opacity:0.8}}, translate(t,"unpriced",{values:{number:d.unpriced_count}})));
+  if (d.live_estimate || d.canonical_pending && d.saved) rows.push(h("span", {style:{fontSize:"11px"}}, basis));
   if (status) {
     rows.push(
       h(
@@ -385,7 +376,7 @@ function costCard(h, d, t, status) {
       ),
     );
   }
-  if (d.live_estimate && d.cost_is_estimate) {
+  if (d.cost_is_estimate) {
     rows.push(
       h(
         "div",
@@ -426,9 +417,9 @@ function costCard(h, d, t, status) {
       { style: { display: "flex", flexDirection: "column", gap: "2px" } },
       statRow(h, translate(t, "input"), tokenText(d, "input", t)),
       statRow(h, translate(t, "output"), tokenText(d, "output", t)),
-      statRow(h, translate(t, "cacheRead"), tokenText(d, "cache_read", t)),
-      statRow(h, translate(t, "cacheWrite"), tokenText(d, "cache_write", t)),
-      statRow(h, translate(t, "reasoning"), tokenText(d, "reasoning", t)),
+      tokenText(d, "cache_read", t) === "0" ? null : statRow(h, translate(t, "cacheRead"), tokenText(d, "cache_read", t)),
+      tokenText(d, "cache_write", t) === "0" ? null : statRow(h, translate(t, "cacheWrite"), tokenText(d, "cache_write", t)),
+      tokenText(d, "reasoning", t) === "0" ? null : statRow(h, translate(t, "reasoning"), tokenText(d, "reasoning", t)),
       statRow(h, translate(t, "total"), tokenText(d, "total", t)),
     ),
   );
@@ -465,7 +456,7 @@ function costCard(h, d, t, status) {
                   m.model,
                 ),
               ),
-              h("span", { style: { fontVariantNumeric: "tabular-nums" } }, costText(Object.assign({}, d, m), m.cost, undefined, t)),
+              h("span", { style: { fontVariantNumeric: "tabular-nums" } }, costText(m, m.cost, undefined, t)),
             ),
             h(
               "div",
@@ -513,7 +504,7 @@ function costCard(h, d, t, status) {
 }
 
 // tooltipBody renders the popover contents for the current fetch state.
-function savedTooltipBody(h, ui, state, t) {
+function savedTooltipBody(h, ui, state, t, locale) {
   var header = headerRow(h, t);
   if (state.loading && state.data) {
     return h(
@@ -553,21 +544,21 @@ function savedTooltipBody(h, ui, state, t) {
   if (d.tokscale && d.tokscale.installed === false) {
     return stateShell(h, header, translate(t, "tokscaleUnavailable"));
   }
-  if (!d.acp_session_id) return stateShell(h, header, translate(t, "noAgentTranscript"));
+  if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
   if (!d.found) return stateShell(h, header, translate(t, "noRecordedUsage"));
   return h(
     "div",
     { style: { display: "flex", flexDirection: "column", gap: "6px" } },
     costCard(h, d, t),
     d.last_refresh
-      ? h("div", { style: { fontSize: "10px", opacity: 0.65 } }, translate(t, "savedAt", { values: { date: d.last_refresh } }))
+      ? h("div", { style: { fontSize: "10px", opacity: 0.65 } }, translate(t, d.stale ? "staleAt" : "savedAt", { values: { date: formatImportTimestamp(d.last_refresh, locale) } }))
       : null,
     d.error ? h("div", { style: { fontSize: "11px", color: COLOR.red } }, translate(t, "refreshFailed", { values: { error: d.error } })) : null,
   );
 }
 
 
-function tooltipBody(h, ui, state, t) {
+function tooltipBody(h, ui, state, t, locale) {
   var header = headerRow(h, t);
   var d = state.data;
   var hasCost = d && d.found && !(d.tokscale && d.tokscale.installed === false);
@@ -646,17 +637,17 @@ function tooltipBody(h, ui, state, t) {
   if (!d) return stateShell(h, header, translate(t, "openToLoadCost"));
   if (status && hasCost) return costCard(h, d, t, status);
   if (status && !d.found) return stateShell(h, header, status);
-  if (!d.acp_session_id) return stateShell(h, header, translate(t, "noAgentTranscript"));
+  if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
   if (d.tokscale && d.tokscale.installed === false) {
     return stateShell(h, header, translate(t, "tokscaleUnavailable"));
   }
   if (!d.found) return stateShell(h, header, translate(t, "noRecordedUsage"));
-  return savedTooltipBody(h, ui, state, t);
+  return savedTooltipBody(h, ui, state, t, locale);
 }
 // inlineCost is the small coloured amount shown next to the icon once loaded,
 // so the chat bar "says the cost" without needing to open the popover.
 function inlineCost(h, d) {
-  if (!d || !d.found || d.cost_known === false || (d.tokscale && d.tokscale.installed === false)) return null;
+  if (!d || !d.found || (d.cost_known === false && !partialPrice(d)) || (d.tokscale && d.tokscale.installed === false)) return null;
   return h(
     "span",
     {
@@ -665,10 +656,10 @@ function inlineCost(h, d) {
         fontSize: "11px",
         fontWeight: 600,
         fontVariantNumeric: "tabular-nums",
-        color: tierColor(d.cost, d.warn_threshold, d.high_threshold),
+        color: tierColor(displayPrice(d), d.warn_threshold, d.high_threshold),
       },
     },
-    (d.cost_is_estimate ? "≈" : "") + fmtUSD(d.cost),
+    costText(d,d.cost),
   );
 }
 
@@ -1081,8 +1072,8 @@ function makeSessionCostAction(host) {
     );
 
     var loaded = visibleState.data;
-    var iconColor = loaded && loaded.found && loaded.cost_known !== false ? tierColor(loaded.cost, loaded.warn_threshold, loaded.high_threshold) : undefined;
-    var hasInlineCost = loaded && loaded.found && loaded.cost_known !== false && !(loaded.tokscale && loaded.tokscale.installed === false);
+    var iconColor = loaded && loaded.found && (loaded.cost_known !== false || partialPrice(loaded)) ? tierColor(displayPrice(loaded), loaded.warn_threshold, loaded.high_threshold) : undefined;
+    var hasInlineCost = loaded && loaded.found && (loaded.cost_known !== false || partialPrice(loaded)) && !(loaded.tokscale && loaded.tokscale.installed === false);
 
     function onTriggerClick() {
       pinnedRef.current = stateMatchesActive ? !pinnedRef.current : true;
@@ -1101,7 +1092,7 @@ function makeSessionCostAction(host) {
             id: "session-cost-action",
             label: actionLabel,
             icon: coinsIcon(h, 16, iconColor),
-            text: hasInlineCost ? (loaded.cost_is_estimate ? "≈" : "") + fmtUSD(loaded.cost) : undefined,
+            text: hasInlineCost ? costText(loaded,loaded.cost) : undefined,
             tone: actionTone,
             pressed: visiblePinned,
             tooltip: "",
@@ -1189,7 +1180,7 @@ function makeSessionCostAction(host) {
                 : {},
             ),
           },
-          tooltipBody(h, ui, visibleState, t),
+          tooltipBody(h, ui, visibleState, t, translation && translation.locale),
           visiblePinned
             ? (function () {
                 var failed =
@@ -1227,8 +1218,25 @@ function makeSessionCostAction(host) {
 
 var IMPORT_TRANSLATIONS = {
   en: {
-    importTitle: "Import historical usage",
-    importDescription: "Read existing local tokscale sessions into the Token Usage page.",
+    importTitle: "Import past usage",
+    statsLink: "Open Stats ↗",
+    details: "Activity details",
+    advanced: "Advanced",
+    inventory: "Checking local sessions",
+    reading: "Reading local usage and saving batches",
+    publishing: "Publishing usage to Stats",
+    attempt: "Attempt {{n}} of {{limit}}",
+    timeoutStopped: "The operation timed out. Resume to retry from the last checkpoint.",
+    timeoutNotice: "The previous read timed out. Retrying automatically.",
+    units: "{{n}} of {{total}} sources",
+    elapsed: "Elapsed {{duration}}",
+    noEta: "ETA unavailable",
+    lastProgress: "Last progress {{date}}",
+    stalled: "No new progress for over a minute. Waiting for the current operation.",
+    command: "Embedded reader · source-reader <scoped request>",
+    savedChunks: "{{n}} batches accepted · {{bytes}} bytes staged",
+    resumeNotice: "You can leave this page. Kandev resumes unfinished imports after a restart.",
+    importDescription: "Save token counts and costs from eligible local sessions in the Kandev database. Open Stats to see spending by day and model. Your original sessions stay in place.",
     importWorkspace: "Workspace",
     importNoWorkspace: "No workspace is available.",
     importNotStarted: "History has not been imported.",
@@ -1241,7 +1249,7 @@ var IMPORT_TRANSLATIONS = {
     importFailedGeneric: "Import stopped.",
     importFailedHint: "Check tokscale and try again.",
     importCancelled: "Import was cancelled.",
-    importDisabled: "Enable Collect statistics and save changes.",
+    importDisabled: "Turn on automatic tracking and save changes to import past usage.",
     importActionDisabled: "Import disabled",
     importCollectionStopped: "Import stopped because collection was turned off.",
     importCollectionCheckFailed: "Could not check Collect statistics. Refresh settings before importing.",
@@ -1281,15 +1289,15 @@ var IMPORT_TRANSLATIONS = {
     importReconciliationRunning: "Reconciliation is running.",
     importReconciliationQueued: "Reconciliation is waiting to start.",
     importReconciliationFailed: "Reconciliation failed. Try again.",
-    importReconcileNow: "Reconcile now",
-    importRebuildHistory: "Rebuild history",
+    importReconcileNow: "Check for new usage",
+    importRebuildHistory: "Rebuild usage history",
     importRebuildTitle: "Rebuild usage history?",
     importRebuildDescription: "Re-read existing coverage for {{workspace}} over {{periods}}. This can take time.",
     importNoCoverage: "No existing coverage",
     importRebuildConfirm: "Rebuild history",
     importRebuildCancel: "Cancel",
     importRebuildPeriodSeparator: ", ",
-    importStart: "Import history",
+    importStart: "Import past usage",
     importResume: "Resume",
     importAgain: "Import again",
     importCancel: "Cancel import",
@@ -1297,8 +1305,25 @@ var IMPORT_TRANSLATIONS = {
     importError: "Could not load import status. Refresh settings and try again.",
   },
   "pt-pt": {
-    importTitle: "Importar utilização histórica",
-    importDescription: "Lê sessões locais existentes do tokscale para a página Token Usage.",
+    importTitle: "Importar utilização anterior",
+    statsLink: "Abrir Estatísticas ↗",
+    details: "Detalhes da atividade",
+    advanced: "Avançado",
+    inventory: "A verificar sessões locais",
+    reading: "A ler a utilização local e a guardar lotes",
+    publishing: "A publicar nas Estatísticas",
+    attempt: "Tentativa {{n}} de {{limit}}",
+    timeoutStopped: "A operação excedeu o tempo limite. Retome a partir do último ponto guardado.",
+    timeoutNotice: "A leitura anterior excedeu o tempo limite. A tentar novamente.",
+    units: "{{n}} de {{total}} origens",
+    elapsed: "Tempo decorrido {{duration}}",
+    noEta: "Tempo restante desconhecido",
+    lastProgress: "Último progresso {{date}}",
+    stalled: "Sem progresso há mais de um minuto. A aguardar a operação atual.",
+    command: "Leitor integrado · source-reader <pedido limitado>",
+    savedChunks: "{{n}} lotes aceites · {{bytes}} bytes em preparação",
+    resumeNotice: "Pode sair desta página. O Kandev retoma as importações após o reinício.",
+    importDescription: "Guarde os tokens e os custos das sessões locais elegíveis na base de dados do Kandev. Consulte os gastos por dia e modelo nas Estatísticas. As sessões originais permanecem no local.",
     importWorkspace: "Workspace",
     importNoWorkspace: "Não existe nenhum workspace disponível.",
     importNotStarted: "O histórico ainda não foi importado.",
@@ -1311,7 +1336,7 @@ var IMPORT_TRANSLATIONS = {
     importFailedGeneric: "A importação parou.",
     importFailedHint: "Verifique o tokscale e tente novamente.",
     importCancelled: "A importação foi cancelada.",
-    importDisabled: "Ative “Collect statistics” e guarde as alterações.",
+    importDisabled: "Ative a recolha automática e guarde as alterações para importar a utilização anterior.",
     importActionDisabled: "Importação desativada",
     importCollectionStopped: "A importação parou porque “Collect statistics” foi desativada.",
     importCollectionCheckFailed: "Não foi possível verificar “Collect statistics”. Atualize as definições antes de importar.",
@@ -1351,15 +1376,15 @@ var IMPORT_TRANSLATIONS = {
     importReconciliationRunning: "A reconciliação está em curso.",
     importReconciliationQueued: "A reconciliação está a aguardar para começar.",
     importReconciliationFailed: "A reconciliação falhou. Tente novamente.",
-    importReconcileNow: "Reconciliar agora",
-    importRebuildHistory: "Reconstruir histórico",
+    importReconcileNow: "Procurar nova utilização",
+    importRebuildHistory: "Reconstruir histórico de utilização",
     importRebuildTitle: "Reconstruir o histórico de utilização?",
     importRebuildDescription: "Voltar a ler a cobertura existente de {{workspace}} para {{periods}}. Esta operação pode demorar.",
     importNoCoverage: "Sem cobertura existente",
     importRebuildConfirm: "Reconstruir histórico",
     importRebuildCancel: "Cancelar",
     importRebuildPeriodSeparator: ", ",
-    importStart: "Importar histórico",
+    importStart: "Importar utilização anterior",
     importResume: "Retomar",
     importAgain: "Importar novamente",
     importCancel: "Cancelar importação",
@@ -1508,7 +1533,8 @@ function makeHistoricalImportSettings(host) {
   var DialogTitle = ui.DialogTitle || null;
   var DialogFooter = ui.DialogFooter || null;
 
-  return function HistoricalImportSettings() {
+  return function HistoricalImportSettings(props) {
+    var revision = props && props.slotProps && props.slotProps.savedRevision;
     var translation = host.i18n && host.i18n.useTranslation
       ? host.i18n.useTranslation()
       : { t: function (key) { return key; } };
@@ -1531,10 +1557,11 @@ function makeHistoricalImportSettings(host) {
     var workspaceId = selectedState[0];
     var setWorkspaceId = selectedState[1];
     var workspaceScopeRef = React.useRef({ workspaceId: workspaceId, generation: 0 });
-    if (workspaceScopeRef.current.workspaceId !== workspaceId) {
+    if (workspaceScopeRef.current.workspaceId !== workspaceId || workspaceScopeRef.current.revision !== revision) {
+
       workspaceScopeRef.current = {
         workspaceId: workspaceId,
-        generation: workspaceScopeRef.current.generation + 1,
+        generation: workspaceScopeRef.current.generation + 1, revision: revision,
       };
     }
     var displayWorkspaceLabels = visibleWorkspaceLabels(workspaceIds, workspaceLabels);
@@ -1591,7 +1618,7 @@ function makeHistoricalImportSettings(host) {
       setError("");
       setBusy(false);
       setConfirmRebuild(false);
-    }, [workspaceId]);
+    }, [workspaceId, revision]);
 
     React.useEffect(function () {
       var cancelled = false;
@@ -1625,7 +1652,7 @@ function makeHistoricalImportSettings(host) {
         cancelled = true;
         if (timer !== null) clearTimeout(timer);
       };
-    }, [workspaceId, poll]);
+    }, [workspaceId, poll, revision]);
 
     var importActive = Boolean(status && (status.status === "running" || status.status === "preparing" || status.status === "queued"));
     var reconciliation = status && status.reconciliation && typeof status.reconciliation === "object" ? status.reconciliation : {};
@@ -1638,7 +1665,7 @@ function makeHistoricalImportSettings(host) {
     var coverageGaps = normalizedCoverageRanges(status && status.coverage_gaps);
     var rebuildRanges = normalizedCoverageRanges(importedRanges.concat(collectedRanges));
     var hasCoverage = rebuildRanges.length > 0;
-    var actionUnavailable = busy || importActive || reconciliationActive || collectionDisabled || collectionSettingUnknown || !workspaceId;
+    var actionUnavailable = !status || busy || importActive || reconciliationActive || collectionDisabled || collectionSettingUnknown || !workspaceId;
 
     function runAction(action) {
       if (!workspaceId || busy || !host.api || !host.api.invokeAction) return;
@@ -1665,7 +1692,8 @@ function makeHistoricalImportSettings(host) {
     }
 
     var active = importActive;
-    var daily = Boolean(status && status.status === "running" && status.phase === "daily");
+    var activity = status && status.progress && status.progress.stage ? status.progress : null;
+    var daily = Boolean(!activity && status && status.status === "running" && status.phase === "daily");
     var daysDone = status && typeof status.days_done === "number" ? status.days_done : 0;
     var daysTotal = status && typeof status.days_total === "number" ? status.days_total : 0;
     var sessionsFound = status && typeof status.sessions_found === "number" ? status.sessions_found : 0;
@@ -1693,6 +1721,35 @@ function makeHistoricalImportSettings(host) {
     var progressLabel = importTranslation(t, "importDayProgress", { done: daysDone, total: daysTotal });
     var progressPercent = daysTotal > 0 ? Math.max(0, Math.min(100, Math.round((daysDone / daysTotal) * 100))) : 0;
     var eta = status && typeof status.eta_seconds === "number" ? importDuration(t, status.eta_seconds) : "";
+    var activityPanel = null;
+    if (activity && status.status === "failed" && !collectionDisabled) {
+      var failedStage = ["inventory", "reading", "publishing"].indexOf(activity.stage) >= 0 ? activity.stage : "inventory";
+      statusMessage += " " + importTranslation(t, failedStage);
+      if (status.timed_out) statusMessage += " " + importTranslation(t, "timeoutStopped");
+    }
+    if (activity && status.status === "running") {
+      var stageKey = ["inventory","reading","publishing"].indexOf(activity.stage) >= 0 ? activity.stage : "inventory";
+      var measured = activity.total > 0 && stageKey !== "publishing";
+      var delayed = Date.now() - Date.parse(activity.updated_at) > 60000;
+      var elapsed = importDuration(t, (Date.now() - Date.parse(status.started_at)) / 1000);
+      statusMessage = importTranslation(t, stageKey);
+      var units = measured ? importTranslation(t,"units",{n:activity.done,total:activity.total}) : "";
+      activityPanel = h("div", {style:{display:"grid",gap:"9px",fontSize:"12px",overflowWrap:"anywhere"}},
+        h("div",{style:{display:"flex",justifyContent:"space-between",flexWrap:"wrap",gap:"8px"}},
+          units ? h("span", null, units) : null,
+          elapsed ? h("span", null, importTranslation(t, "elapsed", {duration: elapsed})) : null,
+          h("span", null, eta && !delayed && !status.timed_out ? importTranslation(t, "importEta", {duration: eta}) : importTranslation(t, "noEta"))),
+        Progress ? h(Progress,{value:measured ? Math.min(100,activity.done*100/activity.total) : undefined,"aria-label":units||statusMessage}) : null,
+        status.timed_out ? h("div",{role:"status",style:{color:COLOR.amber}},importTranslation(t,"timeoutNotice")) : null,
+        delayed ? h("div",null,importTranslation(t,"stalled")) : null,
+        h("details",null,h("summary",{style:{cursor:"pointer"}},importTranslation(t,"details")),
+          h("div",{style:{fontVariantNumeric:"tabular-nums",lineHeight:1.75,opacity:0.8}},
+            h("div",null,importTranslation(t,"attempt",{n:status.attempt,limit:status.attempt_limit})),
+            h("div",null,importTranslation(t,"lastProgress",{date:formatImportTimestamp(activity.updated_at,locale)})),
+            stageKey!=="publishing"?h("code",null,importTranslation(t,"command")):null,
+            h("div",null,importTranslation(t,"savedChunks",{n:activity.chunks||0,bytes:(activity.bytes || 0).toLocaleString(locale)})))),
+        h("span",{style:{opacity:0.75}},importTranslation(t,"resumeNotice")));
+    }
     var collectionStartedAt = status && status.collection_started_at;
     var lastCollectedAt = reconciliation.last_collected_at;
     var lastCheckedAt = reconciliation.last_attempt_at;
@@ -1723,9 +1780,9 @@ function makeHistoricalImportSettings(host) {
     } else if (collectionDisabled || collectionSettingUnknown) {
       action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: true }, importTranslation(t, "importActionDisabled"));
     } else if (status && (status.status === "failed" || status.status === "disabled")) {
-      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: actionUnavailable, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, "importResume"));
+      action = h(Button, { type: "button", variant: "default", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: actionUnavailable, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, "importResume"));
     } else {
-      action = h(Button, { type: "button", variant: "outline", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: actionUnavailable, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, status && (status.status === "completed" || status.status === "incomplete" || status.status === "cancelled") ? "importAgain" : "importStart"));
+      action = h(Button, { type: "button", variant: "default", size: "sm", className: "min-h-11 w-full cursor-pointer md:w-auto", disabled: actionUnavailable, onClick: function () { runAction("historical-import-start"); } }, importTranslation(t, status && (status.status === "completed" || status.status === "incomplete" || status.status === "cancelled") ? "importAgain" : "importStart"));
     }
     var maintenanceDisabled = actionUnavailable || !hasCoverage || !status || status.status === "unsupported";
     var reconcileAction = status && status.status !== "unsupported"
@@ -1772,7 +1829,9 @@ function makeHistoricalImportSettings(host) {
         : null;
     var children = [
       h(CardHeader, { key: "header" },
-        h(CardTitle, null, importTranslation(t, "importTitle")),
+        h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",gap:"10px",flexWrap:"wrap"}},
+          h(CardTitle, null, importTranslation(t, "importTitle")),
+          workspaceId && status && status.status!=="unsupported" ? h("a",{href:"/stats/token-usage?range=all&workspace="+encodeURIComponent(workspaceId),className:"text-sm font-medium text-primary hover:underline"},importTranslation(t,"statsLink")) : null),
         h("p", { style: { fontSize: "12px", opacity: 0.7, margin: 0 } }, importTranslation(t, "importDescription"))),
       h(CardContent, { key: "content", style: { display: "flex", flexDirection: "column", gap: "12px" } },
         workspaceIds.length > 1 && Select && SelectTrigger && SelectContent && SelectItem
@@ -1815,7 +1874,7 @@ function makeHistoricalImportSettings(host) {
               importedRangeText
                 ? h("span", null, importTranslation(t, "importImportedRange", { ranges: importedRangeText }))
                 : null,
-              !importedRanges.length && status.collection_enabled === true
+              !active && collectionStartedAt && !importedRanges.length && status.collection_enabled === true
                 ? h("span", null, importTranslation(t, "importEarlierHistory"))
                 : null,
               collectedRangeText
@@ -1831,15 +1890,15 @@ function makeHistoricalImportSettings(host) {
                 ? h("span", null, importTranslation(t, "importLastSuccessfulCheck", { value: formatImportTimestamp(lastSuccessfulCheckAt, locale) }))
                 : null)
           : null,
-        daily && Progress
+        activityPanel || (daily && Progress
           ? h(Progress, { value: progressPercent, max: 100, "aria-label": progressLabel, "aria-valuetext": progressLabel })
           : (active || reconciliationActive) && Progress
             ? h(Progress, { "aria-label": statusMessage })
-            : null,
+            : null),
         daily
           ? h("div", { style: { fontSize: "12px", opacity: 0.75 } }, progressLabel)
           : null,
-        showCounts
+        showCounts && !activityPanel
           ? h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "6px 12px", fontSize: "12px", opacity: 0.8 } },
               h("span", null, importTranslation(t, "importSessionsFound") + ": " + sessionsFound),
               h("span", null, importTranslation(t, "importSessionsImported") + ": " + sessionsImported),
@@ -1868,7 +1927,8 @@ function makeHistoricalImportSettings(host) {
         error
           ? h("div", { style: { color: COLOR.red, fontSize: "12px" } }, importTranslation(t, "importError", { message: error }))
           : null,
-        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px" } }, action, reconcileAction, rebuildAction),
+        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px" } }, action, hasCoverage && !active ? reconcileAction : null),
+        hasCoverage && !active && rebuildAction ? h("details",null,h("summary",{className:"cursor-pointer text-sm"},importTranslation(t,"advanced")),rebuildAction) : null,
         rebuildDialog
       ),
     ];

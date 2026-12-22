@@ -72,6 +72,9 @@ type importTargetCoverage struct {
 // historicalImportState is the schema version 3 checkpoint. It holds run
 // position and counts only, never usage amounts or transcript content.
 type historicalImportState struct {
+	Cursor                        *importCursor              `json:"source_cursor_v1,omitempty"`
+	Progress                      importProgress             `json:"progress,omitempty"`
+	CompletedSources              int                        `json:"completed_sources,omitempty"`
 	RunID                         string                     `json:"run_id,omitempty"`
 	SchemaVersion                 int                        `json:"schema_version"`
 	WorkspaceID                   string                     `json:"workspace_id"`
@@ -379,6 +382,13 @@ func (p *plugin) cancelHistoricalImport(ctx context.Context, workspaceID string)
 		p.importActive.cancel()
 	}
 	p.importMu.Unlock()
+	if state.Status == importStatusCancelled && state.Cursor != nil && state.Cursor.Generation != "" && state.PendingOwnershipSeal == nil {
+		if api, ok := pluginsdk.HostUsageOwnership(p.Host()); ok {
+			abortCtx, cancel := context.WithTimeout(ctx, pendingOwnershipCancelCallTimeout)
+			_, _ = api.AbortGeneration(abortCtx, state.Cursor.Generation)
+			cancel()
+		}
+	}
 	if state.PendingOwnershipSeal != nil {
 		state = p.finishCancelledImportOwnershipSeal(workspaceID, state)
 	}
@@ -778,7 +788,13 @@ func (p *plugin) runImportOwnershipGeneration(ctx context.Context, workspaceID s
 		Requested: state.ReconstructLegacyObservations, ProvenBindings: proofs,
 		Pending: state.PendingOwnershipSeal,
 	}
+	if state.PendingOwnershipSeal == nil {
+		reconstruction.Batch = p.newImportBatch(state)
+	}
 	reconstruction.PersistPending = func(pending pendingOwnershipSeal) error {
+		state.Cursor = nil
+		state.Progress.Stage = "publishing"
+		state.Progress.ETA = 0
 		state.PendingOwnershipSeal = &pending
 		return p.saveHistoricalImportState(ctx, workspaceID, *state)
 	}
@@ -789,17 +805,19 @@ func (p *plugin) runImportOwnershipGeneration(ctx context.Context, workspaceID s
 		state.PendingOwnershipSeal = nil
 		return p.saveHistoricalImportState(ctx, workspaceID, *state)
 	}
-	readCtx, cancel := context.WithTimeout(ctx, importSourceReadBudget)
+	readCtx := ctx
 	stream, err := p.collectOwnershipUsageOnSnapshotWithReconstruction(
 		readCtx, workspaceID, expected, nil, admittedBindings, usageCoverage{}, coverageOverrides, false,
 		reportPriorityImport, importSourceReadBudget,
 		reconstruction,
 	)
-	cancel()
 	if ctx.Err() != nil {
 		return importFinish(importStatusCancelled, nil)
 	}
 	if err != nil {
+		if errors.Is(err, errInventoryChanged) || errors.Is(err, errUsageScopeChanged) || (state.Cursor != nil && len(state.Cursor.Rows) == 0) {
+			state.Cursor = nil
+		}
 		if stream.LegacyReconstructionRequired || errors.Is(err, errUsageOwnershipLegacyReconstructionRequired) {
 			state.LegacyReconstructionRequired = true
 		}

@@ -157,7 +157,14 @@ func (c *reportCoordinator) startNextLocked() {
 	call := c.queued[selected]
 	c.queued = append(c.queued[:selected], c.queued[selected+1:]...)
 	call.queued = false
-	runCtx, cancel := context.WithTimeout(context.Background(), call.timeout)
+	var runCtx context.Context
+	var cancel context.CancelFunc
+	if call.timeout < 0 {
+		// Import has a per-operation watchdog and bounded reader calls.
+		runCtx, cancel = context.WithCancel(context.Background())
+	} else {
+		runCtx, cancel = context.WithTimeout(context.Background(), call.timeout)
+	}
 	call.cancel = cancel
 	c.inFlight = call
 	go c.execute(call, runCtx)
@@ -200,6 +207,9 @@ func (c *reportCoordinator) wait(ctx context.Context, call *reportCall) (any, er
 			}
 		}
 		c.mu.Unlock()
+		if call.timeout < 0 {
+			<-call.done
+		}
 		return nil, ctx.Err()
 	}
 }

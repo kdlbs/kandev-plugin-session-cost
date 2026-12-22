@@ -32,6 +32,7 @@ type usageOwnershipTargetSnapshot struct {
 }
 
 type sourceOwnershipReconstruction struct {
+	Batch          *importBatch
 	Requested      bool
 	ProvenBindings map[string]sourceOwnershipLegacyProof
 	Pending        *pendingOwnershipSeal
@@ -187,7 +188,20 @@ func (p *plugin) collectOwnershipUsageOnSnapshotWithReader(
 	run runner,
 	reconstruction *sourceOwnershipReconstruction,
 ) (sourceOwnershipStreamResult, error) {
-	result, err := p.ownershipCoordinator().submit(ctx, priority, timeout, "", func(runCtx context.Context) (any, error) {
+	var batch *importBatch
+	if reconstruction != nil {
+		batch = reconstruction.Batch
+	}
+	budget := timeout
+	if batch != nil {
+		budget = -1
+	}
+	result, err := p.ownershipCoordinator().submit(ctx, priority, budget, "", func(runCtx context.Context) (any, error) {
+		if batch != nil {
+			scoped, stop := batch.watch(runCtx, timeout)
+			defer stop()
+			runCtx = scoped
+		}
 		return p.collectOwnershipUsageOnSnapshotNow(runCtx, workspaceID, expectedSnapshot, requested, admittedBindings, coverage, coverageOverrides, forceReplace, priority, timeout, readerBinary, run, reconstruction)
 	})
 	if err != nil {
@@ -658,8 +672,16 @@ func stageSourceOwnershipGenerationWithOptions(
 ) (streamResult sourceOwnershipStreamResult, returnErr error) {
 	reconstructLegacy := reconstruction != nil && reconstruction.Requested
 	beginStarted := time.Now()
+	var batch *importBatch
+	if reconstruction != nil {
+		batch = reconstruction.Batch
+	}
+	requestID := pluginsdk.NewUsageOwnershipRequestIDV1()
+	if batch != nil {
+		requestID = batch.cursor.Request
+	}
 	generation, err := api.BeginGeneration(ctx, pluginsdk.UsageOwnershipGenerationBeginRequestV1{
-		RequestID: pluginsdk.NewUsageOwnershipRequestIDV1(), WorkspaceID: workspaceID,
+		RequestID: requestID, WorkspaceID: workspaceID,
 		TargetSnapshotID: snapshot.SnapshotID, TargetSnapshotUpperBound: snapshot.SnapshotUpperBound,
 		ReconstructLegacyObservations: reconstructLegacy,
 	})
@@ -669,6 +691,9 @@ func stageSourceOwnershipGenerationWithOptions(
 	}
 	beginErr := error(nil)
 	if generation.Status != pluginsdk.UsageOwnershipStatusAcceptedV1 {
+		if batch != nil && generation.Status == pluginsdk.UsageOwnershipStatusAbortedV1 {
+			return streamResult, errInventoryChanged
+		}
 		beginErr = usageOwnershipStatusError(generation.Status, "Host did not accept usage ownership staging")
 		logUsageOwnershipDiagnostic(usageOwnershipDiagnostic{Stage: "begin", Outcome: "failed", Err: beginErr, HostResult: generation.Status, Elapsed: time.Since(beginStarted)})
 		return streamResult, beginErr
@@ -679,10 +704,22 @@ func stageSourceOwnershipGenerationWithOptions(
 		if !abortGeneration {
 			return
 		}
+		if batch != nil {
+			batch.cursor.Rows = nil
+		}
 		abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_, _ = api.AbortGeneration(abortCtx, generation.GenerationID)
 	}()
+	if batch != nil {
+		if batch.cursor.Generation != "" && batch.cursor.Generation != generation.GenerationID {
+			return streamResult, errInventoryChanged
+		}
+		batch.cursor.Generation = generation.GenerationID
+		if err := batch.progress(ctx, "inventory", 0, len(targets), streamResult); err != nil {
+			return streamResult, err
+		}
+	}
 	streamResult.LegacyReconstructionRequired = generation.LegacyReconstructionRequired
 	if generation.LegacyReconstructionRequired {
 		if !reconstructLegacy {
@@ -724,6 +761,9 @@ func stageSourceOwnershipGenerationWithOptions(
 			return err
 		}
 		lastHostResult = result.Status
+		if batch != nil && batch.tick != nil {
+			batch.tick()
+		}
 		if result.Status != pluginsdk.UsageOwnershipStatusAcceptedV1 || result.AcceptedPageIndex != manifestPageIndex {
 			return usageOwnershipStatusError(result.Status, "Host did not acknowledge the usage ownership manifest page")
 		}
@@ -760,6 +800,9 @@ func stageSourceOwnershipGenerationWithOptions(
 			return err
 		}
 		lastHostResult = result.Status
+		if batch != nil && batch.tick != nil {
+			batch.tick()
+		}
 		if result.Status != pluginsdk.UsageOwnershipStatusAcceptedV1 || result.AcceptedChunkIndex != chunk.ChunkIndex ||
 			!bytesEqual(result.SourceHandle, chunk.SourceHandle) || result.SubjectBinding != chunk.SubjectBinding {
 			return usageOwnershipStatusError(result.Status, "Host did not acknowledge the usage ownership claim chunk")
@@ -768,9 +811,16 @@ func stageSourceOwnershipGenerationWithOptions(
 	}
 	streamStarted := time.Now()
 	stream, err := streamCombinedSourceOwnershipClaims(ctx, configuredCommand, run, targets, readerBinary, generation.NamespaceKey,
-		sourceOwnershipMetadataLimit, claimSink, manifestSink)
+		sourceOwnershipMetadataLimit, claimSink, manifestSink, batch)
 	stream.LegacyReconstructionRequired = generation.LegacyReconstructionRequired
 	if err != nil {
+		if context.Cause(ctx) == context.DeadlineExceeded {
+			err = context.DeadlineExceeded
+		}
+		if batch != nil && len(batch.cursor.Rows) > 0 && !errors.Is(err, errInventoryChanged) && !errors.Is(err, errUsageScopeChanged) {
+			abortGeneration = false
+
+		}
 		hostResult := ""
 		if stream.FailureStage == "claim_stage" || stream.FailureStage == "manifest_stage" {
 			hostResult = lastHostResult
