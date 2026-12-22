@@ -508,7 +508,6 @@ mod tests {
         records.join("\n") + "\n"
     }
 
-
     #[test]
     fn mirrored_action_records_count_once() {
         let usage = usage_json(1000, 200, 100, 300, 50);
@@ -554,7 +553,6 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn normalization_keeps_subsets_counted_once() {
@@ -626,7 +624,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn unknown_store_version_fails_closed() {
         let dir = write_store("mistral.vibe.unified-session-store/v2", &[]);
@@ -652,7 +649,6 @@ mod tests {
         assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Missing);
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn mismatched_session_id_fails_closed() {
@@ -692,7 +688,6 @@ mod tests {
         assert!(outcome.completions.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     fn meta_with_model(model: &str) -> String {
         json!({

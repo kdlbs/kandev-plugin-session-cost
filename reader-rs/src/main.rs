@@ -3233,7 +3233,6 @@ mod tests {
         }
     }
 
-
     /// Builds an isolated environment with a Vibe home and custom pricing for
     /// "mistral-5-0-flash": input $2/M, output $10/M, cache read $0.5/M,
     /// cache write $3/M.
@@ -3695,7 +3694,6 @@ mod tests {
             "unknown model attribution marks price coverage incomplete"
         );
     }
-
 
     fn vibe_claim_request(id: &str, namespace_key: &[u8], spool_path: &Path, rank: Option<u64>, handle: Option<Vec<u8>>) -> Request {
         let mut target = serde_json::json!({

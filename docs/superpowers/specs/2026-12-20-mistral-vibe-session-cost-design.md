@@ -99,6 +99,12 @@ cost rather than emitting zero; `Entry.cost` therefore needs optional presence
 semantics. Journal rotation is a hard coverage limit: old records that Vibe has
 deleted cannot be reconstructed, and retained history must show the gap.
 
+Live responses report coverage as `complete`, `partial`, `missing`, or
+`unsupported` (unknown store format). A store that exists but whose records are
+incomplete (rotated journal) fails closed with `report_state: failed`,
+`report_error: unavailable`, and coverage `incomplete` — a contract addition
+recorded here; the UI bundle does not project the coverage field.
+
 ## Files likely touched
 
 - `reader-rs/src/main.rs` and Rust fixtures/tests.
