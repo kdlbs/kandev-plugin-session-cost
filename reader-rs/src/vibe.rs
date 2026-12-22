@@ -24,6 +24,15 @@ use crate::{read_bounded_jsonl_record, BoundedRecordRead, MAX_JSONL_RECORD_BYTES
 /// fails closed.
 pub const VIBE_STORE_FORMAT: &str = "mistral.vibe.unified-session-store/v1";
 
+/// Highest `store_format_minor` this reader understands. Minor 11 means
+/// gzip-compressed pooled chunks only, which this reader never reads (usage
+/// comes from journal records and generations manifests), so it remains
+/// readable. Minor 12 introduces the append-only log layout this reader
+/// cannot parse, and Vibe itself rejects stores above its own readable
+/// ceiling: anything higher fails closed as unsupported so a future minor
+/// bump that carries usage in a new layout is never silently misread.
+const MAX_READABLE_STORE_FORMAT_MINOR: u64 = 11;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VibeStoreStatus {
     Ready,
@@ -76,7 +85,8 @@ pub struct VibeSubsetError;
 
 /// Reads the store format gate from the `CURRENT` file. A missing or
 /// unparseable `CURRENT` means this is not a Vibe store; a present file with
-/// an unknown `store_format` fails closed as unsupported. The store must
+/// an unknown `store_format`, or a `store_format_minor` above this reader's
+/// ceiling, fails closed as unsupported. The store must
 /// also declare the session its directory name claims — a missing or
 /// mismatched `session_id` fails closed so usage is never attributed to the
 /// wrong session.
@@ -92,6 +102,15 @@ pub fn vibe_store_status(dir: &Path) -> VibeStoreStatus {
     match current.get("store_format").and_then(Value::as_str) {
         Some(VIBE_STORE_FORMAT) => {}
         _ => return VibeStoreStatus::Unsupported,
+    }
+    // A minor above this reader's ceiling fails closed; a non-integer or
+    // absent minor leaves behavior unchanged.
+    if current
+        .get("store_format_minor")
+        .and_then(Value::as_u64)
+        .is_some_and(|minor| minor > MAX_READABLE_STORE_FORMAT_MINOR)
+    {
+        return VibeStoreStatus::Unsupported;
     }
     let declared = current.get("session_id").and_then(Value::as_str);
     let claimed = dir.file_name().and_then(|name| name.to_str());
@@ -133,6 +152,24 @@ pub fn normalize_vibe_usage(usage: &VibeUsage) -> Result<TokenBreakdown, VibeSub
     })
 }
 
+/// Reads `snapshot_sequence` from `CURRENT`: the number of generations Vibe
+/// has published. Absent or unparseable counts as 0, matching a fresh store
+/// that has published nothing yet — Vibe creates the journal and generations
+/// directories lazily at the first publish, so their absence is only
+/// legitimate when no generation has been published.
+fn read_snapshot_sequence(dir: &Path) -> u64 {
+    let Ok(raw) = fs::read(dir.join("CURRENT")) else {
+        return 0;
+    };
+    let Ok(current) = serde_json::from_slice::<Value>(&raw) else {
+        return 0;
+    };
+    current
+        .get("snapshot_sequence")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// One generation's claim over a journal sequence range, with the model its
 /// runtime state recorded.
 struct VibeSegment {
@@ -151,20 +188,49 @@ pub fn parse_vibe_store(dir: &Path) -> VibeParseOutcome {
     }
 
     let session_model = read_session_model(dir);
-    let segments = read_segments(dir);
+    let snapshot_sequence = read_snapshot_sequence(dir);
+    let mut incomplete_records = 0u64;
+    let segments = read_segments(dir, snapshot_sequence, &mut incomplete_records);
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut completions = Vec::new();
-    let mut incomplete_records = 0u64;
 
-    let mut journal_files: Vec<std::path::PathBuf> = fs::read_dir(dir.join("journal"))
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Fail closed on unreadable or missing history. A store whose CURRENT
+    // declares published generations (snapshot_sequence > 0) must still have
+    // its journal directory on disk with records in it; any read failure, or
+    // a missing or empty directory where history is expected, marks coverage
+    // incomplete instead of presenting partial usage as complete. Only a
+    // fresh store's missing directory (snapshot_sequence 0) is benign.
+    let mut journal_files: Vec<std::path::PathBuf> = Vec::new();
+    match fs::read_dir(dir.join("journal")) {
+        Ok(rd) => {
+            let mut entry_error = false;
+            for entry in rd {
+                match entry {
+                    Ok(entry) => {
+                        let path = entry.path();
+                        if path.extension().is_some_and(|e| e == "jsonl") {
+                            journal_files.push(path);
+                        }
+                    }
+                    Err(_) => entry_error = true,
+                }
+            }
+            if entry_error {
+                incomplete_records += 1;
+            }
+            if journal_files.is_empty() && snapshot_sequence > 0 {
+                // History was expected but no journal records survive:
+                // rotated or deleted away entirely.
+                incomplete_records += 1;
+            }
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound || snapshot_sequence > 0 {
+                incomplete_records += 1;
+            }
+        }
+    }
     journal_files.sort();
 
     // Journal files are numbered per store starting at 1, and Vibe rotation
@@ -334,37 +400,65 @@ fn read_session_model(dir: &Path) -> Option<String> {
 /// Reads per-generation segments: each `generations/*/manifest.json` declares
 /// the journal sequence its recovery segment starts at, and the sibling
 /// `runtime-state.json` records the model in `session_metadata.active_model`.
-fn read_segments(dir: &Path) -> Vec<VibeSegment> {
+/// Uses the same fail-closed rules as the journal read: an unreadable
+/// directory, an entry error, or an empty directory where published history
+/// is expected marks coverage incomplete via `incomplete_records`.
+fn read_segments(
+    dir: &Path,
+    snapshot_sequence: u64,
+    incomplete_records: &mut u64,
+) -> Vec<VibeSegment> {
     let mut segments = Vec::new();
-    let Ok(rd) = fs::read_dir(dir.join("generations")) else {
-        return segments;
-    };
-    for entry in rd.filter_map(|e| e.ok()) {
-        let gen_dir = entry.path();
-        let first_sequence = fs::read(gen_dir.join("manifest.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-            .and_then(|m| {
-                m.get("recovery_journal_segment")
-                    .and_then(|s| s.get("first_sequence"))
-                    .and_then(Value::as_u64)
-            });
-        let Some(first_sequence) = first_sequence else {
-            continue;
-        };
-        let model = fs::read(gen_dir.join("runtime-state.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-            .and_then(|rs| {
-                rs.get("session_metadata")
-                    .and_then(|s| s.get("active_model"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        segments.push(VibeSegment {
-            first_sequence,
-            model,
-        });
+    match fs::read_dir(dir.join("generations")) {
+        Ok(rd) => {
+            let mut entries = 0u64;
+            let mut entry_error = false;
+            for entry in rd {
+                let Ok(entry) = entry else {
+                    entry_error = true;
+                    continue;
+                };
+                entries += 1;
+                let gen_dir = entry.path();
+                let first_sequence = fs::read(gen_dir.join("manifest.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                    .and_then(|m| {
+                        m.get("recovery_journal_segment")
+                            .and_then(|s| s.get("first_sequence"))
+                            .and_then(Value::as_u64)
+                    });
+                let Some(first_sequence) = first_sequence else {
+                    continue;
+                };
+                let model = fs::read(gen_dir.join("runtime-state.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                    .and_then(|rs| {
+                        rs.get("session_metadata")
+                            .and_then(|s| s.get("active_model"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                segments.push(VibeSegment {
+                    first_sequence,
+                    model,
+                });
+            }
+            if entry_error {
+                *incomplete_records += 1;
+            }
+            if entries == 0 && snapshot_sequence > 0 {
+                // History was expected but no generation directories
+                // survive: rotated or deleted away entirely.
+                *incomplete_records += 1;
+            }
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound || snapshot_sequence > 0 {
+                *incomplete_records += 1;
+            }
+        }
     }
     segments.sort_by_key(|s| s.first_sequence);
     segments
@@ -412,17 +506,32 @@ mod tests {
     /// into CURRENT, matching the identity join the reader enforces;
     /// `current_format` controls the version gate.
     fn write_store(current_format: &str, files: &[(&str, String)]) -> std::path::PathBuf {
+        write_store_full(current_format, Some(1), Some(10), files)
+    }
+
+    /// Variant of [`write_store`] with explicit `snapshot_sequence` and
+    /// `store_format_minor` in CURRENT; `None` omits the field entirely.
+    fn write_store_full(
+        current_format: &str,
+        snapshot_sequence: Option<u64>,
+        store_format_minor: Option<u64>,
+        files: &[(&str, String)],
+    ) -> std::path::PathBuf {
         let session_id = unique_session_id();
         let dir = std::env::temp_dir().join(&session_id);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let current = json!({
+        let mut current = json!({
             "generation": "0000000000000001",
             "session_id": session_id,
-            "snapshot_sequence": 1,
             "store_format": current_format,
-            "store_format_minor": 10,
         });
+        if let Some(snapshot_sequence) = snapshot_sequence {
+            current["snapshot_sequence"] = json!(snapshot_sequence);
+        }
+        if let Some(store_format_minor) = store_format_minor {
+            current["store_format_minor"] = json!(store_format_minor);
+        }
         fs::write(dir.join("CURRENT"), current.to_string()).unwrap();
         for (rel, content) in files {
             let path = dir.join(rel);
@@ -610,16 +719,19 @@ mod tests {
     fn invalid_subsets_mark_coverage_incomplete() {
         let bad = usage_json(100, 80, 50, 10, 0);
         let good = usage_json(1000, 0, 0, 300, 0);
-        let dir = write_store(
-            VIBE_STORE_FORMAT,
-            &[(
-                "journal/0000000000000001.jsonl",
-                journal_line(&[
-                    action_result_record(5, "action-bad", &bad),
-                    action_result_record(7, "action-good", &good),
-                ]),
-            )],
-        );
+        let mut files: Vec<(String, String)> = vec![(
+            "journal/0000000000000001.jsonl".to_string(),
+            journal_line(&[
+                action_result_record(5, "action-bad", &bad),
+                action_result_record(7, "action-good", &good),
+            ]),
+        )];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 1, "only the valid record counts");
         assert_eq!(outcome.incomplete_records, 1);
@@ -633,6 +745,37 @@ mod tests {
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.status, VibeStoreStatus::Unsupported);
         assert!(outcome.completions.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- store format minor gate ---------------------------------------------------
+
+    #[test]
+    fn store_format_minor_above_ceiling_fails_closed() {
+        // Minor 12 is the append-only log layout this reader cannot parse;
+        // anything above the readable ceiling must fail closed as
+        // unsupported rather than be silently misread.
+        let dir = write_store_full(VIBE_STORE_FORMAT, Some(1), Some(12), &[]);
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Unsupported);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Unsupported);
+        assert!(outcome.completions.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_format_minor_at_ceiling_remains_readable() {
+        // Minor 11 is gzip-compressed pooled chunks only, which this reader
+        // never reads, so it stays readable.
+        let dir = write_store_full(VIBE_STORE_FORMAT, Some(0), Some(11), &[]);
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Ready);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_format_minor_absent_remains_readable() {
+        let dir = write_store_full(VIBE_STORE_FORMAT, Some(0), None, &[]);
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Ready);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -836,10 +979,16 @@ mod tests {
             }
         })
         .to_string();
-        let dir = write_store(
-            VIBE_STORE_FORMAT,
-            &[("journal/0000000000000001.jsonl", journal_line(&[record]))],
-        );
+        let mut files: Vec<(String, String)> = vec![(
+            "journal/0000000000000001.jsonl".to_string(),
+            journal_line(&[record]),
+        )];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert!(outcome.completions.is_empty());
         assert_eq!(outcome.incomplete_records, 1);
@@ -870,39 +1019,42 @@ mod tests {
     #[test]
     fn tool_hook_and_filesystem_results_do_not_poison_coverage() {
         let usage = usage_json(1000, 0, 0, 300, 0);
-        let dir = write_store(
-            VIBE_STORE_FORMAT,
-            &[(
-                "journal/0000000000000001.jsonl",
-                journal_line(&[
-                    action_result_record(5, "action-llm", &usage),
-                    typed_action_result_record(
-                        6,
-                        "action-tool",
-                        "tool_succeeded",
-                        json!({"_meta": {}, "content": [], "structured_content": null, "type": "success"}),
-                    ),
-                    typed_action_result_record(
-                        7,
-                        "action-hook",
-                        "hook_completed",
-                        json!({"hook": "session-end", "output": "ok"}),
-                    ),
-                    typed_action_result_record(
-                        8,
-                        "action-fs",
-                        "filesystem_succeeded",
-                        json!({"model_path": "/models/x", "type": "load"}),
-                    ),
-                    typed_action_result_record(
-                        9,
-                        "action-tool-failed",
-                        "tool_failed",
-                        json!({"content": [], "error": "boom", "type": "error"}),
-                    ),
-                ]),
-            )],
-        );
+        let mut files: Vec<(String, String)> = vec![(
+            "journal/0000000000000001.jsonl".to_string(),
+            journal_line(&[
+                action_result_record(5, "action-llm", &usage),
+                typed_action_result_record(
+                    6,
+                    "action-tool",
+                    "tool_succeeded",
+                    json!({"_meta": {}, "content": [], "structured_content": null, "type": "success"}),
+                ),
+                typed_action_result_record(
+                    7,
+                    "action-hook",
+                    "hook_completed",
+                    json!({"hook": "session-end", "output": "ok"}),
+                ),
+                typed_action_result_record(
+                    8,
+                    "action-fs",
+                    "filesystem_succeeded",
+                    json!({"model_path": "/models/x", "type": "load"}),
+                ),
+                typed_action_result_record(
+                    9,
+                    "action-tool-failed",
+                    "tool_failed",
+                    json!({"content": [], "error": "boom", "type": "error"}),
+                ),
+            ]),
+        )];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 1, "only the LLM completion counts");
         assert_eq!(
@@ -916,18 +1068,21 @@ mod tests {
     fn completion_record_without_usage_still_marks_coverage_incomplete() {
         // A completion-typed record that lost its usage payload is a real
         // coverage gap and must keep failing the store closed.
-        let dir = write_store(
-            VIBE_STORE_FORMAT,
-            &[(
-                "journal/0000000000000001.jsonl",
-                journal_line(&[typed_action_result_record(
-                    5,
-                    "action-llm",
-                    "completion_succeeded",
-                    json!({"finish_reason": "stop", "parts": []}),
-                )]),
-            )],
-        );
+        let mut files: Vec<(String, String)> = vec![(
+            "journal/0000000000000001.jsonl".to_string(),
+            journal_line(&[typed_action_result_record(
+                5,
+                "action-llm",
+                "completion_succeeded",
+                json!({"finish_reason": "stop", "parts": []}),
+            )]),
+        )];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert!(outcome.completions.is_empty());
         assert_eq!(outcome.incomplete_records, 1);
@@ -960,22 +1115,136 @@ mod tests {
     #[test]
     fn intact_journal_from_file_one_is_not_rotation() {
         let usage = usage_json(1000, 0, 0, 300, 0);
-        let dir = write_store(
-            VIBE_STORE_FORMAT,
-            &[
-                (
-                    "journal/0000000000000001.jsonl",
-                    journal_line(&[action_result_record(5, "action-a", &usage)]),
-                ),
-                (
-                    "journal/0000000000000083.jsonl",
-                    journal_line(&[action_result_record(6, "action-b", &usage)]),
-                ),
-            ],
-        );
+        let mut files: Vec<(String, String)> = vec![
+            (
+                "journal/0000000000000001.jsonl".to_string(),
+                journal_line(&[action_result_record(5, "action-a", &usage)]),
+            ),
+            (
+                "journal/0000000000000083.jsonl".to_string(),
+                journal_line(&[action_result_record(6, "action-b", &usage)]),
+            ),
+        ];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 2);
         assert_eq!(outcome.incomplete_records, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- fail-closed history reads ------------------------------------------------
+
+    #[test]
+    fn missing_journal_dir_with_published_history_marks_coverage_incomplete() {
+        // CURRENT declares a published generation, so journal history is
+        // expected on disk; its absence must fail closed instead of reading
+        // as a zero-usage store.
+        let files = generation_files(1, 1, "gen-model");
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store_full(VIBE_STORE_FORMAT, Some(1), Some(10), &refs);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert!(outcome.completions.is_empty());
+        assert_eq!(
+            outcome.incomplete_records, 1,
+            "a missing journal with snapshot_sequence > 0 must signal incomplete coverage"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_path_as_regular_file_marks_coverage_incomplete() {
+        // read_dir fails when journal is a regular file; any read error
+        // beyond a fresh store's legitimately missing directory must fail
+        // closed. Tests run as root, so EACCES is simulated with
+        // NotADirectory here.
+        let mut files: Vec<(String, String)> = vec![(
+            "journal".to_string(),
+            "not a directory".to_string(),
+        )];
+        files.extend(generation_files(1, 1, "gen-model"));
+        let refs: Vec<(&str, String)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.clone()))
+            .collect();
+        let dir = write_store_full(VIBE_STORE_FORMAT, Some(1), Some(10), &refs);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert_eq!(
+            outcome.incomplete_records, 1,
+            "an unreadable journal directory must signal incomplete coverage"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_read_error_fails_closed_even_without_published_history() {
+        // Only NotFound on a fresh store (snapshot_sequence 0) is benign; any
+        // other read error fails closed regardless of published history.
+        let dir = write_store_full(
+            VIBE_STORE_FORMAT,
+            Some(0),
+            Some(10),
+            &[("journal", "not a directory".to_string())],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert_eq!(outcome.incomplete_records, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_store_with_zero_snapshot_sequence_is_ready() {
+        // Vibe creates journal/ and generations/ lazily at the first
+        // generation publish, so a fresh store legitimately has neither.
+        let dir = write_store_full(VIBE_STORE_FORMAT, Some(0), Some(10), &[]);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert!(outcome.completions.is_empty());
+        assert_eq!(outcome.incomplete_records, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_store_without_snapshot_sequence_is_ready() {
+        let dir = write_store_full(VIBE_STORE_FORMAT, None, Some(10), &[]);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert!(outcome.completions.is_empty());
+        assert_eq!(outcome.incomplete_records, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_generations_dir_with_published_history_marks_coverage_incomplete() {
+        // The journal survives but the generations directory is gone, so
+        // per-generation model evidence is unreadable: coverage must fail
+        // closed rather than present the surviving totals as complete.
+        let usage = usage_json(1000, 0, 0, 300, 0);
+        let dir = write_store_full(
+            VIBE_STORE_FORMAT,
+            Some(1),
+            Some(10),
+            &[(
+                "journal/0000000000000001.jsonl",
+                journal_line(&[action_result_record(5, "action-aaa", &usage)]),
+            )],
+        );
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Ready);
+        assert_eq!(outcome.completions.len(), 1);
+        assert_eq!(
+            outcome.incomplete_records, 1,
+            "missing generations with snapshot_sequence > 0 must signal incomplete coverage"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

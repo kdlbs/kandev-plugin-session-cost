@@ -3300,6 +3300,29 @@ mod tests {
             journal,
         )
         .expect("write journal");
+        // A store with published history (snapshot_sequence > 0) also carries
+        // its generations directory; the reader fails closed without it.
+        let generation = dir.join("generations").join("0000000000000001");
+        fs::create_dir_all(&generation).expect("create vibe generation");
+        fs::write(
+            generation.join("manifest.json"),
+            serde_json::json!({
+                "generation": 1,
+                "recovery_journal_segment": {
+                    "first_sequence": 1,
+                    "path": "journal/0000000000000001.jsonl"
+                }
+            })
+            .to_string(),
+        )
+        .expect("write manifest.json");
+        if let Some(model) = model {
+            fs::write(
+                generation.join("runtime-state.json"),
+                serde_json::json!({ "session_metadata": { "active_model": model } }).to_string(),
+            )
+            .expect("write runtime-state.json");
+        }
     }
 
     fn vibe_action_result(seq: u64, action_id: &str, usage: serde_json::Value) -> String {
