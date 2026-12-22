@@ -1,7 +1,7 @@
 .PHONY: build test fmt check-format vet reader-host check-reader-artifacts package package-host package-file verify-package verify-package-host sdk-check clean
 
 BIN := bin/kandev-session-cost
-VERSION := 0.11.0
+VERSION := 0.11.1
 PACKAGE_MANIFEST ?= manifest.yaml
 PACK_GOFLAGS ?= $(GOFLAGS)
 STAGE := .build/stage

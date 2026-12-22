@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1] - 2026-12-22
+
+### Changed
+
+- fix: resume usage imports and explain partial session costs (#26) (8ece94f)
+
+
 ## [0.11.0] - 2026-12-22
 
 ### Changed
