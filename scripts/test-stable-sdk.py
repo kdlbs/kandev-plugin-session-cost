@@ -27,9 +27,9 @@ class StableSDK(unittest.TestCase):
         (self.proxy / "v0.10.0.info").write_text('{"Version":"v0.10.0","Time":"2026-01-01T00:00:00Z"}')
         self.record = dict(schema_version=1, sdk_version="0.10.0", host_release="0.111.2",
                            min_kandev_version="0.111.2", api_versions=[1, 2])
-        self.write("manifest.yaml", 'min_kandev_version: "0.109.0"\n')
-        self.write(".kandev-pack-ref", "f" * 40 + "\n")
-        self.write("go.mod", f"module example.test/plugin\ngo 1.26.0\nrequire {SDK} v0.9.0\n")
+        self.write("manifest.yaml", 'min_kandev_version: "0.111.2"\n')
+        self.write(".kandev-pack-ref", "a" * 40 + "\n")
+        self.write("go.mod", f"module example.test/plugin\ngo 1.26.0\nrequire {SDK} v0.10.0\n")
         self.write("gh", """#!/bin/sh
 set -eu
 case "$2" in
@@ -47,33 +47,35 @@ esac
     def write(self, name, data):
         (self.root / name).write_text(data)
 
-    def run_sdk(self, mode="prepare", ok=False, **env):
+    def run_sdk(self, ok=False, **env):
         with zipfile.ZipFile(self.proxy / "v0.10.0.zip", "w") as archive:
             root = SDK + "@v0.10.0/"
             archive.writestr(root + "sdk-release.json", json.dumps(self.record))
             archive.writestr(root + "sdk.go", "package pluginsdk\n")
             archive.write(self.proxy / "v0.10.0.mod", root + "go.mod")
         self.env["GOMODCACHE"] = tempfile.mkdtemp(dir=self.root)
-        result = subprocess.run(["python3", str(SCRIPT), mode], cwd=self.root,
+        result = subprocess.run(["python3", str(SCRIPT), "verify"], cwd=self.root,
                                 env={**self.env, **env}, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
 
-    def test_prepare_and_verify(self):
-        self.run_sdk("verify")
+    def test_check_published_dependency(self):
         self.run_sdk(ok=True)
-        self.assertIn("v0.10.0", (self.root / "go.mod").read_text())
-        self.assertIn("v0.10.0 h1:", (self.root / "go.sum").read_text())
-        self.assertEqual((self.root / ".kandev-pack-ref").read_text().strip(), "a"*40)
-        self.assertIn('"0.111.2"', (self.root / "manifest.yaml").read_text())
-        self.run_sdk("verify", ok=True)
-        self.write(".kandev-pack-ref", "b"*40)
-        self.run_sdk("verify")
-        self.assertEqual((self.root / ".kandev-pack-ref").read_text(), "b"*40)
+        self.write(".kandev-pack-ref", "b" * 40)
+        self.run_sdk()
+        self.assertEqual((self.root / ".kandev-pack-ref").read_text(), "b" * 40)
+
+    def test_no_automatic_upgrade(self):
+        self.write("go.mod", (self.root / "go.mod").read_text().replace("v0.10.0", "v0.9.0"))
+        result = subprocess.run(["python3", str(SCRIPT), "prepare"], cwd=self.root,
+                                env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.run_sdk()
+        self.assertIn("v0.9.0", (self.root / "go.mod").read_text())
 
     def test_publication_required(self):
         for env in [dict(MISSING="1"), dict(PRE="true"), dict(HOST_SHA="b"*40)]:
             self.run_sdk(**env)
-        self.assertFalse((self.root / "go.sum").exists())
+        self.assertIn("0.111.2", (self.root / "manifest.yaml").read_text())
 
     def test_reject_incompatible_metadata(self):
         for key, value in [("sdk_version", "0.9.0"), ("api_versions", [2]),

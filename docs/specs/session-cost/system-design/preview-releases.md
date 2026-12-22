@@ -28,16 +28,12 @@ Kandev skips release comparisons on dev and git-describe builds. A version strin
 
 Use synthetic replayed messages across two transcripts. Verify one credit on import, repeat and restart. Test upgrade from the current stable plugin with preserved settings. Check rejection on stable Host before replacement. Record only revision IDs, digests, public URLs and synthetic observations. No data migration or loader changes. A user can reinstall the previous stable archive without uninstalling and deleting plugin state. Verify this recovery in isolation before recommending it.
 
-## Transition to stable SDK 0.10.0
+## Stable SDK 0.10.0
 
-For AC-SESSION-COST-PREVIEW-002.2, a read-only workflow job rehearses the
-upgrade before native builds. It requires public stable releases for the SDK
-and the host named in the module record, with both tags resolving to one
-commit. The record sets the manifest minimum. The commit pins plugin-pack.
-The SDK checker and vet must succeed with the published dependency.
-
-Only a dispatch from the previous SDK pin prepares new files. The release
-job repeats preparation at the dispatch SHA, stages the pins, and checks
-the packaged minimum before the existing atomic push. A direct tag verifies
-the committed pins without upgrading them. PRs retain preview verification
-until the stable pins land, then verify the stable host and full archive.
+For AC-SESSION-COST-PREVIEW-002.2, PR and release checks use the published
+SDK v0.10.0. Its record sets the minimum to Kandev 0.110.0. The stable
+SDK and host tags must both resolve to the pinned plugin-pack revision.
+A read-only check rejects mismatched pins, local replacements and stale
+module files before the release builds native readers. The package check
+compares its host minimum with the reviewed manifest. Stable dispatches
+and tags use committed dependencies without upgrading them at release time.

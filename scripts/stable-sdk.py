@@ -55,15 +55,14 @@ def resolve():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["prepare", "verify"])
-    args = parser.parse_args()
+    parser.add_argument("mode", choices=["verify"])
+    parser.parse_args()
     os.environ.update(GOWORK="off", GOFLAGS="")
     project = json.loads(command("go", "mod", "edit", "-json"))
     if project.get("Replace"):
         raise ValueError("Stable requires published modules without replacements")
     pins = [dep["Version"] for dep in project["Require"] if dep["Path"] == MODULE]
-    migrating = args.mode == "prepare" and pins == ["v0.9.0"]
-    if not migrating and pins != [VERSION]:
+    if pins != [VERSION]:
         raise ValueError(f"Expected {MODULE}@{VERSION}")
     commit, floor = resolve()
     manifest = Path("manifest.yaml")
@@ -73,11 +72,6 @@ def main():
                              manifest.read_text(), flags=re.MULTILINE)
     if count != 1:
         raise ValueError("Expected one manifest minimum")
-    if migrating:
-        command("go", "mod", "edit", f"-require={MODULE}@{VERSION}")
-        command("go", "mod", "tidy")
-        manifest.write_text(updated)
-        pack.write_text(commit + "\n")
     selected = json.loads(command("go", "list", "-m", "-json", MODULE))
     if selected["Version"] != VERSION or selected.get("Replace"):
         raise ValueError(f"Expected exact published dependency {MODULE}@{VERSION}")
@@ -91,4 +85,4 @@ if __name__ == "__main__":
         main()
     except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"Stable SDK check failed: {error}\nConfirm Kandev Stable and pluginsdk/{VERSION} "
-                 "are published and available to Go. Use Build for development previews only.")
+                 "are published and available to Go.")

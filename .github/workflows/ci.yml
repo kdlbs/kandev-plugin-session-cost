@@ -40,11 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           make check-format
-          if grep -Eq '^[[:space:]]+github\.com/kdlbs/kandev/pluginsdk v0\.9\.0$' go.mod; then
-            make preview-check
-          else
-            python3 scripts/stable-sdk.py verify
-            go mod tidy
-            git diff --exit-code -- go.mod go.sum
-            make sdk-check vet test
-          fi
+          python3 scripts/stable-sdk.py verify
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          make sdk-check vet test

@@ -52,10 +52,10 @@ jobs:
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             test "$GITHUB_REF" = refs/heads/main
-            python3 scripts/stable-sdk.py prepare
-          else
-            python3 scripts/stable-sdk.py verify
           fi
+          python3 scripts/stable-sdk.py verify
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
           make sdk-check vet
 
   source-reader:
@@ -164,16 +164,6 @@ jobs:
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
           node-version: 24
-
-      - name: Prepare the stable dependency and host pins
-        if: ${{ !inputs.dry_run }}
-        working-directory: plugin
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 scripts/stable-sdk.py prepare
-          git add go.mod go.sum .kandev-pack-ref
 
       - name: Read pinned packaging tooling revision
         id: tooling

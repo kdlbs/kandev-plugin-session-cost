@@ -135,7 +135,7 @@ jobs:
           PREVIEW_VERSION: ${{ inputs.version || '0.11.0-preview.1' }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! grep -Eq '^[[:space:]]+github\.com/kdlbs/kandev/pluginsdk v0\.9\.0$' go.mod; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             python3 scripts/stable-sdk.py verify
             make verify-package-host READER_ARTIFACTS=.build/host-readers
             make verify-package
