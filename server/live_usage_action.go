@@ -110,7 +110,14 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, workspaceID, taskID, 
 		SessionID:         optionalString(session),
 		ExternalSessionID: optionalString(transcript),
 	}
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
+	provider := "unsupported"
+	if id, name := p.sessionSource(ctx, taskID, session); id != "" {
+		if id != transcript {
+			return failed("session source changed")
+		}
+		provider = name
+	}
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh, provider)
 	if reason != "" {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			reason = estimateReasonCanceled

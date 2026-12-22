@@ -1376,6 +1376,7 @@ name = "session-cost-source-reader"
 version = "0.1.0"
 dependencies = [
  "hmac",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

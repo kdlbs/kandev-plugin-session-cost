@@ -57,7 +57,30 @@ func sumDisplayTokens(rows []tokenDisplay) tokenDisplay {
 	return result
 }
 
+type priceSummary struct {
+	Priced    int      `json:"priced_count,omitempty"`
+	Unpriced  int      `json:"unpriced_count,omitempty"`
+	Subtotal  *float64 `json:"priced_usd,omitempty"`
+	Estimated bool     `json:"includes_estimates,omitempty"`
+}
+
+func (s *priceSummary) include(available, estimate bool) {
+	if available {
+		s.Priced++
+		s.Estimated = s.Estimated || estimate
+	} else {
+		s.Unpriced++
+	}
+}
+func (s *priceSummary) subtotal(total *big.Int) {
+	if s.Priced > 0 && s.Unpriced > 0 && total.IsInt64() && total.Int64() <= maxBrowserInteger {
+		amount := float64(total.Int64()) / 10000
+		s.Subtotal = &amount
+	}
+}
+
 type savedMetricDisplay struct {
+	priceSummary
 	tokens    tokenDisplay
 	cost      float64
 	costKnown bool
@@ -100,6 +123,7 @@ func savedMetricAmounts(items []pluginsdk.SessionUsageMeasurement) savedMetricDi
 		available := item.CostSubcents != nil && *item.CostSubcents >= 0 && *item.CostSubcents <= maxBrowserInteger &&
 			(item.CostCoverage == "" || item.CostCoverage == "complete") &&
 			item.CostBasis != "unknown" && item.CostBasis != "mixed" && (item.Currency == "" || item.Currency == "USD")
+		result.include(available, item.Estimated || item.CostBasis == "estimated")
 		result.costKnown = result.costKnown && available
 		if available {
 			costTotal.Add(costTotal, big.NewInt(*item.CostSubcents))
@@ -110,6 +134,7 @@ func savedMetricAmounts(items []pluginsdk.SessionUsageMeasurement) savedMetricDi
 			exactTotal.Add(exactTotal, big.NewInt(*item.CostSubcents))
 		}
 	}
+	result.subtotal(costTotal)
 	result.tokens = sumDisplayTokens(tokenRows)
 	result.costKnown = result.costKnown && costRows > 0
 	if !costTotal.IsInt64() || costTotal.Cmp(big.NewInt(maxBrowserInteger)) > 0 {
@@ -187,8 +212,11 @@ func sourceDisplay(response *sessionCostResponse) {
 		if !known {
 			response.CostKnown = false
 		}
+		response.include(known, true)
+		response.Models[i].include(known, true)
 		response.Models[i].CostKnown = &known
 	}
+	response.subtotal(costTotal)
 	response.applyTokenDisplay(sumDisplayTokens(rows))
 	response.CostBasis = "estimated"
 	response.Currency = "USD"

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/kdlbs/kandev/pluginsdk"
@@ -168,7 +169,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 		}
 		return preparingUsageUnavailable(base, estimateReasonPreparing), nil
 	}
-	transcript := p.resolveACPSessionID(ctx, taskID, sessionID)
+	transcript, provider := p.sessionSource(ctx, taskID, sessionID)
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return base, nil
@@ -216,7 +217,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 		p.estimateMu.Unlock()
 	}()
 
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh, provider)
 	if reason != "" {
 		if reason == estimateReasonCanceled {
 			return base, nil
@@ -429,7 +430,7 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 	case estimateReasonNoTranscript:
 		response.ReportError = "source_missing"
 		response.Compatibility = "source_missing"
-		response.Error = "no readable local Codex transcript was found for this session"
+		response.Error = "no readable local agent transcript was found for this session"
 	case estimateReasonSourceUnavailable:
 		response.ReportError = "source_unsupported"
 		response.Compatibility = "source_unsupported"
@@ -451,7 +452,19 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 	return &response
 }
 
-func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool) ([]sessionModelEntry, InstallStatus, time.Time, string) {
+func estimateProvider(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "claude code", "claude", "claude-code", "claude-acp":
+		return "claude"
+	case "opencode", "open code", "opencode-acp":
+		return "opencode"
+	case "codex", "openai codex", "codex cli", "codex-app-server", "codex-acp":
+		return "codex"
+	default:
+		return "unsupported"
+	}
+}
+func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool, providers ...string) ([]sessionModelEntry, InstallStatus, time.Time, string) {
 	if target.ExternalSessionID == nil || *target.ExternalSessionID != transcript {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonScopeChanged
 	}
@@ -470,7 +483,14 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 	}
 	// Reuse a fresh matching in-memory report before launching the bounded
 	// reader, unless the caller explicitly asked for a refresh.
-	if matched, tokscale, generatedAt, ok := p.matchingToolbarEstimate(transcript, p.now(), refresh); ok {
+	provider := "codex"
+	if len(providers) > 0 {
+		provider = providers[0]
+	}
+	if provider == "unsupported" {
+		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable
+	}
+	if matched, tokscale, generatedAt, ok := p.matchingToolbarEstimate(transcript, p.now(), refresh); ok && provider == "codex" {
 		return matched, tokscale, generatedAt, ""
 	}
 	budget := p.hostRead
@@ -486,7 +506,7 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		embeddedSourceReader,
 		false,
 		1,
-		estimateDiscoveryEntryLimit,
+		estimateDiscoveryEntryLimit, provider,
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {

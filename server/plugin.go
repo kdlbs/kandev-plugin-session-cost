@@ -127,6 +127,7 @@ func (p *plugin) startUsageWorkers() {
 // sessionCostResponse is the authenticated session-usage action payload the
 // chat-toolbar UI renders in its hover popover.
 type sessionCostResponse struct {
+	priceSummary
 	GeneratedAt string        `json:"generated_at"`
 	ReportState string        `json:"report_state,omitempty"`
 	ReportError string        `json:"report_error,omitempty"`
@@ -186,6 +187,7 @@ type sessionCostResponse struct {
 }
 
 type sessionModel struct {
+	priceSummary
 	TokenAmounts tokenDisplay `json:"token_amounts,omitempty"`
 	CostKnown    *bool        `json:"cost_known,omitempty"`
 	Currency     string       `json:"currency,omitempty"`
@@ -522,11 +524,14 @@ func responseFromSaved(items []pluginsdk.SessionUsageMeasurement, sessionID stri
 			modelOrder = append(modelOrder, key)
 		}
 		modelRows[key] = append(modelRows[key], item)
-		if item.CollectedAt != "" && item.CollectedAt > response.LastRefresh {
+		stamp, err := time.Parse(time.RFC3339Nano, item.CollectedAt)
+		previous, prevErr := time.Parse(time.RFC3339Nano, response.LastRefresh)
+		if err == nil && (prevErr != nil || stamp.After(previous)) || err != nil && prevErr != nil && item.CollectedAt > response.LastRefresh {
 			response.LastRefresh = item.CollectedAt
 		}
 	}
 	amounts := savedMetricAmounts(items)
+	response.priceSummary = amounts.priceSummary
 	response.applyTokenDisplay(amounts.tokens)
 	response.Cost, response.CostKnown = amounts.cost, amounts.costKnown
 	response.Currency, response.CostBasis = amounts.currency, amounts.basis
@@ -534,7 +539,7 @@ func responseFromSaved(items []pluginsdk.SessionUsageMeasurement, sessionID stri
 		amounts := savedMetricAmounts(modelRows[key])
 		known := amounts.costKnown
 		response.Models = append(response.Models, sessionModel{
-			TokenAmounts: amounts.tokens, CostKnown: &known, Currency: amounts.currency, CostBasis: amounts.basis, ExactCost: amounts.exactCost,
+			priceSummary: amounts.priceSummary, TokenAmounts: amounts.tokens, CostKnown: &known, Currency: amounts.currency, CostBasis: amounts.basis, ExactCost: amounts.exactCost,
 			Model: key.model, Provider: key.provider, Cost: amounts.cost,
 			Input: displayInt64(amounts.tokens["input"]), Output: displayInt64(amounts.tokens["output"]),
 			CacheRead: displayInt64(amounts.tokens["cache_read"]), CacheWrite: displayInt64(amounts.tokens["cache_write"]),
@@ -615,9 +620,13 @@ func responsePresenceForModel(response *sessionCostResponse, model sessionModel)
 // returns "" when the Host is unavailable, the capability is denied, or the
 // agent has not reported a transcript id yet.
 func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionID string) string {
+	id, _ := p.sessionSource(ctx, taskID, activeSessionID)
+	return id
+}
+func (p *plugin) sessionSource(ctx context.Context, taskID, activeSessionID string) (string, string) {
 	host := p.Host()
 	if host == nil || activeSessionID == "" {
-		return ""
+		return "", "unsupported"
 	}
 	filter := pluginsdk.SessionFilter{}
 	if taskID != "" {
@@ -629,11 +638,11 @@ func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionI
 		sessions, info, err := host.Sessions().List(ctx, filter, page)
 		if err != nil {
 			log.Printf("resolving acp session id: %v", err)
-			return ""
+			return "", "unsupported"
 		}
 		for _, s := range sessions {
 			if s.ID == activeSessionID {
-				return s.ACPSessionID
+				return s.ACPSessionID, estimateProvider(s.AgentDisplayName)
 			}
 		}
 		if info == nil || !info.HasMore || info.NextCursor == "" {
@@ -641,7 +650,7 @@ func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionI
 		}
 		page.Cursor = info.NextCursor
 	}
-	return ""
+	return "", "unsupported"
 }
 
 func (p *plugin) configuredCommand(ctx context.Context) string {

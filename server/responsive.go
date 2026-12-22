@@ -145,7 +145,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		}
 		return saved, nil
 	}
-	acpID := p.resolveACPSessionID(ctx, taskID, sessionID)
+	acpID, provider := p.sessionSource(ctx, taskID, sessionID)
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("host unavailable")
 	}
@@ -166,7 +166,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	}
 	command, _ := cfg[configKeyCommand].(string)
 	cmd := resolveCommand(strings.TrimSpace(command), p.lookPath)
-	if ownershipReady && (!hasSaved || refresh || failure) {
+	if ownershipReady && provider == "codex" && (!hasSaved || refresh || failure) {
 		target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, acpID)
 		if targetErr != nil {
 			return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
@@ -187,7 +187,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	if targetErr != nil {
 		return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
 	}
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, acpID, refresh)
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, acpID, refresh, provider)
 	if ctx.Err() == nil {
 		revalidated, revalidateErr := p.currentSourceTarget(ctx, workspaceID, taskID, sessionID, acpID)
 		if revalidateErr != nil {
@@ -232,6 +232,10 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 			retained.Error = response.Error
 		}
 		response = retained
+	}
+	if provider != "codex" && response.Found && !response.Saved {
+		response.LiveEstimate = true
+		return &response, nil
 	}
 	if cfg[configKeyCollect] == true {
 		if hasSaved {

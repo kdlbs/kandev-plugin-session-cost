@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"testing"
 	"time"
@@ -468,6 +469,13 @@ func TestSourceOwnershipChunksAreBoundedAndBackpressured(t *testing.T) {
 	var scratchDir string
 	var chunks []sourceOwnershipClaimChunk
 	var manifest []sourceOwnershipManifestEntry
+	var checkpoint []byte
+	batch := &importBatch{cursor: &importCursor{Request: "restart"}}
+	batch.save = func(_ context.Context, progress importProgress) error {
+		var err error
+		checkpoint, err = json.Marshal(batch.cursor)
+		return err
+	}
 	result, err := streamCombinedSourceOwnershipClaims(
 		context.Background(), "", makeRunner(&scratchDir), targets, []byte("reader"), namespace, 8,
 		func(_ context.Context, chunk sourceOwnershipClaimChunk) error {
@@ -477,7 +485,7 @@ func TestSourceOwnershipChunksAreBoundedAndBackpressured(t *testing.T) {
 		func(_ context.Context, page []sourceOwnershipManifestEntry) error {
 			manifest = append(manifest, page...)
 			return nil
-		},
+		}, batch,
 	)
 	if err != nil {
 		t.Fatalf("stream bounded claims: %v", err)
@@ -506,6 +514,22 @@ func TestSourceOwnershipChunksAreBoundedAndBackpressured(t *testing.T) {
 	}
 	if _, err := os.Stat(scratchDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("successful stream scratch = %v, want removed", err)
+	}
+
+	var recovered importCursor
+	if err := json.Unmarshal(checkpoint, &recovered); err != nil {
+		t.Fatal(err)
+	}
+	batch.cursor = &recovered
+	var replayed []sourceOwnershipManifestEntry
+	resumed, err := streamCombinedSourceOwnershipClaims(t.Context(), "", makeRunner(nil), targets, []byte("reader"), namespace, 8,
+		func(context.Context, sourceOwnershipClaimChunk) error { return errors.New("already staged") },
+		func(_ context.Context, page []sourceOwnershipManifestEntry) error {
+			replayed = append(replayed, page...)
+			return nil
+		}, batch)
+	if err != nil || resumed.ClaimReaderRequests != 0 || !reflect.DeepEqual(replayed, manifest) || resumed.GenerationSize != result.GenerationSize {
+		t.Fatalf("resume did not reconstruct the manifest from acknowledged chunks: %v, %#v", err, resumed)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -305,6 +305,7 @@ type sourceOwnershipStreamResult struct {
 }
 
 type sourceReaderRequest struct {
+	Provider            string               `json:"provider,omitempty"`
 	MetadataOnly        bool                 `json:"metadataOnly,omitempty"`
 	DiscoveryEntryLimit int                  `json:"discoveryEntryLimit,omitempty"`
 	Targets             []sourceReaderTarget `json:"targets"`
@@ -404,6 +405,7 @@ func runCombinedSourceReaderWithOptions(
 	metadataOnly bool,
 	batchSize int,
 	discoveryEntryLimit int,
+	provider ...string,
 ) (combinedSourceReport, error) {
 	if len(targets) == 0 {
 		return combinedSourceReport{Targets: map[string]sourceTargetResult{}}, nil
@@ -447,6 +449,9 @@ func runCombinedSourceReaderWithOptions(
 			MetadataOnly:        metadataOnly,
 			DiscoveryEntryLimit: discoveryEntryLimit,
 			Targets:             batch,
+		}
+		if len(provider) > 0 {
+			request.Provider = provider[0]
 		}
 		encodedRequest, err := json.Marshal(request)
 		if err != nil {
@@ -580,8 +585,13 @@ func streamCombinedSourceOwnershipClaims(
 	metadataBatchSize int,
 	onClaims sourceOwnershipClaimSink,
 	onManifest sourceOwnershipManifestSink,
+	batches ...*importBatch,
 ) (result sourceOwnershipStreamResult, returnErr error) {
 	result = sourceOwnershipStreamResult{Targets: make(map[string]sourceTargetResult, len(targets))}
+	var batch *importBatch
+	if len(batches) > 0 {
+		batch = batches[0]
+	}
 	stage := "source_inventory"
 	failureStage := ""
 	defer func() {
@@ -667,9 +677,9 @@ func streamCombinedSourceOwnershipClaims(
 		if end > len(readableSources) {
 			end = len(readableSources)
 		}
-		batch := make([]sourceOwnershipReaderTarget, 0, end-start)
+		targetsBatch := make([]sourceOwnershipReaderTarget, 0, end-start)
 		for _, source := range readableSources[start:end] {
-			batch = append(batch, sourceOwnershipReaderTarget{
+			targetsBatch = append(targetsBatch, sourceOwnershipReaderTarget{
 				Key:                   source.key,
 				TranscriptID:          source.transcriptID,
 				OwnershipSourceHandle: sourceOwnershipByteArray(source.handle),
@@ -679,7 +689,7 @@ func streamCombinedSourceOwnershipClaims(
 			MetadataOnly:       true,
 			ClaimStreamVersion: sourceOwnershipClaimVersion,
 			NamespaceKey:       sourceOwnershipByteArray(namespaceKey),
-			Targets:            batch,
+			Targets:            targetsBatch,
 		}
 		requestStarted := time.Now()
 		response, err := runSourceOwnershipReaderRequest(ctx, run, readerPath, tempDir, requestIndex, request, 8<<20)
@@ -711,8 +721,10 @@ func streamCombinedSourceOwnershipClaims(
 			}
 		}
 		start = end
+		if err := batch.progress(ctx, "inventory", end, len(readableSources), result); err != nil {
+			return result, err
+		}
 	}
-
 	stage = "source_order"
 	if err := assignSourceOwnershipRanks(sources); err != nil {
 		return result, err
@@ -778,6 +790,9 @@ func streamCombinedSourceOwnershipClaims(
 		return nil
 	}
 
+	if batch != nil && len(batch.cursor.Rows) > len(sources) {
+		return result, errInventoryChanged
+	}
 	for sourceIndex, source := range sources {
 		stage = "reader_claims"
 		if err := ctx.Err(); err != nil {
@@ -791,7 +806,15 @@ func streamCombinedSourceOwnershipClaims(
 				replaceBindings[binding] = struct{}{}
 			}
 		}
-		if !source.preserveOnly && metadata.Status == sourceTargetReady && len(replaceBindings) > 0 {
+		before := result.GenerationSize
+		replay := batch != nil && sourceIndex < len(batch.cursor.Rows)
+		if replay {
+			var restoreErr error
+			counts, restoreErr = batch.cursor.restore(sourceIndex, source, &result)
+			if restoreErr != nil {
+				return result, restoreErr
+			}
+		} else if !source.preserveOnly && metadata.Status == sourceTargetReady && len(replaceBindings) > 0 {
 			spoolPath := filepath.Join(tempDir, fmt.Sprintf("claims-%08d.ndjson", sourceIndex))
 			rank := source.rank
 			request := sourceOwnershipReaderRequest{
@@ -878,6 +901,14 @@ func streamCombinedSourceOwnershipClaims(
 				}
 			} else if response.ClaimCount != 0 || response.ClaimBytes != 0 {
 				return result, errors.New("source reader returned claims for an unreadable source")
+			}
+		}
+		if batch != nil && !replay && len(batch.cursor.Rows) == sourceIndex && metadata.Status == source.metadata.Status {
+			batch.cursor.record(source, counts, result.GenerationSize-before)
+		}
+		if !replay {
+			if err := batch.progress(ctx, "reading", sourceIndex+1, len(sources), result); err != nil {
+				return result, err
 			}
 		}
 		for _, member := range source.members {

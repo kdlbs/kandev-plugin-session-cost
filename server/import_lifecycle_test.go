@@ -671,7 +671,7 @@ func TestImportLifecycleComposerWaiterSurvivesImportCancellation(t *testing.T) {
 		<-release
 	}
 	host := newImportLifecycleHost(fixture, true)
-	host.sessions = []pluginsdk.Session{{ID: "session-0", TaskID: "task-0", ACPSessionID: "00000000-0000-7000-8000-000000000000"}}
+	host.sessions = []pluginsdk.Session{{ID: "session-0", TaskID: "task-0", AgentDisplayName: "codex-acp", ACPSessionID: "00000000-0000-7000-8000-000000000000"}}
 	p := newImportLifecyclePlugin(t, host, fixture, false)
 
 	_, err := p.startHistoricalImport(context.Background(), "ws")

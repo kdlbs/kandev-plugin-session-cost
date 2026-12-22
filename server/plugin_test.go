@@ -245,7 +245,7 @@ const sampleSessionJSON = `{"entries":[
 ]}`
 
 func session(id, acp string) pluginsdk.Session {
-	return pluginsdk.Session{ID: id, TaskID: "task-1", ACPSessionID: acp}
+	return pluginsdk.Session{ID: id, TaskID: "task-1", ACPSessionID: acp, AgentDisplayName: "codex-app-server"}
 }
 
 func decode(t *testing.T, body []byte) sessionCostResponse {
@@ -434,8 +434,8 @@ func TestSessionUsageAction_FoundSumsSessionRows(t *testing.T) {
 	require.Zero(t, d.CostPerTurn, "cost per Kandev turn requires canonical turn evidence")
 	require.Len(t, d.Models, 2)
 	known := true
-	require.Equal(t, sessionModel{CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("12500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(1000), OutputTokens: ptr(500), CacheReadTokens: ptr(200), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0)}, nil), Model: "claude-opus-4-8", Input: 1000, Output: 500, CacheRead: 200, Cost: 1.25}, d.Models[0])
-	require.Equal(t, sessionModel{CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(50), OutputTokens: ptr(20), CacheReadTokens: ptr(0), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0)}, nil), Model: "claude-haiku-4-5", Input: 50, Output: 20, CacheRead: 0, Cost: 0.05}, d.Models[1])
+	require.Equal(t, sessionModel{priceSummary: priceSummary{Priced: 1, Estimated: true}, CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("12500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(1000), OutputTokens: ptr(500), CacheReadTokens: ptr(200), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0)}, nil), Model: "claude-opus-4-8", Input: 1000, Output: 500, CacheRead: 200, Cost: 1.25}, d.Models[0])
+	require.Equal(t, sessionModel{priceSummary: priceSummary{Priced: 1, Estimated: true}, CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(50), OutputTokens: ptr(20), CacheReadTokens: ptr(0), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0)}, nil), Model: "claude-haiku-4-5", Input: 50, Output: 20, CacheRead: 0, Cost: 0.05}, d.Models[1])
 	require.Equal(t, defaultWarnThreshold, d.WarnThreshold)
 	require.Equal(t, defaultHighThreshold, d.HighThreshold)
 }

@@ -56,10 +56,12 @@ func newProtocolOwnershipFixture(t *testing.T, host *retainedFixtureHost) *proto
 func (a *protocolOwnershipFixture) BeginGeneration(_ context.Context, request pluginsdk.UsageOwnershipGenerationBeginRequestV1) (pluginsdk.UsageOwnershipGenerationV1, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.begin = request
-	a.pages = nil
-	a.chunks = nil
-	a.generation++
+	if request.RequestID == "" || a.begin.RequestID != request.RequestID {
+		a.begin = request
+		a.pages = nil
+		a.chunks = nil
+		a.generation++
+	}
 	a.beginCalls++
 	return pluginsdk.UsageOwnershipGenerationV1{
 		Status: pluginsdk.UsageOwnershipStatusAcceptedV1, SupportedSchemaVersion: pluginsdk.UsageOwnershipSchemaVersionV1,

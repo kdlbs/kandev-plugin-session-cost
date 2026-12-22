@@ -1,3 +1,4 @@
+mod scoped;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -33,6 +34,8 @@ static PARSED_SOURCE_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
+    #[serde(default)]
+    provider: String,
     #[serde(default)]
     metadata_only: bool,
     #[serde(default)]
@@ -349,6 +352,12 @@ async fn read_sources_with_spool(
                 .map_err(io::Error::other)?,
         )
     };
+    if !request.provider.is_empty() && request.provider != "codex" {
+        if claim_stream || metadata_only || request.targets.len() != 1 {
+            return Err("live target required".into());
+        }
+        return scoped::read(&request, pricing.as_ref().unwrap());
+    }
     let timezone = BucketTimezone::from_scanner_settings(&settings);
     let source_timezone = effective_source_timezone(&timezone);
     let mut targets = BTreeMap::new();
@@ -1536,6 +1545,7 @@ mod tests {
         );
         let namespace_key = (0_u8..32).collect::<Vec<_>>();
         let metadata_request = Request {
+            provider: String::new(),
             metadata_only: true,
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key: namespace_key.clone(),
@@ -1580,6 +1590,7 @@ mod tests {
         source_target.ownership_source_handle = super::source_handle(&namespace_key, ID);
         source_target.source_order_rank = Some(7);
         let claim_request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key,
@@ -1645,6 +1656,7 @@ mod tests {
 
         let updated_metadata = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: true,
                 claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
                 namespace_key: (0_u8..32).collect(),
@@ -1679,6 +1691,7 @@ mod tests {
         let appended_claims = runtime
             .block_on(read_sources_with_spool(
                 Request {
+                    provider: String::new(),
                     metadata_only: false,
                     claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
                     namespace_key: (0_u8..32).collect(),
@@ -1776,6 +1789,7 @@ mod tests {
         source_target.ownership_source_handle = super::source_handle(&namespace_key, ID);
         source_target.source_order_rank = Some(0);
         let request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key,
@@ -2027,6 +2041,7 @@ mod tests {
             .expect("parse counter lock poisoned")
             .clear();
         let request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: None,
             namespace_key: Vec::new(),
@@ -2280,6 +2295,7 @@ mod tests {
             .expect("create test runtime");
 
         let metadata_request = Request {
+            provider: String::new(),
             metadata_only: true,
             claim_stream_version: None,
             namespace_key: Vec::new(),
@@ -2314,6 +2330,7 @@ mod tests {
         );
 
         let report_request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: None,
             namespace_key: Vec::new(),
@@ -2581,6 +2598,7 @@ mod tests {
 
         let bounded = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: false,
                 claim_stream_version: None,
                 namespace_key: Vec::new(),
@@ -2609,6 +2627,7 @@ mod tests {
 
         let complete = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: false,
                 claim_stream_version: None,
                 namespace_key: Vec::new(),
@@ -2675,6 +2694,7 @@ mod tests {
             .expect("create test runtime");
         let response = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: false,
                 claim_stream_version: None,
                 namespace_key: Vec::new(),

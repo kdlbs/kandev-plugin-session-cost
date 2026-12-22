@@ -1214,7 +1214,7 @@ func TestResponsiveRefreshUsesOneOwnershipReadWithoutLegacyReportPass(t *testing
 		usageRecordingHost: &usageRecordingHost{
 			fakeHost: &fakeHost{
 				config:   map[string]any{configKeyCollect: true},
-				sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", ACPSessionID: transcript}},
+				sessions: []pluginsdk.Session{{ID: "session-1", TaskID: "task-1", AgentDisplayName: "codex-acp", ACPSessionID: transcript}},
 			},
 			usage: &usageRecordingReader{},
 		},
@@ -1457,7 +1457,7 @@ func ownershipClaimReaderRunner(t *testing.T, fullReads *int) runner {
 			claims := make([]sourceOwnershipClaim, 0, len(source.SubjectBindings))
 			for _, binding := range source.SubjectBindings {
 				claims = append(claims, sourceOwnershipClaim{
-					OwnershipSourceHandle: handle, SubjectBinding: binding, SourceOrdinal: 1,
+					OwnershipSourceHandle: handle, SourceOrderRank: *source.SourceOrderRank, SubjectBinding: binding, SourceOrdinal: 1,
 					Model: "grouped", ModelID: "raw", ProviderID: "provider", CostSource: "Unknown",
 					Undated: true, MessageCount: 1, Tokens: sourceOwnershipTokens{Input: 42},
 				})
