@@ -85,7 +85,9 @@ pub fn vibe_store_status(dir: &Path) -> VibeStoreStatus {
         return VibeStoreStatus::Missing;
     };
     let Ok(current) = serde_json::from_slice::<Value>(&raw) else {
-        return VibeStoreStatus::Missing;
+        // The file exists but cannot be parsed: an unknown format, which
+        // fails closed as unsupported rather than reading as no store.
+        return VibeStoreStatus::Unsupported;
     };
     match current.get("store_format").and_then(Value::as_str) {
         Some(VIBE_STORE_FORMAT) => {}
@@ -647,6 +649,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Missing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_current_file_fails_closed() {
+        let dir = std::env::temp_dir().join(unique_session_id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("CURRENT"), b"not-json").unwrap();
+        assert_eq!(vibe_store_status(&dir), VibeStoreStatus::Unsupported);
+        let outcome = parse_vibe_store(&dir);
+        assert_eq!(outcome.status, VibeStoreStatus::Unsupported);
+        assert!(outcome.completions.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

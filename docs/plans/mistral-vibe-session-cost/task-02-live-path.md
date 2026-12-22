@@ -30,7 +30,10 @@ model or price coverage omits cost rather than emitting zero.
   `server/source_reader.go`.
 - Optional presence semantics for `Entry.cost` so unpriced models omit cost.
 - Estimate labeling on reader-sourced values.
-- Focused Go tests with the shared unified-store fixtures.
+- Focused Go tests with the shared unified-store fixtures. Delivery note:
+  the shared `server/testdata/` fixtures were not added; Go tests use inline
+  JSON fixtures and mock runners, and the embedded reader was verified
+  behaviorally against synthetic stores on the build host instead.
 
 ## Out of scope
 
@@ -58,7 +61,8 @@ make test
 ## Files likely touched
 
 - `server/plugin.go`, `server/source_reader.go`, and focused Go tests.
-- `server/testdata/` unified-store fixtures (shared with Tasks 01 and 03).
+- `server/testdata/` unified-store fixtures (shared with Tasks 01 and 03) —
+  not delivered; see the delivery note above.
 
 ## Dependencies
 
