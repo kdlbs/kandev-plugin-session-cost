@@ -48,15 +48,23 @@ func TestUsageHistoryProjectionPreparingWithoutRowsDoesNotStartTokscale(t *testi
 	host.usage.canonicalFn = func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
 		return nil, &pluginsdk.PageInfo{ProjectionStatus: "preparing", ProjectionGeneration: "opaque-7", ProjectionPending: true}, nil
 	}
-	var calls atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
-		calls.Add(1)
+	var tokscaleCalls, readerCalls atomic.Int32
+	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		for _, arg := range args {
+			if arg == "models" {
+				tokscaleCalls.Add(1)
+				return []byte(`{"entries":[]}`), nil
+			}
+		}
+		readerCalls.Add(1)
 		return []byte(`{"entries":[]}`), nil
 	}
 	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
 	p.Close()
-	require.Zero(t, calls.Load())
+	require.Zero(t, tokscaleCalls.Load(), "preparing must never start the broad tokscale CLI")
+	require.Equal(t, int32(1), readerCalls.Load(), "only the bounded embedded reader may attempt an estimate")
+	require.False(t, response.LiveEstimate, "an invalid reader reply cannot become an estimate")
 	require.True(t, response.CanonicalPending)
 	require.False(t, response.Found)
 	require.False(t, response.CostKnown)
@@ -140,7 +148,9 @@ func TestUsageHistoryProjectionRejectsMixedPageGenerations(t *testing.T) {
 	require.False(t, response.Found)
 	require.False(t, response.Saved)
 	require.False(t, response.CostKnown)
-	require.True(t, response.CanonicalPending)
+	require.False(t, response.CanonicalPending)
+	require.Equal(t, reportStateFailed, response.ReportState)
+	require.Equal(t, reportErrorInvalidPublication, response.ReportError)
 	require.Empty(t, response.ProjectionGeneration)
 	host.usage.canonicalFn = func(_ context.Context, _ pluginsdk.SessionUsageFilter, page pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
 		if page.Cursor == "" {
@@ -179,12 +189,22 @@ func TestUsageHistoryProjectionLagAndRestartKeepOnlyCompleteSelection(t *testing
 			defer restarted.Close()
 			response, found := restarted.savedSessionUsage(context.Background(), "ws", "task-1", "session-1", 1, 10)
 			require.True(t, found)
-			require.True(t, response.CanonicalPending)
 			if info.ProjectionStatus == "ready" {
+				require.True(t, response.CanonicalPending)
 				require.Equal(t, int64(2), response.Input)
 				require.True(t, response.Saved)
 				require.Equal(t, "last-complete", response.ProjectionGeneration)
+			} else if info.ProjectionStatus == "preparing" {
+				require.True(t, response.CanonicalPending)
+				require.Zero(t, response.Input)
+				require.False(t, response.Found)
+				require.False(t, response.Saved)
+				require.False(t, response.CostKnown)
+				require.Empty(t, response.ProjectionGeneration)
 			} else {
+				require.False(t, response.CanonicalPending)
+				require.Equal(t, reportStateFailed, response.ReportState)
+				require.Equal(t, reportErrorInvalidPublication, response.ReportError)
 				require.Zero(t, response.Input)
 				require.False(t, response.Found)
 				require.False(t, response.Saved)
@@ -312,7 +332,9 @@ func TestUsageHistoryProjectionConcurrentOlderReadCannotReplaceNewerCompletion(t
 	require.False(t, earlier.Found)
 	require.False(t, earlier.Saved)
 	require.False(t, earlier.CostKnown)
-	require.True(t, earlier.CanonicalPending)
+	require.False(t, earlier.CanonicalPending)
+	require.Equal(t, reportStateFailed, earlier.ReportState)
+	require.Equal(t, reportErrorSavedUnavailable, earlier.ReportError)
 	require.Empty(t, earlier.ProjectionGeneration)
 }
 
@@ -389,20 +411,20 @@ func TestUsageHistoryProjectionReadyEmptyAllowsManualCalculationWhenDisabled(t *
 		return nil, &pluginsdk.PageInfo{ProjectionStatus: "ready", ProjectionGeneration: "g-empty"}, nil
 	}
 	var calls atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
 		calls.Add(1)
-		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","cost":1,"messageCount":9}]}`), nil
-	}
-	first, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
+		return readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{
+			SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Cost: 1, MessageCount: 9,
+		}}, []sessionModelEntry{})
+	})
+	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
 	require.NoError(t, err)
-	require.Equal(t, reportStatePending, first.ReportState)
-	waitForReport(t, p)
-	ready, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
-	require.NoError(t, err)
-	require.True(t, ready.Found)
-	require.False(t, ready.Saved)
-	require.InDelta(t, 1, ready.Cost, 1e-9)
-	require.Zero(t, ready.Turns)
+	require.Equal(t, reportStateReady, response.ReportState)
+	require.True(t, response.Found)
+	require.False(t, response.Saved)
+	require.True(t, response.CostKnown)
+	require.InDelta(t, 1, response.Cost, 1e-9)
+	require.Zero(t, response.Turns)
 	require.Equal(t, int32(1), calls.Load())
 	require.Zero(t, host.usage.upserts)
 }

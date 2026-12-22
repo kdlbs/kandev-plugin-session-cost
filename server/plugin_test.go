@@ -118,6 +118,12 @@ func noLookPath(string) (string, error) { return "", errors.New("not found") }
 
 // newTestPlugin wires a plugin with a scripted runner, no PATH lookup, and a
 // fake Host serving the given config + sessions.
+func init() {
+	// Unit tests exercise the scoped reader interface without the embedded
+	// release binary; production builds supply original embeddedSourceReader.
+	embeddedSourceReader = []byte("fixture reader")
+}
+
 func newTestPlugin(config map[string]any, sessions []pluginsdk.Session, run runner) *plugin {
 	p := newPlugin()
 	p.lookPath = noLookPath
@@ -371,12 +377,36 @@ func TestLegacySessionCostWebhookIsStaticAndDoesNotCallHostOrCLI(t *testing.T) {
 	require.Zero(t, cliCalls.Load(), "unknown and nil requests must not locate or run a CLI")
 }
 
+func modelEntries(t *testing.T, payload []byte) []sessionModelEntry {
+	t.Helper()
+	var report sessionModelsReport
+	require.NoError(t, json.Unmarshal(payload, &report))
+	return report.Entries
+}
+
+func scopedEntriesRunner(t *testing.T, entries []sessionModelEntry) runner {
+	t.Helper()
+	return collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+		return readyCollectorSourceReport(request, "fixture", entries, []sessionModelEntry{})
+	})
+}
+
+func rejectingBroadRunner(t *testing.T) runner {
+	t.Helper()
+	return func(_ context.Context, name string, args ...string) ([]byte, error) {
+		t.Fatalf("unexpected unscoped CLI report: %s %v", name, args)
+		return nil, nil
+	}
+}
+
 func TestSessionUsageActionDevinEstimate(t *testing.T) {
 	report, err := os.ReadFile("testdata/tokscale-devin-4.23.0-sqlite.json")
 	require.NoError(t, err)
 	const sessionID = "devin-session"
 	const transcriptID = "99c4d7b0-934a-4d47-83e4-1bb8a6d42dc1"
-	p := newTestPlugin(nil, []pluginsdk.Session{session(sessionID, transcriptID)}, modelsRunner(report, nil))
+	p := newTestPlugin(nil, []pluginsdk.Session{session(sessionID, transcriptID)}, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, report))
+	defer p.Close()
 	_, result := callReadySessionUsageAction(t, p, "task_id=task-1&active="+sessionID)
 	require.True(t, result.Found)
 	require.True(t, result.CostIsEstimate)
@@ -387,7 +417,9 @@ func TestSessionUsageActionDevinEstimate(t *testing.T) {
 
 func TestSessionUsageAction_FoundSumsSessionRows(t *testing.T) {
 	sessions := []pluginsdk.Session{session("kandev-sess", "abc-123")}
-	p := newTestPlugin(nil, sessions, modelsRunner([]byte(sampleSessionJSON), nil))
+	p := newTestPlugin(nil, sessions, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, []byte(sampleSessionJSON)))
+	defer p.Close()
 	resp, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
 	require.Equal(t, 200, resp.Status)
 	require.Equal(t, reportStateReady, d.ReportState)
@@ -402,54 +434,35 @@ func TestSessionUsageAction_FoundSumsSessionRows(t *testing.T) {
 	require.Zero(t, d.CostPerTurn, "cost per Kandev turn requires canonical turn evidence")
 	require.Len(t, d.Models, 2)
 	known := true
-	require.Equal(t, sessionModel{CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("12500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(1000), OutputTokens: ptr(500), CacheReadTokens: ptr(200)}, nil), Model: "claude-opus-4-8", Input: 1000, Output: 500, CacheRead: 200, Cost: 1.25}, d.Models[0])
-	require.Equal(t, sessionModel{CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(50), OutputTokens: ptr(20), CacheReadTokens: ptr(0)}, nil), Model: "claude-haiku-4-5", Input: 50, Output: 20, CacheRead: 0, Cost: 0.05}, d.Models[1])
-	// Default thresholds echoed for the UI to colour by.
+	require.Equal(t, sessionModel{CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("12500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(1000), OutputTokens: ptr(500), CacheReadTokens: ptr(200), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0)}, nil), Model: "claude-opus-4-8", Input: 1000, Output: 500, CacheRead: 200, Cost: 1.25}, d.Models[0])
+	require.Equal(t, sessionModel{CostKnown: &known, Currency: "USD", CostBasis: "estimated", ExactCost: optionalString("500"), TokenAmounts: displayTokens(&pluginsdk.UsageTokenAmountsV1{InputTokens: ptr(50), OutputTokens: ptr(20), CacheReadTokens: ptr(0), CacheWriteTokens: ptr(0), ReasoningTokens: ptr(0)}, nil), Model: "claude-haiku-4-5", Input: 50, Output: 20, CacheRead: 0, Cost: 0.05}, d.Models[1])
 	require.Equal(t, defaultWarnThreshold, d.WarnThreshold)
 	require.Equal(t, defaultHighThreshold, d.HighThreshold)
 }
 
-func TestSessionUsageAction_SlowReportReturnsPending(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseRunner := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseRunner()
-
-	run := func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-		close(started)
-		select {
-		case <-release:
-			return []byte(sampleSessionJSON), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+func TestSessionUsageActionScopedReadHonorsHostDeadline(t *testing.T) {
+	p := newTestPlugin(nil, []pluginsdk.Session{session("kandev-sess", "abc-123")}, rejectingBroadRunner(t))
+	p.hostRead = 20 * time.Millisecond
+	p.ownershipSourceRun = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
-	p := newTestPlugin(nil, []pluginsdk.Session{session("kandev-sess", "abc-123")}, run)
-	query := "task_id=task-1&active=kandev-sess"
-	first, pending := callSessionUsageAction(t, p, query)
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("report runner did not start")
-	}
-	require.Equal(t, 200, first.Status)
-	require.Equal(t, reportStatePending, pending.ReportState)
-
-	releaseRunner()
-	waitForReport(t, p)
-	resp, ready := callReadySessionUsageAction(t, p, query)
-	require.Equal(t, 200, resp.Status)
-	require.Equal(t, reportStateReady, ready.ReportState)
-	require.True(t, ready.Found)
-	p.Close()
+	defer p.Close()
+	_, result := callSessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
+	require.Equal(t, reportStateFailed, result.ReportState)
+	require.Equal(t, reportErrorTimeout, result.ReportError)
+	require.False(t, result.Found)
+	require.False(t, result.CostKnown)
+	p.toolbar.mu.Lock()
+	require.False(t, p.toolbar.active)
+	p.toolbar.mu.Unlock()
 }
 
 func TestSessionUsageAction_NoUsageForSession(t *testing.T) {
 	sessions := []pluginsdk.Session{session("kandev-sess", "no-match")}
-	p := newTestPlugin(nil, sessions, modelsRunner([]byte(sampleSessionJSON), nil))
-
+	p := newTestPlugin(nil, sessions, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, []byte(sampleSessionJSON)))
+	defer p.Close()
 	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
 	require.Equal(t, "no-match", d.ACPSessionID)
 	require.False(t, d.Found)
@@ -457,10 +470,9 @@ func TestSessionUsageAction_NoUsageForSession(t *testing.T) {
 }
 
 func TestSessionUsageAction_NoTranscriptYet(t *testing.T) {
-	// Session exists but the agent hasn't reported an ACP transcript id yet.
 	sessions := []pluginsdk.Session{session("kandev-sess", "")}
-	p := newTestPlugin(nil, sessions, modelsRunner([]byte(sampleSessionJSON), nil))
-
+	p := newTestPlugin(nil, sessions, rejectingBroadRunner(t))
+	defer p.Close()
 	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
 	require.Empty(t, d.ACPSessionID)
 	require.False(t, d.Found)
@@ -471,11 +483,11 @@ func TestSessionUsageAction_NoTranscriptYet(t *testing.T) {
 }
 
 func TestSessionUsageAction_CodexRolloutSuffixMatches(t *testing.T) {
-	// Codex keys sessions by rollout filename; the ACP UUID is the suffix.
-	report := `{"entries":[{"sessionId":"rollout-2026-07-19-abc-123","model":"gpt-x","input":0,"output":0,"cacheRead":0,"cost":2.5,"messageCount":3}]}`
+	report := []byte(`{"entries":[{"sessionId":"rollout-2026-07-19-abc-123","model":"gpt-x","input":0,"output":0,"cacheRead":0,"cost":2.5,"messageCount":3}]}`)
 	sessions := []pluginsdk.Session{session("kandev-sess", "abc-123")}
-	p := newTestPlugin(nil, sessions, modelsRunner([]byte(report), nil))
-
+	p := newTestPlugin(nil, sessions, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, report))
+	defer p.Close()
 	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
 	require.True(t, d.Found)
 	require.InDelta(t, 2.5, d.Cost, 1e-9)
@@ -487,8 +499,9 @@ func TestSessionUsageAction_CodexRolloutSuffixMatches(t *testing.T) {
 func TestSessionUsageAction_ThresholdsFromConfig(t *testing.T) {
 	config := map[string]any{"warn_threshold": 2.0, "high_threshold": 20.0}
 	sessions := []pluginsdk.Session{session("kandev-sess", "abc-123")}
-	p := newTestPlugin(config, sessions, modelsRunner([]byte(sampleSessionJSON), nil))
-
+	p := newTestPlugin(config, sessions, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, []byte(sampleSessionJSON)))
+	defer p.Close()
 	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
 	require.Equal(t, 2.0, d.WarnThreshold)
 	require.Equal(t, 20.0, d.HighThreshold)
@@ -496,144 +509,124 @@ func TestSessionUsageAction_ThresholdsFromConfig(t *testing.T) {
 
 func TestSessionUsageAction_HighClampedBelowWarn(t *testing.T) {
 	config := map[string]any{"warn_threshold": 5.0, "high_threshold": 1.0}
-	p := newTestPlugin(config, []pluginsdk.Session{session("kandev-sess", "abc-123")}, modelsRunner([]byte(sampleSessionJSON), nil))
-
+	p := newTestPlugin(config, []pluginsdk.Session{session("kandev-sess", "abc-123")}, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, []byte(sampleSessionJSON)))
+	defer p.Close()
 	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
 	require.Equal(t, 5.0, d.WarnThreshold)
 	require.Equal(t, 5.0, d.HighThreshold, "high never renders below warn")
 }
 
-func TestSessionUsageAction_DegradesWhenTokscaleMissing(t *testing.T) {
+func TestSessionUsageActionScopedReaderFailureReturnsSafeGuidance(t *testing.T) {
 	run := func(context.Context, string, ...string) ([]byte, error) {
-		return nil, &exec.Error{Name: "npx", Err: exec.ErrNotFound}
+		return nil, &exec.Error{Name: "reader", Err: exec.ErrNotFound}
 	}
 	sessions := []pluginsdk.Session{session("kandev-sess", "abc-123")}
 	p := newTestPlugin(nil, sessions, run)
-
+	defer p.Close()
 	resp, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
-	require.Equal(t, 200, resp.Status, "a missing CLI is a degraded payload, not an action failure")
+	require.Equal(t, 200, resp.Status)
 	require.Equal(t, reportStateFailed, d.ReportState)
-	require.Equal(t, reportErrorUnavailable, d.ReportError)
-	require.False(t, d.Tokscale.Installed)
+	require.Equal(t, "source_read_failed", d.ReportError)
+	require.Equal(t, "source_read_failed", d.Compatibility)
 	require.False(t, d.Found)
+	require.False(t, d.CostKnown)
 }
 
-func TestSessionUsageAction_ConcurrentSessionsShareOneReportAndProjectSeparately(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
+func TestSessionUsageActionScopedSessionsReadIndependently(t *testing.T) {
 	var calls atomic.Int32
-	run := func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-		calls.Add(1)
-		close(started)
-		select {
-		case <-release:
-			return []byte(sampleSessionJSON), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
 	p := newTestPlugin(nil, []pluginsdk.Session{
 		session("one", "abc-123"),
 		session("two", "unrelated"),
-	}, run)
+	}, rejectingBroadRunner(t))
+	p.ownershipSourceRun = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
+		calls.Add(1)
+		target := request.Targets[0]
+		value := 1.30
+		if target.TranscriptID == "unrelated" {
+			value = 9.9
+		}
+		return readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{
+			SessionID: "rollout-" + target.TranscriptID, Model: "m", Input: 10, Cost: value,
+		}}, []sessionModelEntry{})
+	})
 	defer p.Close()
-
-	_, first := callSessionUsageAction(t, p, "task_id=task-1&active=one")
-	require.Equal(t, reportStatePending, first.ReportState)
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("shared report did not start")
-	}
-	_, second := callSessionUsageAction(t, p, "task_id=task-1&active=two")
-	require.Equal(t, reportStatePending, second.ReportState)
-	require.Equal(t, int32(1), calls.Load())
-
-	close(release)
-	waitForReport(t, p)
-	_, first = callSessionUsageAction(t, p, "task_id=task-1&active=one")
-	_, second = callSessionUsageAction(t, p, "task_id=task-1&active=two")
+	_, first := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
+	_, second := callReadySessionUsageAction(t, p, "task_id=task-1&active=two")
 	require.Equal(t, reportStateReady, first.ReportState)
 	require.Equal(t, reportStateReady, second.ReportState)
 	require.InDelta(t, 1.30, first.Cost, 1e-9)
 	require.InDelta(t, 9.9, second.Cost, 1e-9)
 	require.Equal(t, "abc-123", first.ACPSessionID)
 	require.Equal(t, "unrelated", second.ACPSessionID)
+	require.Equal(t, int32(2), calls.Load(), "each targeted read uses its own scoped request")
 }
 
-func TestSessionUsageAction_RefreshFailureRetainsSnapshotAndExplicitRetryRecovers(t *testing.T) {
+func TestSessionUsageActionScopedRefreshFailureIsRetryable(t *testing.T) {
 	var calls atomic.Int32
-	newReport := `{"entries":[{"sessionId":"abc-123","model":"gpt-x","input":2,"output":1,"cacheRead":0,"messageCount":1,"cost":2.5}]}`
-	run := func(context.Context, string, ...string) ([]byte, error) {
+	p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, rejectingBroadRunner(t))
+	p.ownershipSourceRun = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		require.Len(t, args, 1)
+		body, err := os.ReadFile(args[0])
+		require.NoError(t, err)
+		var request sourceReaderRequest
+		require.NoError(t, json.Unmarshal(body, &request))
 		switch calls.Add(1) {
 		case 1:
-			return []byte(sampleSessionJSON), nil
+			return json.Marshal(readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{SessionID: "abc-123", Model: "m", Input: 2, Cost: 1.30}}, []sessionModelEntry{}))
 		case 2:
-			return nil, errors.New("temporary CLI failure")
+			return nil, errors.New("temporary scoped reader failure")
 		default:
-			return []byte(newReport), nil
+			return json.Marshal(readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{SessionID: "abc-123", Model: "m", Input: 3, Cost: 2.5}}, []sessionModelEntry{}))
 		}
 	}
-	p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, run)
-	p.toolbar.cooldown = time.Hour
 	defer p.Close()
-
 	_, first := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
-	require.True(t, first.Found)
+	require.True(t, first.Found, "%+v", first)
 	require.InDelta(t, 1.30, first.Cost, 1e-9)
 
-	_, pending := callSessionUsageAction(t, p, "task_id=task-1&active=one&refresh=1")
-	require.Equal(t, reportStatePending, pending.ReportState)
-	require.True(t, pending.Stale)
-	waitForReport(t, p)
-	_, failed := callSessionUsageAction(t, p, "task_id=task-1&active=one")
+	_, failed := callSessionUsageAction(t, p, "task_id=task-1&active=one&refresh=1")
 	require.Equal(t, reportStateFailed, failed.ReportState)
-	require.Equal(t, reportErrorFailed, failed.ReportError)
-	require.True(t, failed.Stale)
-	require.True(t, failed.Found)
-	require.InDelta(t, 1.30, failed.Cost, 1e-9, "last successful cost remains available")
-	require.Equal(t, int32(2), calls.Load(), "normal lookups respect failure cooldown")
+	require.Equal(t, "source_read_failed", failed.ReportError)
+	require.False(t, failed.Found)
+	require.False(t, failed.CostKnown)
 
-	_, retry := callSessionUsageAction(t, p, "task_id=task-1&active=one&refresh=1")
-	require.Equal(t, reportStatePending, retry.ReportState)
-	waitForReport(t, p)
-	_, recovered := callSessionUsageAction(t, p, "task_id=task-1&active=one")
+	_, recovered := callSessionUsageAction(t, p, "task_id=task-1&active=one&refresh=1")
 	require.Equal(t, reportStateReady, recovered.ReportState)
-	require.False(t, recovered.Stale)
 	require.InDelta(t, 2.5, recovered.Cost, 1e-9)
 	require.Equal(t, int32(3), calls.Load())
 }
 
-func TestSessionUsageAction_FreshnessSchedulesOneNewReport(t *testing.T) {
+func TestSessionUsageActionScopedReadsDoNotStartGlobalReport(t *testing.T) {
 	var calls atomic.Int32
-	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-	p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, func(context.Context, string, ...string) ([]byte, error) {
+	p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, rejectingBroadRunner(t))
+	p.ownershipSourceRun = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
 		calls.Add(1)
-		return []byte(sampleSessionJSON), nil
+		return readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{SessionID: "abc-123", Model: "m", Input: 2, Cost: 2.5}}, []sessionModelEntry{})
 	})
-	p.now = func() time.Time { return now }
 	defer p.Close()
-
-	_, first := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
-	require.Equal(t, reportStateReady, first.ReportState)
-	now = now.Add(30 * time.Second)
-	_, pending := callSessionUsageAction(t, p, "task_id=task-1&active=one")
-	require.Equal(t, reportStatePending, pending.ReportState)
-	waitForReport(t, p)
-	_, refreshed := callSessionUsageAction(t, p, "task_id=task-1&active=one")
-	require.Equal(t, reportStateReady, refreshed.ReportState)
+	for range 2 {
+		_, response := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
+		require.Equal(t, reportStateReady, response.ReportState)
+		require.True(t, response.Found)
+	}
 	require.Equal(t, int32(2), calls.Load())
+	p.toolbar.mu.Lock()
+	require.False(t, p.toolbar.active)
+	require.Nil(t, p.toolbar.snapshot)
+	p.toolbar.mu.Unlock()
 }
 
 func TestSessionUsageAction_ColdFailuresAndInvalidOutputAreRetryable(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
-		p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, rejectingBroadRunner(t))
+		p.hostRead = 20 * time.Millisecond
+		p.ownershipSourceRun = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
-		})
-		p.toolbar.timeout = 20 * time.Millisecond
+		}
 		defer p.Close()
-		_, failed := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
+		_, failed := callSessionUsageAction(t, p, "task_id=task-1&active=one")
 		require.Equal(t, reportStateFailed, failed.ReportState)
 		require.Equal(t, reportErrorTimeout, failed.ReportError)
 		require.False(t, failed.Stale)
@@ -646,7 +639,8 @@ func TestSessionUsageAction_ColdFailuresAndInvalidOutputAreRetryable(t *testing.
 		defer p.Close()
 		_, failed := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
 		require.Equal(t, reportStateFailed, failed.ReportState)
-		require.Equal(t, reportErrorFailed, failed.ReportError)
+		require.Equal(t, "source_read_failed", failed.ReportError)
+		require.Equal(t, "source_read_failed", failed.Compatibility)
 		require.Empty(t, failed.Models)
 	})
 }
@@ -697,20 +691,15 @@ func TestSessionUsageAction_HostReadIsBoundedAndFailsClearly(t *testing.T) {
 	})
 }
 
-func TestReportCoordinatorCloseCancelsWorker(t *testing.T) {
-	started := make(chan struct{})
-	p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-		close(started)
-		<-ctx.Done()
-		return nil, ctx.Err()
-	})
-	_, pending := callSessionUsageAction(t, p, "task_id=task-1&active=one")
-	require.Equal(t, reportStatePending, pending.ReportState)
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("report worker did not start")
-	}
+func TestScopedToolbarPathLeavesNoGlobalReportWorker(t *testing.T) {
+	p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, rejectingBroadRunner(t))
+	p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, []byte(`{"entries":[{"sessionId":"abc-123","model":"m","input":1,"cost":1}]}`)))
+	_, response := callReadySessionUsageAction(t, p, "task_id=task-1&active=one")
+	require.True(t, response.Found)
+	p.toolbar.mu.Lock()
+	require.False(t, p.toolbar.active)
+	require.Nil(t, p.toolbar.snapshot)
+	p.toolbar.mu.Unlock()
 	closed := make(chan struct{})
 	go func() {
 		p.Close()
@@ -719,7 +708,7 @@ func TestReportCoordinatorCloseCancelsWorker(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
-		t.Fatal("plugin close did not cancel and drain the report worker")
+		t.Fatal("plugin close did not finish")
 	}
 }
 

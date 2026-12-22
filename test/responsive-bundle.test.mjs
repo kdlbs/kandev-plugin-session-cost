@@ -356,9 +356,7 @@ function createActionHarness(options = {}) {
     refresh() {
       return findElement(
         react.tree(),
-        (node) =>
-          node.type === "Button" &&
-          ["Refresh session cost", "Atualizar o custo da sessão"].includes(node.props["aria-label"]),
+        (node) => node.type === "Button" && node.props.id === "session-cost-refresh",
       );
     },
     busyRegion() {
@@ -409,7 +407,8 @@ test("new hosts render one localized Action without plugin shell styles", async 
   assert.match(view.text(), /1 turno/);
   assert.match(view.text(), /\$1\.25 \/ turno/);
   assert.match(view.text(), /Entrada10/);
-  assert.equal(view.refresh().props["aria-label"], "Atualizar o custo da sessão");
+  assert.equal(view.refresh().props["aria-label"], "Atualizar");
+  assert.equal(view.refresh().props.id, "session-cost-refresh");
 });
 
 test("older-host mobile fallback keeps a touch target and lets loaded cost content set its width", async () => {
@@ -932,4 +931,170 @@ test("automatic polling stops at 130 elapsed seconds and aborts an in-flight pol
   assert.match(view.text(), /Cost calculation is taking too long/);
   assert.equal(view.refresh().props.disabled, false);
   assert.equal(view.pendingTimers(), 0);
+});
+
+
+test("mobile preparation keeps one scrolling body and the retry action reachable", async () => {
+  const view = createActionHarness({ presentation: "mobile" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    found: true, saved: false, live_estimate: true, canonical_pending: true, report_state: "pending",
+    cost: 0.12, cost_per_turn: 0.12, turns: 1, input: 10, output: 5, cache_read: 0, models: [],
+  }));
+  await flushPromises();
+  assert.equal(view.busyRegion().props.style.overflowY, "auto");
+  assert.match(view.busyRegion().props.style.maxHeight, /dvh|vh/);
+  assert.match(view.busyRegion().props.style.maxHeight, /520px/);
+  assert.equal(view.refresh().props.type, "button");
+  assert.match(view.text(), /Live estimate/);
+  assert.match(view.text(), /Saved usage is preparing\./);
+  let pointerStopped = false;
+  view.busyRegion().props.onPointerDown({
+    stopPropagation() {
+      pointerStopped = true;
+    },
+  });
+  assert.equal(pointerStopped, true, "tooltip interactions must not dismiss the phone host sheet");
+
+  const desktop = createActionHarness();
+  desktop.trigger().props.onClick();
+  desktop.requests[0].resolve(costResponse({ saved: true, cost: 1, cost_per_turn: 1, turns: 1 }));
+  await flushPromises();
+  assert.equal(desktop.busyRegion().props.style.overflowY, undefined);
+  let desktopPointerStopped = false;
+  desktop.busyRegion().props.onPointerDown({
+    stopPropagation() {
+      desktopPointerStopped = true;
+    },
+  });
+  assert.equal(desktopPointerStopped, true);
+});
+
+test("poll timeout prioritizes retry feedback over obsolete pending estimate copy and aborts work", async () => {
+  const view = createActionHarness();
+  view.trigger().props.onClick();
+  const pendingEstimate = () => costResponse({
+    found: true, saved: false, live_estimate: true, canonical_pending: true, report_state: "pending",
+    cost: 0.12, cost_per_turn: 0.12, turns: 1, input: 10, output: 5, cache_read: 0, models: [],
+  });
+  view.requests[0].resolve(pendingEstimate());
+  await flushPromises();
+  assert.match(view.text(), /Saved usage is preparing\./);
+
+  for (let poll = 0; poll < 24; poll += 1) {
+    view.advanceTimers(2000);
+    const request = view.requests[view.requests.length - 1];
+    assert.equal(view.requests.length, poll + 2);
+    view.advanceTimers(3000);
+    request.resolve(pendingEstimate());
+    await flushPromises();
+  }
+  view.advanceTimers(2000);
+  assert.equal(view.requests.length, 26);
+  const inFlightPoll = view.requests[25];
+  view.advanceTimers(8000);
+
+  assert.equal(inFlightPoll.signal.aborted, true);
+  assert.match(view.text(), /Cost calculation is taking too long/);
+  assert.doesNotMatch(view.text(), /Saved usage is preparing\./);
+  assert.equal(view.refresh().props.disabled, false);
+  assert.match(view.text(), /Retry/);
+  assert.equal(view.pendingTimers(), 0);
+
+  // A late response from the aborted poll cannot replace the timeout state.
+  inFlightPoll.resolve(costResponse({ cost: 99, cost_per_turn: 99, turns: 1 }));
+  await flushPromises();
+  assert.doesNotMatch(view.text(), /\$99\.00/);
+  assert.match(view.text(), /Cost calculation is taking too long/);
+
+  const beforeRetry = view.requests.length;
+  view.refresh().props.onClick();
+  assert.equal(view.requests.length, beforeRetry + 1);
+  assert.match(view.requests[beforeRetry].url, /refresh=1/);
+  view.requests[beforeRetry].resolve(costResponse({ saved: true, cost: 0.2, cost_per_turn: 0.2, turns: 1 }));
+  await flushPromises();
+  assert.match(view.text(), /Saved/);
+  assert.match(view.text(), /\$0\.20/);
+  assert.doesNotMatch(view.text(), /Retry|Cost calculation is taking too long/);
+});
+
+test("canonical outage is distinct from preparation and offers a matching Retry action", async () => {
+  for (const [locale, message] of [
+    ["en", /Saved usage is temporarily unavailable\. Try again\./],
+    ["pt-pt", /A utilização guardada está temporariamente indisponível\. Tente novamente\./],
+  ]) {
+    const view = createActionHarness({ locale });
+    view.trigger().props.onClick();
+    view.requests[0].resolve(costResponse({
+      found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+      report_state: "failed", report_error: "saved_unavailable", error: "saved usage is temporarily unavailable",
+      models: [],
+    }));
+    await flushPromises();
+    assert.match(view.text(), message);
+    assert.doesNotMatch(view.text(), /Saved usage is preparing|Saved usage is updating|Calculating cost/);
+    assert.equal(view.refresh().props.disabled, false);
+    assert.equal(view.refresh().props["aria-label"], locale === "en" ? "Retry" : "Tentar novamente");
+    assert.equal(renderedText(view.refresh()), view.refresh().props["aria-label"]);
+    assert.equal(view.pendingTimers(), 0);
+    view.refresh().props.onClick();
+    assert.equal(view.requests.length, 2);
+    assert.match(view.requests[1].url, /refresh=1/);
+    view.requests[1].resolve(costResponse({ saved: true, report_state: "ready", cost: 0.15, cost_per_turn: 0.15, turns: 1, input: 10, output: 5 }));
+    await flushPromises();
+    assert.match(view.text(), /\$0\.15/);
+    assert.doesNotMatch(view.text(), /Saved usage is temporarily unavailable|Retry/);
+    assert.equal(view.refresh().props["aria-label"], locale === "en" ? "Refresh" : "Atualizar");
+  }
+
+  const timeout = createActionHarness();
+  timeout.trigger().props.onClick();
+  timeout.requests[0].resolve(costResponse({
+    found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+    report_state: "failed", report_error: "saved_timeout", error: "saved usage request timed out", models: [],
+  }));
+  await flushPromises();
+  assert.match(timeout.text(), /Saved usage request timed out\. Try again\./);
+  assert.doesNotMatch(timeout.text(), /Saved usage is preparing|Saved usage is updating/);
+  assert.equal(timeout.refresh().props.disabled, false);
+  assert.equal(timeout.refresh().props["aria-label"], "Retry");
+  assert.equal(timeout.pendingTimers(), 0);
+});
+
+test("canonical outage clears estimates but retains only an authorized completed saved result", async () => {
+  const estimate = createActionHarness();
+  estimate.trigger().props.onClick();
+  estimate.requests[0].resolve(costResponse({
+    found: true, saved: false, live_estimate: true, canonical_pending: true, report_state: "pending",
+    cost: 0.12, cost_per_turn: 0.12, turns: 1, input: 10, output: 5, models: [],
+  }));
+  await flushPromises();
+  assert.match(estimate.text(), /Live estimate/);
+  estimate.advanceTimers(2000);
+  const pollRequest = estimate.requests[estimate.requests.length - 1];
+  pollRequest.resolve(costResponse({
+    found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+    report_state: "failed", report_error: "saved_unavailable", models: [],
+  }));
+  await flushPromises();
+  assert.match(estimate.text(), /Saved usage is temporarily unavailable\. Try again\./);
+  assert.doesNotMatch(estimate.text(), /Live estimate|\$0\.12|Saved usage is preparing/);
+  assert.equal(estimate.refresh().props.disabled, false);
+  assert.equal(estimate.refresh().props["aria-label"], "Retry");
+
+  const saved = createActionHarness();
+  saved.trigger().props.onClick();
+  saved.requests[0].resolve(costResponse({ saved: true, report_state: "ready", cost: 0.15, cost_per_turn: 0.15, turns: 1, input: 10, output: 5 }));
+  await flushPromises();
+  saved.refresh().props.onClick();
+  saved.requests[1].resolve(costResponse({
+    found: false, saved: false, cost_known: false, canonical_pending: false, projection_pending: false,
+    report_state: "failed", report_error: "saved_timeout", models: [],
+  }));
+  await flushPromises();
+  assert.match(saved.text(), /\$0\.15/);
+  assert.match(saved.text(), /Couldn't refresh cost\. Showing the previous result\. Try again\./);
+  assert.doesNotMatch(saved.text(), /Saved usage is requesting|Saved usage is preparing/);
+  assert.equal(saved.refresh().props.disabled, false);
+  assert.equal(saved.refresh().props["aria-label"], "Retry");
 });

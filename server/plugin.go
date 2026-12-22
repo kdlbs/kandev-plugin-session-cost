@@ -52,6 +52,10 @@ type plugin struct {
 	canonicalMu        sync.Mutex
 	canonicalSerial    uint64
 	canonicalReads     map[string]uint64
+	estimateMu         sync.Mutex
+	estimateEpoch      uint64
+	estimateCache      map[string]usageEstimateCacheEntry
+	estimateInFlight   map[string]bool
 	usageStateMu       sync.Mutex
 	usageStateReady    bool
 	usageCleanupMu     sync.Mutex
@@ -175,6 +179,10 @@ type sessionCostResponse struct {
 	ProjectionGeneration        string `json:"projection_generation,omitempty"`
 	ProjectionPending           bool   `json:"projection_pending,omitempty"`
 	PendingProjectionGeneration string `json:"pending_projection_generation,omitempty"`
+	LiveEstimate                bool   `json:"live_estimate,omitempty"`
+	EstimateReason              string `json:"estimate_reason,omitempty"`
+
+	genuinePreparation bool
 }
 
 type sessionModel struct {
@@ -229,6 +237,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		return p.liveUsageAction(ctx, req.Context, body.Refresh)
 	}
 	if err := p.authorizeSessionUsageActionScope(ctx, req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID); err != nil {
+		p.clearUsageEstimateScope(req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID)
 		if errors.Is(err, errUsageHistoryUnsupported) {
 			response := p.unavailableSource(nil, req.Context.SessionID, defaultWarnThreshold, defaultHighThreshold, errUsageHistoryUnsupported)
 			return sessionCostActionResponse(response)
@@ -279,9 +288,7 @@ func (p *plugin) calculateSessionCost(ctx context.Context, taskID, activeSession
 
 func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, taskID, activeSessionID string) (*sessionCostResponse, error) {
 	warn, high := p.configuredThresholds(ctx)
-	cmd := resolveCommand(p.configuredCommand(ctx), p.lookPath)
-
-	resp := sessionCostResponse{
+	response := sessionCostResponse{
 		GeneratedAt:     p.now().UTC().Format(time.RFC3339),
 		KandevSessionID: activeSessionID,
 		Models:          []sessionModel{},
@@ -290,83 +297,49 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 		Coverage:        "missing",
 		CostKnown:       true,
 	}
-
-	// Server-side session -> ACP transcript id mapping via the Host data API.
-	resp.ACPSessionID = p.resolveACPSessionID(ctx, taskID, activeSessionID)
-	if resp.ACPSessionID != "" {
-		if err := p.preflightSource(ctx, workspaceID, taskID, activeSessionID, resp.ACPSessionID); err != nil {
+	response.ACPSessionID = p.resolveACPSessionID(ctx, taskID, activeSessionID)
+	if response.ACPSessionID == "" {
+		return &response, nil
+	}
+	target, err := p.currentSourceTarget(ctx, workspaceID, taskID, activeSessionID, response.ACPSessionID)
+	if err != nil {
+		return p.unavailableSource(nil, activeSessionID, warn, high, err), nil
+	}
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, response.ACPSessionID, false)
+	if ctx.Err() == nil {
+		revalidated, revalidateErr := p.currentSourceTarget(ctx, workspaceID, taskID, activeSessionID, response.ACPSessionID)
+		if revalidateErr != nil {
+			return p.unavailableSource(nil, activeSessionID, warn, high, revalidateErr), nil
+		}
+		if revalidated.SubjectBinding != target.SubjectBinding {
+			return p.unavailableSource(nil, activeSessionID, warn, high, errUsageScopeChanged), nil
+		}
+	}
+	if reason == "" && ctx.Err() != nil {
+		if ctx.Err() == context.Canceled {
+			reason = estimateReasonCanceled
+		} else {
+			reason = estimateReasonPreparing
+		}
+	}
+	if reason != "" {
+		return scopedSourceFailureResponse(activeSessionID, response.ACPSessionID, reason, warn, high, p.now()), nil
+	}
+	if generatedAt.IsZero() {
+		generatedAt = p.now()
+	}
+	response = responseForEntries(activeSessionID, response.ACPSessionID, entries, warn, high, generatedAt)
+	response.ReportState = reportStateReady
+	response.ReportError = ""
+	if tokscale.Command != "" || tokscale.Source != "" || tokscale.Installed {
+		response.Tokscale = tokscale
+	}
+	if response.Found {
+		if err := p.checkTokscaleSnapshot(ctx, &response); err != nil {
 			return p.unavailableSource(nil, activeSessionID, warn, high, err), nil
 		}
-	} else {
-		return &resp, nil
 	}
-
-	runCtx, cancel := context.WithTimeout(ctx, reportTimeout)
-	defer cancel()
-
-	entries, err := p.runReport(runCtx, cmd)
-	if err != nil {
-		// Degrade to a status-only payload so the UI can render setup guidance
-		// from the same shape it always reads.
-		log.Printf("tokscale run failed (degrading): %v", err)
-		resp.Tokscale = InstallStatus{Command: commandDisplay(cmd), Source: cmd.Source, Error: err.Error()}
-		resp.Error = err.Error()
-		return &resp, nil
-	}
-	resp.Tokscale = InstallStatus{Command: commandDisplay(cmd), Source: cmd.Source, Installed: true}
-	if err := p.preflightSource(ctx, workspaceID, taskID, activeSessionID, resp.ACPSessionID); err != nil {
-		return p.unavailableSource(nil, activeSessionID, warn, high, err), nil
-	}
-
-	if resp.ACPSessionID == "" {
-		return &resp, nil // agent hasn't reported a transcript id yet
-	}
-	for _, e := range entries {
-		if !sessionMatches(e.SessionID, resp.ACPSessionID) {
-			continue
-		}
-		resp.Found = true
-		resp.CostIsEstimate = resp.CostIsEstimate || e.Client == "devin-cli"
-		resp.sourceEntries = append(resp.sourceEntries, e)
-		resp.Cost += e.Cost
-		resp.Input += e.Input
-		resp.Output += e.Output
-		resp.CacheRead += e.CacheRead
-		resp.CacheWrite += e.CacheWrite
-		resp.Reasoning += e.Reasoning
-		presence := presenceForEntry(e)
-		total := e.Input + e.Output + e.CacheRead + e.CacheWrite + e.Reasoning
-		if presence.totalValue != nil {
-			total = *presence.totalValue
-		}
-		resp.Total += total
-		resp.CostKnown = resp.CostKnown && presence.cost
-		if resp.presence == nil {
-			resp.presence = make(map[string]usagePresence)
-		}
-		resp.presence[usagePresenceKey(e.Model, e.Provider)] = presence
-		resp.Models = append(resp.Models, sessionModel{
-			Model:      e.Model,
-			Input:      e.Input,
-			Output:     e.Output,
-			CacheRead:  e.CacheRead,
-			CacheWrite: e.CacheWrite,
-			Reasoning:  e.Reasoning,
-			Provider:   e.Provider,
-			Cost:       e.Cost,
-		})
-	}
-	sourceDisplay(&resp)
-	if err := p.checkTokscaleSnapshot(ctx, &resp); err != nil {
-		return p.unavailableSource(nil, activeSessionID, warn, high, err), nil
-	}
-	if resp.Found {
-		resp.Coverage = "complete"
-	}
-	if resp.CostKnown && resp.Turns > 0 {
-		resp.CostPerTurn = resp.Cost / float64(resp.Turns)
-	}
-	return &resp, nil
+	return &response, nil
 }
 
 func jsonHeaders() map[string]string { return map[string]string{"Content-Type": "application/json"} }
@@ -407,7 +380,18 @@ func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionI
 	warn, high := p.configuredThresholds(ctx)
 	saved, hasSaved, readErr := p.loadSavedSessionUsage(ctx, workspaceID, taskID, sessionID, warn, high)
 	if readErr != nil {
+		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 		return nil, readErr
+	}
+	if hasSaved && saved != nil && saved.genuinePreparation && !saved.Found && !saved.Saved {
+		estimate, estimateErr := p.usageEstimateDuringPreparation(ctx, workspaceID, taskID, sessionID, saved, refresh, warn, high)
+		if estimateErr != nil {
+			return nil, estimateErr
+		}
+		return estimate, nil
+	}
+	if hasSaved {
+		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 	}
 	if hasSaved && savedUsageReadOnly(saved) {
 		return saved, nil
@@ -747,8 +731,11 @@ type sessionModelEntry struct {
 	ServingPlatform    string `json:"servingPlatform,omitempty"`
 	SourceRecordID     string `json:"sourceRecordId,omitempty"`
 	SupersedesRecordID string `json:"supersedesRecordId,omitempty"`
-	costValue          *int64
-	Cost               float64 `json:"cost"`
+	// PriceCoverageComplete is emitted by the packaged scoped reader. Older
+	// CLI output omits it, so nil keeps the established presence-based rule.
+	PriceCoverageComplete *bool `json:"priceCoverageComplete,omitempty"`
+	costValue             *int64
+	Cost                  float64 `json:"cost"`
 
 	presenceRecorded    bool
 	inputPresent        bool
@@ -834,16 +821,24 @@ func usagePresenceKey(model, provider string) string {
 
 func presenceForEntry(entry sessionModelEntry) usagePresence {
 	if !entry.presenceRecorded {
+		costKnown := true
+		if entry.PriceCoverageComplete != nil {
+			costKnown = *entry.PriceCoverageComplete
+		}
 		return usagePresence{
 			input: true, output: true, cacheRead: true, cacheWrite: true,
-			reasoning: true, total: true, cost: true,
+			reasoning: true, total: true, cost: costKnown,
 		}
+	}
+	costKnown := entry.costPresent
+	if entry.PriceCoverageComplete != nil && !*entry.PriceCoverageComplete {
+		costKnown = false
 	}
 	totalKnown := entry.totalPresent
 	return usagePresence{
 		input: entry.inputPresent, output: entry.outputPresent, cacheRead: entry.cacheReadPresent,
 		cacheWrite: entry.cacheWritePresent, reasoning: entry.reasoningPresent,
-		cost:  entry.costPresent,
+		cost:  costKnown,
 		total: totalKnown, totalValue: entry.totalValue,
 	}
 }

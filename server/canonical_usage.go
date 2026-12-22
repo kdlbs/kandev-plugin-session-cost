@@ -18,6 +18,8 @@ const (
 	canonicalReadTimeout          = 3 * time.Second
 	reportErrorInvalidQuery       = "invalid_query"
 	reportErrorInvalidPublication = "invalid_publication"
+	reportErrorSavedUnavailable   = "saved_unavailable"
+	reportErrorSavedTimeout       = "saved_timeout"
 	reportErrorAccessDenied       = "access_denied"
 )
 
@@ -43,20 +45,29 @@ func projectionMetadata(info *pluginsdk.PageInfo) canonicalProjection {
 	return canonicalProjection{Status: info.ProjectionStatus, Generation: info.ProjectionGeneration, Pending: info.ProjectionPending}
 }
 
+func (v canonicalProjection) known() bool {
+	switch v.Status {
+	case "ready", "preparing":
+		return true
+	case "":
+		return v.Generation == "" && !v.Pending
+	default:
+		return false
+	}
+}
+
 func (v canonicalProjection) complete() bool {
-	return !v.Pending && (v.Status == "ready" || (v.Status == "" && v.Generation == ""))
+	return v.known() && !v.Pending && (v.Status == "ready" || (v.Status == "" && v.Generation == ""))
 }
 
 func (v canonicalProjection) readable() bool {
-	return v.complete() || (v.Status == "ready" && v.Generation != "")
+	return v.known() && (v.complete() || (v.Status == "ready" && v.Generation != ""))
 }
 
-func (v canonicalProjection) preparing() canonicalProjection {
-	v.Pending = true
-	if v.Status == "ready" || v.Status == "" {
-		v.Status = "preparing"
-	}
-	return v
+// validPreparation is an explicit, known Host preparation state. Unknown,
+// malformed, or mismatched projections are errors, not preparation.
+func (v canonicalProjection) validPreparation() bool {
+	return !v.readable() && v.known() && (v.Status == "preparing" || v.Pending)
 }
 
 func (p *plugin) canonicalReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -75,17 +86,26 @@ func (p *plugin) readCanonicalSelection(ctx context.Context, filter pluginsdk.Se
 	defer cancel()
 	for attempt := 0; ; attempt++ {
 		items, projection, err := p.readCanonicalPublication(ctx, filter)
-		if ctx.Err() != nil {
-			return nil, projection.preparing(), ctx.Err()
+		if errors.Is(err, errCanonicalPublicationInvalid) {
+			return nil, projection, err
 		}
-		if status.Code(err) == codes.DeadlineExceeded {
-			return nil, projection.preparing(), context.DeadlineExceeded
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, projection, context.DeadlineExceeded
+			}
+			return nil, projection, ctx.Err()
+		}
+		if status.Code(err) == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+			return nil, projection, context.DeadlineExceeded
 		}
 		if status.Code(err) != codes.FailedPrecondition {
 			return items, projection, err
 		}
 		if attempt == maxCanonicalRestarts {
-			return nil, projection.preparing(), err
+			return nil, projection, err
 		}
 		// A publication changed. Discard every partial row and restart with
 		// the identical filter and an empty cursor, within the same deadline.
@@ -107,14 +127,20 @@ func (p *plugin) readCanonicalPublication(ctx context.Context, filter pluginsdk.
 			return nil, projection, err
 		}
 		current := projectionMetadata(info)
+		if !current.known() {
+			return nil, current, fmt.Errorf("%w: unknown projection metadata", errCanonicalPublicationInvalid)
+		}
 		if first {
 			projection = current
 			first = false
 		} else if current != projection {
-			return nil, current.preparing(), nil
+			return nil, current, fmt.Errorf("%w: publication changed between pages", errCanonicalPublicationInvalid)
 		}
 		if !current.readable() {
-			return nil, current, nil
+			if current.validPreparation() {
+				return nil, current, nil
+			}
+			return nil, current, fmt.Errorf("%w: unreadable projection metadata", errCanonicalPublicationInvalid)
 		}
 		rows = append(rows, items...)
 		if info == nil || !info.HasMore {
@@ -126,7 +152,7 @@ func (p *plugin) readCanonicalPublication(ctx context.Context, filter pluginsdk.
 		seen[info.NextCursor] = true
 		page.Cursor = info.NextCursor
 	}
-	return nil, projection.preparing(), fmt.Errorf("%w: page limit exceeded", errCanonicalPublicationInvalid)
+	return nil, projection, fmt.Errorf("%w: page limit exceeded", errCanonicalPublicationInvalid)
 }
 
 func (p *plugin) beginCanonicalRead() uint64 {
@@ -178,25 +204,48 @@ func (p *plugin) loadSavedSessionUsage(ctx context.Context, workspaceID, taskID,
 	key := stableUsageID(workspaceID, taskID, sessionID)
 	items, projection, err := p.readCanonicalSelection(ctx, pluginsdk.SessionUsageFilter{WorkspaceID: workspaceID, TaskIDs: []string{taskID}, SessionIDs: []string{sessionID}})
 	current := p.currentCanonicalRead(key, serial)
-	switch status.Code(err) {
-	case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
-		return nil, false, err
-	case codes.InvalidArgument:
+	if err != nil {
+		switch {
+		case status.Code(err) == codes.PermissionDenied || status.Code(err) == codes.NotFound || status.Code(err) == codes.Unauthenticated:
+			return nil, false, err
+		case errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled || errors.Is(ctx.Err(), context.Canceled):
+			return nil, false, context.Canceled
+		case status.Code(err) == codes.InvalidArgument:
+			response := p.canonicalReadFailure(sessionID, warn, high)
+			response.ReportError = reportErrorInvalidQuery
+			response.Error = "Kandev rejected the saved usage query"
+			return response, true, nil
+		case errors.Is(err, errCanonicalPublicationInvalid):
+			response := p.canonicalReadFailure(sessionID, warn, high)
+			response.ReportError = reportErrorInvalidPublication
+			response.Error = "Kandev returned an invalid canonical usage page sequence"
+			return response, true, nil
+		case status.Code(err) == codes.Unimplemented:
+			response := p.canonicalReadFailure(sessionID, warn, high)
+			response.Compatibility = "upgrade_required"
+			response.ReportError = reportErrorUnavailable
+			response.Stale = true
+			response.Error = errUsageHistoryUnsupported.Error()
+			return response, true, nil
+		case errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded:
+			response := p.canonicalReadFailure(sessionID, warn, high)
+			response.ReportError = reportErrorSavedTimeout
+			response.Error = "saved usage request timed out"
+			return response, true, nil
+		default:
+			response := p.canonicalReadFailure(sessionID, warn, high)
+			response.ReportError = reportErrorSavedUnavailable
+			response.Error = "saved usage is temporarily unavailable"
+			return response, true, nil
+		}
+	}
+	if !current {
 		response := p.canonicalReadFailure(sessionID, warn, high)
-		response.ReportError = reportErrorInvalidQuery
-		response.Error = "Kandev rejected the saved usage query"
+		response.ReportError = reportErrorSavedUnavailable
+		response.Error = "saved usage read was superseded; try again"
 		return response, true, nil
 	}
-	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled || errors.Is(ctx.Err(), context.Canceled) {
-		return nil, false, context.Canceled
-	}
-	if errors.Is(err, errCanonicalPublicationInvalid) {
-		response := p.canonicalReadFailure(sessionID, warn, high)
-		response.ReportError = reportErrorInvalidPublication
-		response.Error = "Kandev returned an invalid canonical usage page sequence"
-		return response, true, nil
-	}
-	if err == nil && current && projection.readable() {
+	if projection.readable() {
 		if len(items) == 0 && projection.Status == "" && projection.Generation == "" {
 			return nil, false, nil
 		}
@@ -209,25 +258,21 @@ func (p *plugin) loadSavedSessionUsage(ctx context.Context, workspaceID, taskID,
 		}
 		return response, true, nil
 	}
-	response := p.canonicalSnapshotResponse(ctx, canonicalSnapshot{}, taskID, sessionID, warn, high)
-	response.Saved = false
-	if status.Code(err) == codes.Unimplemented {
-		response.Compatibility = "upgrade_required"
-		response.ReportState = reportStateFailed
-		response.ReportError = reportErrorUnavailable
-		response.Stale = true
-		response.Error = errUsageHistoryUnsupported.Error()
+	if !projection.validPreparation() {
+		response := p.canonicalReadFailure(sessionID, warn, high)
+		response.ReportError = reportErrorInvalidPublication
+		response.Error = "Kandev returned an invalid canonical usage publication"
 		return response, true, nil
 	}
+	response := p.canonicalSnapshotResponse(ctx, canonicalSnapshot{}, taskID, sessionID, warn, high)
+	response.Saved = false
 	response.CanonicalPending = true
 	response.ProjectionPending = true
 	response.Stale = true
 	response.ReportState = reportStatePending
 	response.ProjectionStatus = projection.Status
 	response.PendingProjectionGeneration = projection.Generation
-	if err != nil {
-		response.Error = "saved usage is temporarily unavailable"
-	}
+	response.genuinePreparation = true
 	return response, true, nil
 }
 
@@ -239,11 +284,14 @@ func (p *plugin) canonicalReadFailure(sessionID string, warn, high float64) *ses
 	return &response
 }
 
-// A database read that is preparing, unsupported, or invalid cannot be
-// repaired by starting a source process, including on an explicit refresh.
+// A database read that is preparing, unsupported, invalid, or temporarily
+// unavailable cannot be repaired by starting a source process, including on an
+// explicit refresh.
 func savedUsageReadOnly(response *sessionCostResponse) bool {
 	return response != nil && (response.CanonicalPending || response.Compatibility == "upgrade_required" ||
-		response.ReportError == reportErrorInvalidQuery || response.ReportError == reportErrorInvalidPublication)
+		response.ReportError == reportErrorInvalidQuery || response.ReportError == reportErrorInvalidPublication ||
+		response.ReportError == reportErrorSavedUnavailable || response.ReportError == reportErrorSavedTimeout ||
+		response.ReportError == reportErrorUnavailable || response.ReportError == reportErrorTimeout)
 }
 
 func canonicalAccessStatus(err error) int {

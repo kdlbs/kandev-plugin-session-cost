@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createCodexRolloutFixture } from "./codex-rollout-fixture.mjs";
 
 const hostRoot = process.env.KANDEV_HOST_ROOT || fileURLToPath(new URL("../../kandev", import.meta.url));
 
@@ -175,6 +176,56 @@ async function captureTaskComposerScreenshot(testPage, testInfo, touch) {
   }
 }
 
+
+async function setTaskSessionTranscript(backend, taskId, sessionId, transcriptId) {
+  const recoveryModule = await import(
+    pathToFileURL(path.join(hostRoot, "apps/web/e2e/helpers/interrupted-prompt-recovery.ts")).href
+  );
+  recoveryModule.withDatabase(backend.tmpDir, (db) => {
+    const row = db.prepare("SELECT metadata FROM task_sessions WHERE id = ? AND task_id = ?").get(sessionId, taskId);
+    if (!row) throw new Error(`Session ${sessionId} was not found for task ${taskId}`);
+    let metadata = {};
+    try {
+      metadata = JSON.parse(row.metadata || "{}");
+    } catch {
+      metadata = {};
+    }
+    const acp = metadata.acp && typeof metadata.acp === "object" ? metadata.acp : {};
+    acp.session_id = transcriptId;
+    metadata.acp = acp;
+    db.prepare("UPDATE task_sessions SET metadata = ? WHERE id = ?").run(JSON.stringify(metadata), sessionId);
+  });
+}
+
+function appendCodexUsage(rolloutPath, at, inputTokens, outputTokens) {
+  fs.chmodSync(rolloutPath, 0o600);
+  fs.appendFileSync(
+    rolloutPath,
+    `${JSON.stringify({
+      timestamp: at,
+      type: "turn.completed",
+      model: "gpt-4o-mini",
+      usage: { input_tokens: inputTokens, cached_input_tokens: 0, output_tokens: outputTokens },
+    })}\n`,
+  );
+}
+
+async function readSessionUsageAction(apiClient, backend, taskId, sessionId, transcriptId, refresh = false) {
+  // The mock agent can still emit startup session metadata after the first
+  // transcript id appears. Reapply the synthetic binding right before each
+  // action so the fixture cannot race the Host's live-source read.
+  await setTaskSessionTranscript(backend, taskId, sessionId, transcriptId);
+  const response = await apiClient.rawRequest("POST", "/api/plugins/kandev-session-cost/actions/session-usage", {
+    taskId,
+    sessionId,
+    body: refresh ? { refresh: true } : {},
+  });
+  if (!response.ok) {
+    throw new Error(`session-usage action failed (${response.status}): ${await response.text()}`);
+  }
+  return response.json();
+}
+
 export async function runSessionCostHostSmoke({
   testPage,
   apiClient,
@@ -210,6 +261,7 @@ export async function runSessionCostHostSmoke({
   let quickChat;
   let secondQuickChat;
   let fixture;
+  let codexFixture;
   await apiClient.rawRequest("DELETE", "/api/plugins/kandev-session-cost").catch(() => undefined);
   try {
     await installSessionCostPackage(testPage, packagePath, expect);
@@ -222,6 +274,118 @@ export async function runSessionCostHostSmoke({
     });
     if (!configResponse.ok) {
       throw new Error(`Could not configure the packaged plugin fixture (${configResponse.status}): ${await configResponse.text()}`);
+    }
+
+    if (liveWithoutHistory) {
+      if (!expectAction || expectUpgradeRequired) {
+        throw new Error("liveWithoutHistory requires the authenticated action on a supporting Host.");
+      }
+      codexFixture = createCodexRolloutFixture();
+      const codexEnvironment = codexFixture.environment(backend.tmpDir);
+      delete codexEnvironment.HOME;
+      delete codexEnvironment.USERPROFILE;
+      // Preserve the one-shot Usage History off override across the scoped restart.
+      codexEnvironment.KANDEV_FEATURES_USAGE_HISTORY = "false";
+      const releaseEnvironment = await backend.useEnv(codexEnvironment);
+      try {
+        quickChat = await apiClient.startQuickChat(
+          seedData.workspaceId,
+          seedData.agentProfileId,
+          "Session Cost live action smoke",
+        );
+        secondQuickChat = await apiClient.startQuickChat(
+          seedData.workspaceId,
+          seedData.agentProfileId,
+          "Session Cost live second-session smoke",
+        );
+        await getACPTranscriptId(apiClient, quickChat.session_id, expect);
+        await getACPTranscriptId(apiClient, secondQuickChat.session_id, expect);
+        // Allow the initial session status/metadata events to settle before
+        // substituting synthetic transcripts for the scoped source reads.
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const primaryTranscriptId = "11111111-1111-4111-8111-111111111111";
+        const secondTranscriptId = "22222222-2222-4222-8222-222222222222";
+        const primaryRollout = codexFixture.writeRollout(primaryTranscriptId, {
+          usage: [{ at: "2026-03-12T10:00:00Z", inputTokens: 1000, outputTokens: 500 }],
+        });
+        codexFixture.writeRollout(secondTranscriptId, {
+          usage: [{ at: "2026-03-12T10:00:00Z", inputTokens: 2000, outputTokens: 1000 }],
+        });
+
+        const firstRead = await readSessionUsageAction(apiClient, backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId);
+        expect(firstRead).toMatchObject({
+          found: true,
+          saved: false,
+          live_estimate: true,
+          report_state: "ready",
+          cost_known: true,
+          acp_session_id: primaryTranscriptId,
+          input: 1000,
+          output: 500,
+        });
+        expect(firstRead.cost).toBeCloseTo(0.02, 5);
+        expect(firstRead.models[0].model).toBe("gpt-4o-mini");
+        expect(fs.existsSync(fixture.marker("run-count")), "configured broad command must not run").toBe(false);
+
+        const cachedRead = await readSessionUsageAction(apiClient, backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId);
+        expect(cachedRead.generated_at).toBe(firstRead.generated_at);
+        expect(cachedRead.cost).toBeCloseTo(0.02, 5);
+
+        appendCodexUsage(primaryRollout, "2026-03-12T10:00:10Z", 500, 250);
+        const refreshed = await readSessionUsageAction(apiClient, backend, quickChat.task_id, quickChat.session_id, primaryTranscriptId, true);
+        expect(refreshed.input).toBe(1500);
+        expect(refreshed.output).toBe(750);
+        expect(refreshed.cost).toBeCloseTo(0.03, 5);
+        expect(fs.existsSync(fixture.marker("run-count")), "refresh must remain on the scoped reader").toBe(false);
+
+        const secondRead = await readSessionUsageAction(apiClient, backend, secondQuickChat.task_id, secondQuickChat.session_id, secondTranscriptId);
+        expect(secondRead).toMatchObject({
+          found: true,
+          saved: false,
+          live_estimate: true,
+          cost_known: true,
+          acp_session_id: secondTranscriptId,
+          input: 2000,
+          output: 1000,
+        });
+        expect(secondRead.cost).toBeCloseTo(0.04, 5);
+
+        await testPage.goto(`/t/${quickChat.task_id}`);
+        if (touch) {
+          const trigger = testPage.locator("#session-cost-action");
+          if (!(await trigger.isVisible().catch(() => false))) {
+            const more = testPage.getByRole("button", { name: "More actions", exact: true });
+            await expect(more).toBeVisible({ timeout: 30_000 });
+            await more.tap();
+          }
+        }
+        const action = testPage.locator("#session-cost-action");
+        await expect(action).toBeVisible({ timeout: 30_000 });
+        if (touch) {
+          const bounds = await waitForTouchTarget(action, expect);
+          expect(bounds).not.toBeNull();
+          await action.tap();
+        } else {
+          await action.click();
+        }
+        const tooltip = testPage.locator('[data-slot="tooltip-content"]:visible');
+        await expect(tooltip.getByText("gpt-4o-mini", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
+        await expect(action).toContainText("$0.03");
+        await expect(tooltip.getByText("Live estimate", { exact: true }).first()).toBeVisible();
+        const refresh = testPage.locator("#session-cost-refresh:visible");
+        await expect(refresh).toHaveCount(1);
+        await expect(refresh).toBeEnabled();
+
+        appendCodexUsage(primaryRollout, "2026-03-12T10:00:20Z", 1000, 500);
+        if (touch) await refresh.tap();
+        else await refresh.click();
+        await expect(action).toContainText("$0.05", { timeout: 15_000 });
+        expect(fs.existsSync(fixture.marker("run-count")), "UI refresh must not invoke the configured command").toBe(false);
+        if (testInfo) await captureTaskComposerScreenshot(testPage, testInfo, touch);
+      } finally {
+        await releaseEnvironment();
+      }
+      return;
     }
 
     const requests = [];
@@ -537,15 +701,6 @@ export async function runSessionCostHostSmoke({
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(beforeInitialPoll);
     expect(requests.slice(beforeInitialPoll).every((request) => !request.refresh)).toBe(true);
     await expect(action).toContainText(/123.*456.*789/);
-    if (liveWithoutHistory) {
-      const read = await apiClient.rawRequest("POST", "/api/plugins/kandev-session-cost/actions/session-usage", {
-        taskId: quickChat.task_id,
-        sessionId: quickChat.session_id,
-        body: {},
-      });
-      expect(read.ok).toBe(true);
-      expect(await read.json()).toMatchObject({ found: true, saved: false, cost: 123456789.12, input: 1200 });
-    }
     await expect(action).toHaveAttribute("aria-label", "Session cost");
     await expectComposerGeometry(action);
 
@@ -570,12 +725,12 @@ export async function runSessionCostHostSmoke({
     else await action.press("Enter");
     await expect(action).toHaveAttribute("aria-expanded", "true");
     const beforeBlockedRefresh = requests.length;
-    await testPage.getByLabel("Refresh session cost").first().click();
+    await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(beforeBlockedRefresh);
     expect(requests[beforeBlockedRefresh].refresh).toBe(true);
     await expect(tooltip.getByText("Updating cost. Showing the previous result.", { exact: true }).first()).toBeVisible();
     await expect(action).toContainText(/123.*456.*789/);
-    await expect(testPage.getByLabel("Refresh session cost").first()).toBeDisabled();
+    await expect(testPage.locator("#session-cost-refresh").first()).toBeDisabled();
     await expect.poll(() => fs.existsSync(fixture.marker("refresh-started")), { timeout: 10_000 }).toBe(true);
     if (touch) await action.tap();
     else await testPage.keyboard.press("Escape");
@@ -598,14 +753,14 @@ export async function runSessionCostHostSmoke({
     ]);
     fixture.release("fail-next");
     const failedRefreshRequest = requests.length;
-    await testPage.getByLabel("Refresh session cost").first().click();
+    await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(failedRefreshRequest);
     expect(requests.at(-1).refresh).toBe(true);
     await expect(
       tooltip.getByText("Couldn't refresh cost. Showing the previous result. Try again.", { exact: true }).first(),
     ).toBeVisible();
     await expect(action).toContainText("$0.75");
-    await expect(testPage.getByLabel("Refresh session cost").first()).toBeEnabled();
+    await expect(testPage.locator("#session-cost-refresh").first()).toBeEnabled();
     const failureBounds = await tooltip.boundingBox();
     const viewportSize = testPage.viewportSize();
     expect(failureBounds).not.toBeNull();
@@ -622,10 +777,10 @@ export async function runSessionCostHostSmoke({
       reportEntry(secondTranscriptId, 2.5),
     ]);
     const retryRequest = requests.length;
-    await testPage.getByLabel("Refresh session cost").first().click();
+    await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(retryRequest);
     expect(requests.at(-1).refresh).toBe(true);
-    await expect(testPage.getByLabel("Refresh session cost").first()).toBeDisabled();
+    await expect(testPage.locator("#session-cost-refresh").first()).toBeDisabled();
     await expect(action).toContainText("$0.50", { timeout: 15_000 });
 
     await testPage.goto("/settings/plugins");
@@ -690,5 +845,6 @@ export async function runSessionCostHostSmoke({
       if (quickChat?.task_id) await apiClient.deleteTask(quickChat.task_id).catch(() => undefined);
       if (secondQuickChat?.task_id) await apiClient.deleteTask(secondQuickChat.task_id).catch(() => undefined);
       if (fixture) fixture.cleanup();
+      if (codexFixture) codexFixture.cleanup();
   }
 }

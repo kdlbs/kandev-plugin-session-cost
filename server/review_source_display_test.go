@@ -92,17 +92,17 @@ func TestReviewSupportedHomogeneousManualSourceStillWorks(t *testing.T) {
 		return nil, canonicalReadyPage("empty-homogeneous-scope", ""), nil
 	}
 	var runs atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) {
+	p.run = collectorSourceRunner(t, func(request sourceReaderRequest, _ int) combinedSourceReport {
 		runs.Add(1)
-		return []byte(`{"entries":[{"sessionId":"00000000-0000-7000-8000-000000000001","model":"m","input":7,"cost":1}]}`), nil
-	}
-	_, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
-	require.NoError(t, err)
-	waitForReport(t, p)
-	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", false)
+		return readyCollectorSourceReport(request, "fixture", []sessionModelEntry{{
+			SessionID: "00000000-0000-7000-8000-000000000001", Model: "m", Input: 7, Cost: 1,
+		}}, []sessionModelEntry{})
+	})
+	response, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)
 	require.True(t, response.Found)
 	require.False(t, response.Saved)
+	require.Equal(t, reportStateReady, response.ReportState)
 	require.Equal(t, int64(7), response.Input)
 	require.InDelta(t, 1, response.Cost, 1e-12)
 	require.Equal(t, int32(1), runs.Load())

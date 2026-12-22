@@ -26,8 +26,17 @@ func TestUsageHistoryPrivacyTransferPreparingCannotReplayPriorOwner(t *testing.T
 	require.True(t, found)
 	require.Equal(t, int64(101), before.Input)
 	transferred = true
-	var runs atomic.Int32
-	p.run = func(context.Context, string, ...string) ([]byte, error) { runs.Add(1); return nil, nil }
+	var tokscaleRuns, readerRuns atomic.Int32
+	p.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		for _, arg := range args {
+			if arg == "models" {
+				tokscaleRuns.Add(1)
+				return nil, nil
+			}
+		}
+		readerRuns.Add(1)
+		return nil, nil
+	}
 	after, err := p.responsiveSessionUsage(context.Background(), "ws", "task-1", "session-1", true)
 	require.NoError(t, err)
 	require.True(t, after.CanonicalPending)
@@ -37,7 +46,9 @@ func TestUsageHistoryPrivacyTransferPreparingCannotReplayPriorOwner(t *testing.T
 	require.Zero(t, after.Input)
 	require.Empty(t, after.Models)
 	require.Empty(t, after.ProjectionGeneration)
-	require.Zero(t, runs.Load())
+	require.False(t, after.LiveEstimate, "transferred ownership cannot reuse prior usage as an estimate")
+	require.Zero(t, tokscaleRuns.Load())
+	require.Equal(t, int32(1), readerRuns.Load())
 }
 
 func TestUsageHistoryPrivacyAccountingAmountsNeverEnterHostState(t *testing.T) {
