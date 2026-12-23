@@ -445,8 +445,8 @@ function costCard(h, d, t, status, refreshing) {
   );
 
   var models = d.models || [];
+  if (models.length || refreshing) rows.push(divider(h, refreshing));
   if (models.length) {
-    rows.push(divider(h, refreshing));
     rows.push(
       h(
         "div",
@@ -651,8 +651,10 @@ function tooltipBody(h, ui, state, t, locale) {
   }
   if (state.error && !d) return stateShell(h, header, status);
   if (!d) return stateShell(h, header, translate(t, "openToLoadCost"));
+  if (hasCost && !d.live_estimate && (state.loading || (state.pending && (d.stale || d.projection_pending)))) {
+    return costCard(h, d, t, null, true);
+  }
   if (status && hasCost) return costCard(h, d, t, status);
-  if (hasCost && (state.loading || state.pending)) return costCard(h, d, t, null, true);
   if (status && !d.found) return stateShell(h, header, status);
   if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
   if (d.tokscale && d.tokscale.installed === false) {

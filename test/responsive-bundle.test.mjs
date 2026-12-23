@@ -747,7 +747,13 @@ test("pending reports poll without refresh, then explicit Refresh runs once and 
   view.refresh().props.onClick();
   assert.match(view.requests[2].url, /refresh=1/);
   assert.equal(view.requests.length, 3);
-  const pendingRefresh = { ...previous, report_state: "pending", stale: true };
+  const pendingRefresh = {
+    ...previous,
+    report_state: "pending",
+    canonical_pending: true,
+    projection_pending: true,
+    stale: true,
+  };
   view.requests[2].resolve(pendingRefresh);
   await flushPromises();
   assert.match(view.text(), /Updating cost\. Showing the previous result/);
@@ -796,6 +802,44 @@ test("server refresh failure keeps the last cost and offers a retry", async () =
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, false);
   assert.doesNotMatch(view.text(), /timeout/);
+
+  view.refresh().props.onClick();
+  assert.equal(view.refresh().props.disabled, true);
+  const retrySweeps = [];
+  findElement(view.tree(), (node) => {
+    if (node.props?.className === "session-cost-sweep") retrySweeps.push(node);
+    return false;
+  });
+  assert.equal(retrySweeps.length, 2, "retry should animate despite the previous failed report");
+  view.unmount();
+});
+
+test("refresh animates both dividers when there are no model rows", async () => {
+  const view = createActionHarness();
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost: 0.58, cost_per_turn: 0.29, turns: 2 }));
+  await flushPromises();
+
+  view.refresh().props.onClick();
+  view.requests[1].resolve(costResponse({
+    report_state: "pending",
+    canonical_pending: true,
+    projection_pending: true,
+    stale: true,
+    cost: 0.58,
+    cost_per_turn: 0.29,
+    turns: 2,
+  }));
+  await flushPromises();
+
+  const sweeps = [];
+  findElement(view.tree(), (node) => {
+    if (node.props?.className === "session-cost-sweep") sweeps.push(node);
+    return false;
+  });
+  assert.equal(sweeps.length, 2);
+  assert.match(view.text(), /\$0\.58/);
+  view.unmount();
 });
 
 test("legacy ready payloads without progress fields still render", async () => {
