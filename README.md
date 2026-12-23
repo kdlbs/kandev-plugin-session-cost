@@ -364,7 +364,7 @@ Plugins → Install plugin**. You can also install the local package through the
 plugin API:
 
 ```sh
-curl -F package=@kandev-session-cost-0.11.1.tar.gz http://localhost:8080/api/plugins/install
+curl -F package=@kandev-session-cost-0.12.0.tar.gz http://localhost:8080/api/plugins/install
 ```
 
 ## Develop and verify
@@ -458,7 +458,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.11.1.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.12.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0)
@@ -468,7 +468,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.11.1.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.12.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=23 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=mobile-chrome --workers=1 --retries=0)

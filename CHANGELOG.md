@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0] - 2026-12-23
+
+### Changed
+
+- Animate both session cost dividers during refresh (#27) (1526db6)
+
+
 ## [0.11.1] - 2026-12-22
 
 ### Changed
