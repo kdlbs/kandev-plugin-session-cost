@@ -735,7 +735,8 @@ export async function runSessionCostHostSmoke({
     await testPage.locator("#session-cost-refresh").first().click();
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(beforeBlockedRefresh);
     expect(requests[beforeBlockedRefresh].refresh).toBe(true);
-    await expect(tooltip.getByText("Updating cost. Showing the previous result.", { exact: true }).first()).toBeVisible();
+    await expect(tooltip.locator(".session-cost-sweep").first()).toBeVisible();
+    await expect(tooltip.getByText("Updating cost. Showing the previous result.", { exact: true }).first()).toHaveClass("sr-only");
     await expect(action).toContainText(/123.*456.*789/);
     await expect(testPage.locator("#session-cost-refresh").first()).toBeDisabled();
     await expect.poll(() => fs.existsSync(fixture.marker("refresh-started")), { timeout: 10_000 }).toBe(true);

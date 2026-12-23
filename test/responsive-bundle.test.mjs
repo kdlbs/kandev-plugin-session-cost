@@ -735,7 +735,11 @@ test("pending reports poll without refresh, then explicit Refresh runs once and 
   view.advanceTimers(1);
   assert.equal(view.requests.length, 2);
   assert.doesNotMatch(view.requests[1].url, /refresh=1/);
-  view.requests[1].resolve(costResponse({ cost: 0.58, cost_per_turn: 0.29, turns: 2 }));
+  const previous = costResponse({
+    cost: 0.58, cost_per_turn: 0.29, turns: 2,
+    models: [{ model: "gpt-5.6-sol", cost: 0.58, input: 10, output: 5, cache_read: 0 }],
+  });
+  view.requests[1].resolve(previous);
   await flushPromises();
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, false);
@@ -743,10 +747,25 @@ test("pending reports poll without refresh, then explicit Refresh runs once and 
   view.refresh().props.onClick();
   assert.match(view.requests[2].url, /refresh=1/);
   assert.equal(view.requests.length, 3);
-  const pendingRefresh = costResponse({ report_state: "pending", stale: true, cost: 0.58, cost_per_turn: 0.29, turns: 2 });
+  const pendingRefresh = {
+    ...previous,
+    report_state: "pending",
+    canonical_pending: true,
+    projection_pending: true,
+    stale: true,
+  };
   view.requests[2].resolve(pendingRefresh);
   await flushPromises();
   assert.match(view.text(), /Updating cost\. Showing the previous result/);
+  const status = findElement(view.tree(), (node) => node.props?.role === "status" && renderedText(node).includes("Updating cost"));
+  assert.equal(status.props.className, "sr-only");
+  const isSweep = (node) => node.props?.className === "session-cost-sweep";
+  let sweeps = 0;
+  findElement(view.tree(), (node) => {
+    if (isSweep(node)) sweeps++;
+    return false;
+  });
+  assert.equal(sweeps, 2);
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, true);
 
@@ -756,6 +775,7 @@ test("pending reports poll without refresh, then explicit Refresh runs once and 
   view.requests[3].resolve(costResponse({ cost: 0.75, cost_per_turn: 0.25, turns: 3 }));
   await flushPromises();
   assert.match(view.text(), /\$0\.75/);
+  assert.equal(findElement(view.tree(), isSweep), null);
   assert.doesNotMatch(view.text(), /previous result/);
 });
 
@@ -782,6 +802,44 @@ test("server refresh failure keeps the last cost and offers a retry", async () =
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, false);
   assert.doesNotMatch(view.text(), /timeout/);
+
+  view.refresh().props.onClick();
+  assert.equal(view.refresh().props.disabled, true);
+  const retrySweeps = [];
+  findElement(view.tree(), (node) => {
+    if (node.props?.className === "session-cost-sweep") retrySweeps.push(node);
+    return false;
+  });
+  assert.equal(retrySweeps.length, 2, "retry should animate despite the previous failed report");
+  view.unmount();
+});
+
+test("refresh animates both dividers when there are no model rows", async () => {
+  const view = createActionHarness();
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost: 0.58, cost_per_turn: 0.29, turns: 2 }));
+  await flushPromises();
+
+  view.refresh().props.onClick();
+  view.requests[1].resolve(costResponse({
+    report_state: "pending",
+    canonical_pending: true,
+    projection_pending: true,
+    stale: true,
+    cost: 0.58,
+    cost_per_turn: 0.29,
+    turns: 2,
+  }));
+  await flushPromises();
+
+  const sweeps = [];
+  findElement(view.tree(), (node) => {
+    if (node.props?.className === "session-cost-sweep") sweeps.push(node);
+    return false;
+  });
+  assert.equal(sweeps.length, 2);
+  assert.match(view.text(), /\$0\.58/);
+  view.unmount();
 });
 
 test("legacy ready payloads without progress fields still render", async () => {

@@ -1300,7 +1300,14 @@ test("canonical projection lag shows the last saved selection and polls for comp
   view.requests[0].resolve(costResponse({ saved: true, projection_status: "preparing", projection_generation: "opaque-complete", pending_projection_generation: "opaque-next", projection_pending: true }));
   await flushPromises();
   assert.match(view.text(), /\$1.00/);
-  assert.match(view.text(), /Saved usage is updating. Showing the last completed selection./);
+  const status = findElement(view.tree(), (node) => node.props?.role === "status");
+  assert.equal(status.props.className, "sr-only");
+  const sweeps = [];
+  findElement(view.tree(), (node) => {
+    if (node.props?.className === "session-cost-sweep") sweeps.push(node);
+    return false;
+  });
+  assert.equal(sweeps.length, 2);
   assert.equal(view.refresh().props.disabled, true);
   view.advanceTime(2000);
   await flushPromises();

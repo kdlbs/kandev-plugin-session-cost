@@ -301,8 +301,25 @@ function statRow(h, label, value, valueColor) {
   );
 }
 
-function divider(h) {
-  return h("div", { style: { height: "1px", background: "currentColor", opacity: 0.12, margin: "2px 0" } });
+var refreshStyles = `
+  .session-cost-sweep {
+    background: linear-gradient(90deg, transparent 30%, ${COLOR.accent} 50%, transparent 70%) center / 200% 100% no-repeat;
+    opacity: 0.8;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .session-cost-sweep { animation: session-cost-sweep 2.4s linear 300ms infinite backwards; }
+    @keyframes session-cost-sweep {
+      from { background-position: 150% center; }
+      to { background-position: -50% center; }
+    }
+  }
+`;
+
+function divider(h, refreshing) {
+  return h("div", { "aria-hidden": true, style: { height: "1px", position: "relative", margin: "2px 0" } },
+    h("div", { style: { height: "100%", background: "currentColor", opacity: 0.12 } }),
+    refreshing ? h("div", { className: "session-cost-sweep", style: { position: "absolute", inset: 0 } }) : null,
+  );
 }
 
 // stateShell wraps a compact status message (loading / empty / error) under the
@@ -351,7 +368,7 @@ function costBasisKey(d) {
   return null;
 }
 
-function costCard(h, d, t, status) {
+function costCard(h, d, t, status, refreshing) {
   var costKnown = d.cost_known !== false;
   var color = costKnown || partialPrice(d) ? tierColor(displayPrice(d), d.warn_threshold, d.high_threshold) : undefined;
   var basisKey = costBasisKey(d);
@@ -363,7 +380,10 @@ function costCard(h, d, t, status) {
       costText(d,d.cost,undefined,t)))];
   if (partialPrice(d)) rows.push(h("span", {style: {fontSize:"11px", opacity:0.8}}, translate(t,"unpriced",{values:{number:d.unpriced_count}})));
   if (d.live_estimate || d.canonical_pending && d.saved) rows.push(h("span", {style:{fontSize:"11px"}}, basis));
-  if (status) {
+  if (refreshing) {
+    rows.push(h("style", null, refreshStyles));
+    rows.push(h("div", { role: "status", className: "sr-only" }, translate(t, "updatingCost")));
+  } else if (status) {
     rows.push(
       h(
         "div",
@@ -410,7 +430,7 @@ function costCard(h, d, t, status) {
     );
   }
 
-  rows.push(divider(h));
+  rows.push(divider(h, refreshing));
   rows.push(
     h(
       "div",
@@ -425,8 +445,8 @@ function costCard(h, d, t, status) {
   );
 
   var models = d.models || [];
+  if (models.length || refreshing) rows.push(divider(h, refreshing));
   if (models.length) {
-    rows.push(divider(h));
     rows.push(
       h(
         "div",
@@ -575,10 +595,6 @@ function tooltipBody(h, ui, state, t, locale) {
         : state.error === "report_timeout"
           ? translate(t, "reportTimeout")
           : translate(t, "requestFailed");
-  } else if (state.pending || (state.loading && hasCost)) {
-    status = d && d.live_estimate && d.canonical_pending
-      ? translate(t, "canonicalPreparing")
-      : translate(t, "updatingCost");
   } else if (d && d.report_state === "failed") {
     var reportErrorKey =
       d.report_error === "access_denied"
@@ -635,6 +651,9 @@ function tooltipBody(h, ui, state, t, locale) {
   }
   if (state.error && !d) return stateShell(h, header, status);
   if (!d) return stateShell(h, header, translate(t, "openToLoadCost"));
+  if (hasCost && !d.live_estimate && (state.loading || (state.pending && (d.stale || d.projection_pending)))) {
+    return costCard(h, d, t, null, true);
+  }
   if (status && hasCost) return costCard(h, d, t, status);
   if (status && !d.found) return stateShell(h, header, status);
   if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
