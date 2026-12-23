@@ -51,7 +51,9 @@ the flat form in an earlier Kandev version.
   offers Resume.
 - Saved canonical usage loads before an explicit refresh. Unknown cost remains
   unavailable rather than appearing as zero.
-- Refresh is available while details are pinned. Reports run in the background
+- Refresh is available while details are pinned. While the previous estimate
+  remains visible, both dividers sweep in sync (a static highlight with reduced
+  motion) and screen readers announce the refresh. Reports run in the background
   and share one subprocess with collection and import. Details poll every two
   seconds, retain previous values on failure, and stop polling after 130 seconds.
   Closing details cancels the browser request; reopening reads saved usage again.
