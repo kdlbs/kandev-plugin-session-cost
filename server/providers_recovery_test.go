@@ -14,6 +14,8 @@ func TestProviderEstimate(t *testing.T) {
 func TestProviderEstimateUsesOnlyTheBoundReader(t *testing.T) {
 	for _, tc := range []struct{ agent, provider string }{
 		{"codex-acp", "codex"}, {"claude-acp", "claude"}, {"opencode-acp", "opencode"}, {"", ""}, {"other", ""},
+		{"copilot-acp", "copilot"}, {"Copilot", "copilot"}, {"kilocode-acp", "kilo"},
+		{"devin-acp", "devin-cli"}, {"mistral-vibe-acp", "vibe"}, {"auggie", "augment"}, {"pi-acp", "pi"},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newUsageEstimateFixture(t, nil, nil)

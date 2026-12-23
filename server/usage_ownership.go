@@ -32,6 +32,7 @@ type usageOwnershipTargetSnapshot struct {
 }
 
 type sourceOwnershipReconstruction struct {
+	Clients        map[string]string
 	Batch          *importBatch
 	Requested      bool
 	ProvenBindings map[string]sourceOwnershipLegacyProof
@@ -91,20 +92,6 @@ func (p *plugin) collectOwnershipUsage(
 		err = p.completePendingOwnershipSeal(ctx, workspaceID, stream)
 	}
 	return stream, err
-}
-
-func (p *plugin) collectOwnershipUsagePending(
-	ctx context.Context,
-	workspaceID string,
-	requested *pluginsdk.UsageCollectionTargetV1,
-	admittedBindings map[string]struct{},
-	coverage usageCoverage,
-	coverageOverrides map[string][]pluginsdk.UsageOwnershipDayRangeV1,
-	forceReplace bool,
-	priority reportPriority,
-	timeout time.Duration,
-) (sourceOwnershipStreamResult, error) {
-	return p.collectOwnershipUsageOnSnapshotPending(ctx, workspaceID, nil, requested, admittedBindings, coverage, coverageOverrides, forceReplace, priority, timeout)
 }
 
 func (p *plugin) collectOwnershipUsageOnSnapshot(
@@ -217,47 +204,86 @@ func (p *plugin) collectOwnershipUsageOnSnapshotWithReader(
 	return stream, nil
 }
 
-func (p *plugin) enqueueOwnershipRefresh(workspaceID string, requested *pluginsdk.UsageCollectionTargetV1) error {
+func (p *plugin) enqueueOwnershipRefresh(workspaceID string, requested *pluginsdk.UsageCollectionTargetV1, client string) error {
 	if workspaceID == "" || requested == nil || requested.SubjectBinding == "" {
 		return errors.New("usage ownership workspace and target are required")
 	}
-	scope := ownershipRefreshScope(workspaceID, requested.SubjectBinding)
+	scope := ownershipRefreshScope(workspaceID, *requested, client)
 	return p.ownershipCoordinator().enqueueDetached(reportPriorityInteractive, reportTimeout, scope, func(ctx context.Context) (any, error) {
 		result, err := p.collectOwnershipUsageOnSnapshotNow(
 			ctx, workspaceID, nil, requested, admittedOwnershipBindings(requested), usageCoverage{}, nil, false,
-			reportPriorityInteractive, reportTimeout, embeddedSourceReader, p.sourceReaderRunner(reportPriorityInteractive, reportTimeout), nil,
+			reportPriorityInteractive, reportTimeout, embeddedSourceReader, p.sourceReaderRunner(reportPriorityInteractive, reportTimeout),
+			&sourceOwnershipReconstruction{Clients: map[string]string{sourceOwnershipTargetKey(*requested): client}},
 		)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, errUsageCollectionDisabled) {
-				p.toolbar.RecordExternalFailure(err)
-			}
-			return nil, err
+		if err == nil {
+			err = p.completePendingOwnershipSeal(ctx, workspaceID, result)
 		}
-		if err := p.completePendingOwnershipSeal(ctx, workspaceID, result); err != nil {
-			return nil, err
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, errUsageCollectionDisabled) {
+			p.recordRefresh(scope, result.Targets[sourceOwnershipTargetKey(*requested)].Status, err)
 		}
-		p.toolbar.ClearExternalFailure()
-		return result, nil
+		return result, err
 	})
 }
 
-func ownershipRefreshScope(workspaceID, binding string) string {
-	return "interactive:" + stableUsageID("ownership-refresh-v1", workspaceID, binding)
+func ownershipRefreshScope(workspaceID string, target pluginsdk.UsageCollectionTargetV1, client string) string {
+	return "interactive:" + stableUsageID("ownership-refresh-v2", workspaceID, sourceOwnershipTargetKey(target), client)
 }
 
-func (p *plugin) ownershipRefreshActive(workspaceID, binding string) bool {
-	if workspaceID == "" || binding == "" {
-		return false
+// Canonical amounts stay in the Host. Only cache completion times and error
+// codes so an unchanged publication cannot restart collection on every poll.
+type refreshObservation struct {
+	at   time.Time
+	code string
+}
+
+func (p *plugin) recordRefresh(scope string, status sourceTargetStatus, err error) {
+	entry := refreshObservation{at: p.now()}
+	if err != nil {
+		entry.code = classifyReportError(context.Background(), err)
+		if errors.Is(err, errUsageSourceUnavailable) {
+			switch status {
+			case sourceTargetMissing:
+				entry.code = "source_missing"
+			case sourceTargetUnsupported:
+				entry.code = "source_unsupported"
+			}
+		}
 	}
 	p.ownershipMu.Lock()
-	coordinator := p.ownershipReports
-	p.ownershipMu.Unlock()
-	return coordinator != nil && coordinator.hasScope(ownershipRefreshScope(workspaceID, binding))
+	defer p.ownershipMu.Unlock()
+	if p.ownershipClosed {
+		return
+	}
+	if p.refreshIndex == nil {
+		p.refreshIndex = make(map[string]refreshObservation)
+	}
+	p.refreshIndex[scope] = entry
+	if len(p.refreshIndex) > usageEstimateCacheLimit {
+		oldest := ""
+		for k, v := range p.refreshIndex {
+			if k != scope && (oldest == "" || v.at.Before(p.refreshIndex[oldest].at)) {
+				oldest = k
+			}
+		}
+		delete(p.refreshIndex, oldest)
+	}
+}
+
+func (p *plugin) recentRefresh(scope string) (refreshObservation, bool) {
+	p.ownershipMu.Lock()
+	defer p.ownershipMu.Unlock()
+	entry, ok := p.refreshIndex[scope]
+	ttl := usageEstimateSuccessTTL
+	if entry.code != "" {
+		ttl = defaultFailureCooldown
+	}
+	return entry, ok && p.now().Before(entry.at.Add(ttl))
 }
 
 func (p *plugin) ownershipRefreshPendingResponse(saved *sessionCostResponse, hasSaved bool, sessionID string, warn, high float64) *sessionCostResponse {
 	if hasSaved && saved != nil {
 		pending := *saved
+		pending.Stale = true
 		pending.ReportState = reportStatePending
 		pending.ReportError = ""
 		pending.CanonicalPending = true
@@ -370,7 +396,7 @@ func (p *plugin) collectOwnershipUsageOnSnapshotNow(
 			if !eligibleUsageSource(current) {
 				return sourceOwnershipStreamResult{}, errUsageSourceUnavailable
 			}
-			if requested.ExternalSessionID != nil && current.ExternalSessionID != nil && *requested.ExternalSessionID != *current.ExternalSessionID {
+			if sourceOwnershipTargetKey(current) != sourceOwnershipTargetKey(*requested) {
 				return sourceOwnershipStreamResult{}, errUsageScopeChanged
 			}
 			found = true
@@ -400,6 +426,14 @@ func (p *plugin) collectOwnershipUsageOnSnapshotNow(
 	targets, err := sourceOwnershipTargetsFromSnapshot(snapshot.Targets, coverageByBinding, admittedBindings, coverage, forceReplace)
 	if err != nil {
 		return sourceOwnershipStreamResult{}, err
+	}
+	for i := range targets {
+		if client := reconstruction.Clients[targets[i].SessionID]; client != "" {
+			if targets[i].Client != "" && targets[i].Client != client {
+				return sourceOwnershipStreamResult{}, errUsageScopeChanged
+			}
+			targets[i].Client = client
+		}
 	}
 	if hasPending {
 		matches := pendingOwnershipMatchesTargets(pending, targets)
@@ -612,7 +646,12 @@ func sourceOwnershipTargetsFromSnapshot(
 				return nil, err
 			}
 		}
+		client := registryClient(target)
+		if !admitted && client != "" && client != "codex" {
+			transcriptID = ""
+		}
 		result = append(result, sourceOwnershipTarget{
+			Client:    client,
 			SessionID: key, TranscriptID: transcriptID, SubjectBinding: target.SubjectBinding,
 			OwnershipSourceHandle: append([]byte(nil), target.OwnershipSourceHandle...), PriorOwnershipSource: priorSource,
 			Admitted: admitted, DailyCoverage: dailyCoverage, ForceReplace: forceReplace && admitted && eligibleUsageSource(target),

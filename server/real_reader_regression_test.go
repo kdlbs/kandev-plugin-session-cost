@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kdlbs/kandev/pluginsdk"
 	"github.com/stretchr/testify/require"
@@ -32,6 +34,129 @@ func packagedReaderForToolbarTest(t *testing.T) []byte {
 	}
 	t.Skip("packaged source reader binary is not available")
 	return nil
+}
+
+func TestCopilotLiveAndOwnershipImport(t *testing.T) {
+	reader := packagedReaderForToolbarTest(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("COPILOT_HOME", filepath.Join(home, ".copilot"))
+	t.Setenv("TOKSCALE_CONFIG_DIR", filepath.Join(home, "config"))
+	t.Setenv("TZ", "UTC")
+	for _, id := range []string{estimateTranscript, "00000000-0000-4000-8000-000000000099"} {
+		dir := filepath.Join(home, ".copilot", "session-state", id)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		data := `{"type":"session.start","data":{"sessionId":"` + id + `"},"timestamp":"2026-11-02T10:00:00Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":100,"outputTokens":20,"cost":12,"copilotUsage":{"totalNanoAiu":2000000000}}},"id":"request","timestamp":"2026-11-02T10:01:00Z"}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(data), 0o600))
+	}
+	target := testTarget()
+	target.ExternalSessionID = optionalString(estimateTranscript)
+	report, err := runCombinedSourceReaderWithOptions(t.Context(), "", runCommand, []pluginsdk.UsageCollectionTargetV1{target}, reader, false, 1, 100, "copilot")
+	require.NoError(t, err)
+	require.Len(t, report.Lifetime, 1)
+	require.Equal(t, 0.02, report.Lifetime[0].Cost)
+	key := bytesOf(9)
+	handle, err := pluginsdk.ComputeUsageOwnershipSourceHandleV1(key, estimateTranscript)
+	require.NoError(t, err)
+	var claims []sourceOwnershipClaim
+	stream, err := streamCombinedSourceOwnershipClaims(t.Context(), "", runCommand, []sourceOwnershipTarget{
+		{SessionID: "session", TranscriptID: estimateTranscript, Client: "copilot", SubjectBinding: "binding", OwnershipSourceHandle: handle, Admitted: true},
+		{SessionID: "missing", TranscriptID: "00000000-0000-4000-8000-000000000088", Client: "codex", SubjectBinding: "other", Admitted: true},
+	}, reader, key, 100, func(_ context.Context, chunk sourceOwnershipClaimChunk) error {
+		claims = append(claims, chunk.Claims...)
+		return nil
+	}, func(context.Context, []sourceOwnershipManifestEntry) error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, sourceTargetReady, stream.Targets["session"].Status)
+	require.Equal(t, sourceTargetMissing, stream.Targets["missing"].Status)
+	require.Len(t, claims, 1)
+	require.Equal(t, "copilot", claims[0].Client)
+	require.Equal(t, "2026-11-02", *claims[0].Date)
+	require.Equal(t, int64(100), claims[0].Tokens.Input)
+	require.Equal(t, 0.02, *claims[0].CostContribution)
+
+	t.Run("import from registry-aware host", func(t *testing.T) {
+		item := engineTarget(1, "2026-11-02", "2026-11-02")
+		if _, ok := any(item).(interface{ RegistryID() string }); !ok {
+			t.Skip("requires registry-aware SDK")
+		}
+		require.NoError(t, json.Unmarshal([]byte(`{"AgentRegistryID":"copilot-acp"}`), &item))
+		item.ExternalSessionID = optionalString(estimateTranscript)
+		fixture := &importEngineFixture{pageSize: 1, targets: []pluginsdk.UsageCollectionTargetV1{item}}
+		p := importEnginePlugin(t, fixture)
+		embeddedSourceReader = reader
+		p.ownershipSourceRun = runCommand
+		host := p.Host().(*retainedFixtureHost)
+		itemHandle, err := pluginsdk.ComputeUsageOwnershipSourceHandleV1(host.ownershipAPI.(*protocolOwnershipFixture).key, estimateTranscript)
+		require.NoError(t, err)
+		fixture.targets[0].OwnershipSourceHandle = itemHandle
+		require.NoError(t, p.saveHistoricalImportState(t.Context(), "ws", historicalImportState{
+			SchemaVersion: importSchemaVersion, Status: importStatusRunning, RunID: "copilot",
+		}))
+		p.runHistoricalImport(t.Context(), "ws")
+		state := importStateOf(t, p, "ws")
+		require.Equal(t, importStatusCompleted, state.Status, state.LastError)
+		require.Equal(t, 1, state.SessionsImported)
+		require.Len(t, fixture.observations(), 1)
+		require.NotNil(t, fixture.observations()[0].Coverage)
+	})
+}
+
+func TestIndexedToolbarCollectsPiWithoutLiveAdapter(t *testing.T) {
+	reader := packagedReaderForToolbarTest(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TOKSCALE_CONFIG_DIR", filepath.Join(home, "config"))
+	t.Setenv("TZ", "UTC")
+	dir := filepath.Join(home, ".pi", "agent", "sessions", "--test--")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	target := testTarget()
+	p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, q pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		return fixtureCurrentTargetPage(q, pluginsdk.UsageCollectionTargetPageV1{
+			SnapshotID: "pi-index", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target},
+		}), nil
+	}})
+	embeddedSourceReader = reader
+	api := host.ownershipAPI.(*protocolOwnershipFixture)
+	p.UnimplementedPlugin.SetHost(sourceContextTestHost{host})
+	handle, err := pluginsdk.ComputeUsageOwnershipSourceHandleV1(api.key, *target.ExternalSessionID)
+	require.NoError(t, err)
+	target.OwnershipSourceHandle = handle
+	host.sessions[0].AgentDisplayName = "Pi"
+	host.sessions[0].State = "RUNNING"
+	data := `{"type":"session","id":"` + *target.ExternalSessionID + `"}
+{"type":"message","id":"reply","timestamp":"2026-12-01T12:00:00Z","message":{"role":"assistant","provider":"openai","model":"gpt-5","usage":{"input":42,"output":5}}}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "session.jsonl"), []byte(data), 0o600))
+	var runs atomic.Int32
+	p.ownershipSourceRun = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+		runs.Add(1)
+		return runCommand(ctx, cmd, args...)
+	}
+	read := func() *sessionCostResponse {
+		result, err := p.responsiveSessionUsage(t.Context(), "ws-1", "task-1", "session-1", false)
+		require.NoError(t, err)
+		return result
+	}
+	require.Equal(t, reportStatePending, read().ReportState)
+	require.Eventually(t, func() bool {
+		return !p.ownershipCoordinator().hasScope(ownershipRefreshScope("ws-1", target, "pi"))
+	}, 20*time.Second, 10*time.Millisecond)
+	indexed := read()
+	require.Equal(t, reportStateReady, indexed.ReportState, indexed.ReportError)
+	require.True(t, indexed.Saved)
+	require.Equal(t, int64(42), indexed.Input)
+	require.Equal(t, int32(2), runs.Load(), "one inventory and one authorized claim replay")
+	data += `{"type":"message","id":"next","timestamp":"2026-12-01T12:01:00Z","message":{"role":"assistant","provider":"openai","model":"gpt-5","usage":{"input":35,"output":3}}}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "session.jsonl"), []byte(data), 0o600))
+	require.NoError(t, p.collectOnce(t.Context()))
+	require.Equal(t, int64(77), read().Input, "scheduled collection updates the same canonical session")
+	require.Equal(t, int32(4), runs.Load())
 }
 
 func TestToolbarRealReaderMissingAndUnsupportedNeverRunBroadCommand(t *testing.T) {
