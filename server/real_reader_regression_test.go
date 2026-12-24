@@ -115,9 +115,10 @@ func TestIndexedToolbarCollectsPiWithoutLiveAdapter(t *testing.T) {
 	dir := filepath.Join(home, ".pi", "agent", "sessions", "--test--")
 	require.NoError(t, os.MkdirAll(dir, 0o700))
 	target := testTarget()
+	targets := []pluginsdk.UsageCollectionTargetV1{target}
 	p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, q pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
 		return fixtureCurrentTargetPage(q, pluginsdk.UsageCollectionTargetPageV1{
-			SnapshotID: "pi-index", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target},
+			SnapshotID: "pi-index", SnapshotUpperBound: int64(len(targets)), Targets: targets,
 		}), nil
 	}})
 	embeddedSourceReader = reader
@@ -126,6 +127,7 @@ func TestIndexedToolbarCollectsPiWithoutLiveAdapter(t *testing.T) {
 	handle, err := pluginsdk.ComputeUsageOwnershipSourceHandleV1(api.key, *target.ExternalSessionID)
 	require.NoError(t, err)
 	target.OwnershipSourceHandle = handle
+	targets[0] = target
 	host.sessions[0].AgentDisplayName = "Pi"
 	host.sessions[0].State = "RUNNING"
 	data := `{"type":"session","id":"` + *target.ExternalSessionID + `"}
@@ -137,16 +139,16 @@ func TestIndexedToolbarCollectsPiWithoutLiveAdapter(t *testing.T) {
 		runs.Add(1)
 		return runCommand(ctx, cmd, args...)
 	}
-	read := func() *sessionCostResponse {
-		result, err := p.responsiveSessionUsage(t.Context(), "ws-1", "task-1", "session-1", false)
+	read := func(id string) *sessionCostResponse {
+		result, err := p.responsiveSessionUsage(t.Context(), "ws-1", "task-1", id, false)
 		require.NoError(t, err)
 		return result
 	}
-	require.Equal(t, reportStatePending, read().ReportState)
+	require.Equal(t, reportStatePending, read("session-1").ReportState)
 	require.Eventually(t, func() bool {
 		return !p.ownershipCoordinator().hasScope(ownershipRefreshScope("ws-1", target, "pi"))
 	}, 20*time.Second, 10*time.Millisecond)
-	indexed := read()
+	indexed := read("session-1")
 	require.Equal(t, reportStateReady, indexed.ReportState, indexed.ReportError)
 	require.True(t, indexed.Saved)
 	require.Equal(t, int64(42), indexed.Input)
@@ -155,8 +157,49 @@ func TestIndexedToolbarCollectsPiWithoutLiveAdapter(t *testing.T) {
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "session.jsonl"), []byte(data), 0o600))
 	require.NoError(t, p.collectOnce(t.Context()))
-	require.Equal(t, int64(77), read().Input, "scheduled collection updates the same canonical session")
+	require.Equal(t, int64(77), read("session-1").Input, "scheduled collection updates the same canonical session")
 	require.Equal(t, int32(4), runs.Load())
+
+	t.Run("index another session without replacing the prior one", func(t *testing.T) {
+		if _, ok := any(target).(interface{ RegistryID() string }); !ok {
+			t.Skip("requires registry-aware SDK")
+		}
+		require.NoError(t, json.Unmarshal([]byte(`{"AgentRegistryID":"pi-acp"}`), &targets[0]))
+		second := targets[0]
+		second.SessionID = optionalString("session-2")
+		second.SubjectBinding = "second-binding"
+		second.ExternalSessionID = optionalString("00000000-0000-7000-8000-000000000002")
+		second.OwnershipSourceHandle, err = pluginsdk.ComputeUsageOwnershipSourceHandleV1(api.key, *second.ExternalSessionID)
+		require.NoError(t, err)
+		targets = append(targets, second)
+		s := host.sessions[0]
+		s.ID, s.ACPSessionID = *second.SessionID, *second.ExternalSessionID
+		host.sessions = append(host.sessions, s)
+		secondData := `{"type":"session","id":"` + *second.ExternalSessionID + `"}
+{"type":"message","id":"other-reply","timestamp":"2026-12-01T12:02:00Z","message":{"role":"assistant","provider":"openai","model":"gpt-5","usage":{"input":23,"output":2}}}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "second.jsonl"), []byte(secondData), 0o600))
+
+		require.Equal(t, reportStatePending, read("session-2").ReportState)
+		require.Eventually(t, func() bool {
+			return !p.ownershipCoordinator().hasScope(ownershipRefreshScope("ws-1", second, "pi"))
+		}, 20*time.Second, 10*time.Millisecond)
+		indexed := read("session-2")
+		require.Equal(t, reportStateReady, indexed.ReportState, indexed.ReportError)
+		require.True(t, indexed.Saved)
+		require.Equal(t, int64(23), indexed.Input)
+		require.Equal(t, int64(77), read("session-1").Input)
+		require.Len(t, api.chunks, 1)
+		require.Equal(t, second.SubjectBinding, api.chunks[0].SubjectBinding)
+		require.Len(t, api.pages, 1)
+		require.Len(t, api.pages[0].Sources, 2)
+		operations := make(map[string]string)
+		for _, source := range api.pages[0].Sources {
+			operations[source.SubjectBinding] = source.Operation
+		}
+		require.Equal(t, pluginsdk.UsageOwnershipSourcePreserveV1, operations[target.SubjectBinding])
+		require.Equal(t, pluginsdk.UsageOwnershipSourceReplaceV1, operations[second.SubjectBinding])
+	})
 }
 
 func TestToolbarRealReaderMissingAndUnsupportedNeverRunBroadCommand(t *testing.T) {

@@ -647,9 +647,8 @@ func sourceOwnershipTargetsFromSnapshot(
 			}
 		}
 		client := registryClient(target)
-		if !admitted && client != "" && client != "codex" {
-			transcriptID = ""
-		}
+		// Eligible prior sources still participate in ordering. Admission
+		// controls claim replacement, not visibility during inventory.
 		result = append(result, sourceOwnershipTarget{
 			Client:    client,
 			SessionID: key, TranscriptID: transcriptID, SubjectBinding: target.SubjectBinding,
