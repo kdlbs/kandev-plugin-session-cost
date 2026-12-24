@@ -1,3 +1,4 @@
+mod history;
 mod scoped;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -52,6 +53,8 @@ struct Request {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Target {
+    #[serde(default)]
+    client: String,
     key: String,
     transcript_id: String,
     #[serde(default)]
@@ -232,7 +235,7 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request_path = std::env::args_os().nth(1).ok_or("request file required")?;
     let mut input = Vec::new();
-    fs::File::open(request_path)?
+    fs::File::open(&request_path)?
         .take(MAX_REQUEST_BYTES + 1)
         .read_to_end(&mut input)?;
     if input.len() as u64 > MAX_REQUEST_BYTES {
@@ -253,7 +256,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let response = match runtime.block_on(read_sources_with_spool(request, claim_spool)) {
+    let scratch = Path::new(&request_path)
+        .parent()
+        .ok_or("missing reader directory")?;
+    let response = match runtime.block_on(history::read(request, claim_spool, scratch)) {
         Ok(response) => response,
         Err(error) => {
             if let Some(path) = claim_spool_path {
@@ -2725,6 +2731,7 @@ mod tests {
 
     fn target(key: &str, transcript_id: &str) -> Target {
         Target {
+            client: String::new(),
             key: key.to_string(),
             transcript_id: transcript_id.to_string(),
             subject_bindings: Vec::new(),

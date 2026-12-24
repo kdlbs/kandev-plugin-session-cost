@@ -41,16 +41,22 @@ the flat form in an earlier Kandev version.
 - Optional statistics collection is disabled by default. When enabled, it
   saves measurements every five minutes (minimum one minute). The settings
   card offers an explicit, resumable historical import using dated buckets.
-- Historical import has two steps. It first reads one lifetime report so
-  all-time totals appear, then reads one report per active source day for the
-  charts. Reports are paced from the previous duration, clamped to 5-60
-  seconds. A checkpoint resumes after a restart, a second workspace waits in a
-  start-order queue, and an ineligible session is counted as skipped instead of
-  stopping the run. The card shows the step, day progress, session counts, and
-  an estimate after three completed days. A failed day keeps its position and
-  offers Resume.
-- Saved canonical usage loads before an explicit refresh. Unknown cost remains
-  unavailable rather than appearing as zero.
+- Historical import freezes the authorized session list, inventories sources,
+  and publishes claims for lifetime totals and dated charts. It checkpoints
+  progress for restart and skips ineligible sources. Non-Codex history requires
+  a Host and plugin SDK that expose `UsageCollectionTargetV1.AgentRegistryID`.
+  Older SDK builds retain the legacy Codex import path.
+- With Usage History and statistics collection enabled, the toolbar uses the
+  Host's authorized canonical usage as the session index. It shows the saved
+  amount immediately and queues background collection for a missing entry or
+  an active session whose observation is stale or at least 30 seconds old.
+  Completed sessions keep their saved amount until an explicit refresh.
+  Unknown cost remains unavailable rather than appearing as zero.
+- A matching refresh already in progress is shared. The plugin remembers only
+  completion times and error codes for up to 32 refresh scopes, not another
+  copy of the saved amounts. A failed refresh keeps the previous amount and
+  backs off for 10 seconds for that session and client. Explicit refresh
+  bypasses the cooldown. Disabling collection prevents these background writes.
 - Refresh is available while details are pinned. While the previous estimate
   remains visible, both dividers sweep in sync (a static highlight with reduced
   motion) and screen readers announce the refresh. Reports run in the background
@@ -207,9 +213,13 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-For a local Codex transcript, it uses that transcript only for the composer estimate and refresh through one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
+Live estimates support local Codex, Claude Code, OpenCode and Copilot CLI sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
 The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
-Missing, non-Codex, or unsupported transcripts return specific safe availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
+Missing or unsupported transcripts return availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
+
+For collection and import, the plugin maps the launch-time registry ID to a Tokscale client, not a model provider. For example, `copilot-acp` maps to `copilot`, `kilocode-acp` to `kilo`, and `mistral-vibe-acp` to `vibe`. Codex retains its rollout reader. Other clients use a local, offline Tokscale scan filtered to the clients in the inventory batch. Only exact client and external session ID matches are staged as usage claims in the private temporary directory. A matching client name alone does not establish coverage. Cursor, Trae and standalone Antigravity ACP are not assumed to use IDE records.
+
+This background path can populate costs for clients such as Pi without a dedicated live adapter. The first amount appears after collection and Host publication. With history off there is no persistent index or client-wide scan: only bounded live adapters are available.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.
 It matches the task, session, and any saved subject binding.
 If neither the live source context nor the retained interface and point-query acknowledgement is available, the action returns compatibility guidance.
