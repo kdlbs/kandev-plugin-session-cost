@@ -22,7 +22,7 @@ const (
 	sourceReaderBatchSize           = 128
 	estimateDiscoveryEntryLimit     = 200_000
 	importSourceReaderBatchSize     = 8
-	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
+	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1+vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
 	sourceOwnershipClaimVersion     = 1
 	sourceOwnershipMetadataLimit    = 8_192
 	sourceOwnershipMaxSources       = 1_000_000
@@ -95,6 +95,9 @@ type sourceOwnershipReaderTarget struct {
 	SubjectBindings       []string `json:"subjectBindings,omitempty"`
 	OwnershipSourceHandle []int    `json:"ownershipSourceHandle,omitempty"`
 	SourceOrderRank       *uint64  `json:"sourceOrderRank,omitempty"`
+	// VibeStore marks the target as a Vibe unified-store probe: the reader
+	// resolves root/<transcriptId> instead of scanning CLI transcripts.
+	VibeStore bool `json:"vibeStore,omitempty"`
 }
 
 type sourceOwnershipReaderResponse struct {
@@ -314,6 +317,9 @@ type sourceReaderRequest struct {
 type sourceReaderTarget struct {
 	Key          string `json:"key"`
 	TranscriptID string `json:"transcriptId"`
+	// VibeStore marks the target as a Vibe unified-store probe: the reader
+	// resolves root/<transcriptId> instead of scanning CLI transcripts.
+	VibeStore bool `json:"vibeStore,omitempty"`
 }
 
 // readCombinedSourceReport uses the pinned reader embedded in production plugin
@@ -552,6 +558,121 @@ func sourceReaderFilename() string {
 	return "session-cost-source-reader"
 }
 
+// vibeLiveStatus classifies the per-session Vibe reader probe.
+type vibeLiveStatus string
+
+const (
+	// vibeLiveNotASession means no unified store exists for the transcript, so
+	// the target is not a Vibe session and the CLI path applies unchanged.
+	vibeLiveNotASession vibeLiveStatus = "not_a_vibe_session"
+	// vibeLiveReady means the reader returned normalized entries for the store.
+	vibeLiveReady vibeLiveStatus = "ready"
+	// vibeLiveUnsupported means a store exists but its format is unknown; the
+	// design fails closed as explicitly unavailable rather than guessing.
+	vibeLiveUnsupported vibeLiveStatus = "unsupported"
+	// vibeLiveReadFailed means a store exists but its records are incomplete
+	// (rotated journal, unreadable records); it fails closed as explicitly
+	// unavailable instead of falling back to a CLI that cannot read it.
+	vibeLiveReadFailed vibeLiveStatus = "read_failed"
+)
+
+// probeVibeSession asks the embedded reader about one ACP session id. The
+// store directory is root/<transcriptID> and the reader's entries key on the
+// same id, so sessionMatches attributes them unchanged. Sessions without a
+// store never spawn the reader process, so non-Vibe targets keep their
+// existing CLI behavior and cost nothing extra.
+func probeVibeSession(ctx context.Context, run runner, readerBinary []byte, transcriptID string) ([]sessionModelEntry, vibeLiveStatus, error) {
+	if _, err := uuid.Parse(transcriptID); err != nil {
+		return nil, vibeLiveNotASession, nil
+	}
+	root, err := vibeUnifiedRoot()
+	if err != nil {
+		return nil, vibeLiveNotASession, err
+	}
+	if info, statErr := os.Stat(filepath.Join(root, transcriptID)); statErr != nil || !info.IsDir() {
+		return nil, vibeLiveNotASession, nil
+	}
+	if len(readerBinary) == 0 {
+		return nil, vibeLiveUnsupported, errors.New("embedded source reader is unavailable")
+	}
+	if run == nil {
+		return nil, vibeLiveUnsupported, errors.New("source reader runner is unavailable")
+	}
+	tempDir, err := os.MkdirTemp("", "session-cost-vibe-probe-")
+	if err != nil {
+		return nil, vibeLiveUnsupported, fmt.Errorf("creating vibe probe scratch directory: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	readerPath := filepath.Join(tempDir, sourceReaderFilename())
+	if err := os.WriteFile(readerPath, readerBinary, 0o700); err != nil {
+		return nil, vibeLiveUnsupported, fmt.Errorf("staging source reader: %w", err)
+	}
+	request := sourceReaderRequest{Targets: []sourceReaderTarget{{Key: "live", TranscriptID: transcriptID, VibeStore: true}}}
+	encodedRequest, err := json.Marshal(request)
+	if err != nil {
+		return nil, vibeLiveUnsupported, fmt.Errorf("encoding vibe probe request: %w", err)
+	}
+	requestPath := filepath.Join(tempDir, "request.json")
+	if err := os.WriteFile(requestPath, encodedRequest, 0o600); err != nil {
+		return nil, vibeLiveUnsupported, fmt.Errorf("staging vibe probe request: %w", err)
+	}
+
+	output, err := run(ctx, readerPath, requestPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, vibeLiveNotASession, ctx.Err()
+		}
+		return nil, vibeLiveNotASession, fmt.Errorf("running pinned source reader: %w", err)
+	}
+	var report combinedSourceReport
+	if err := json.Unmarshal(output, &report); err != nil {
+		return nil, vibeLiveNotASession, fmt.Errorf("parsing pinned source-reader output: %w", err)
+	}
+	if report.Lifetime == nil || report.Targets == nil {
+		return nil, vibeLiveNotASession, errors.New("pinned source reader returned an incomplete report")
+	}
+	switch result, ok := report.Targets["live"]; {
+	case !ok:
+		return nil, vibeLiveNotASession, errors.New("pinned source reader returned no target result")
+	case result.Status == sourceTargetReady:
+		return report.Lifetime, vibeLiveReady, nil
+	case result.Status == sourceTargetUnsupported:
+		return nil, vibeLiveUnsupported, nil
+	case result.Status == sourceTargetReadFailed:
+		return nil, vibeLiveReadFailed, nil
+	default:
+		return nil, vibeLiveNotASession, nil
+	}
+}
+
+// vibeUnifiedRoot resolves the Vibe unified-store root the same way the
+// reader does: $VIBE_HOME when set, otherwise ~/.vibe, plus
+// logs/session/unified.
+func vibeUnifiedRoot() (string, error) {
+	home := strings.TrimSpace(os.Getenv("VIBE_HOME"))
+	if home == "" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolving home directory: %w", err)
+		}
+		home = filepath.Join(userHome, ".vibe")
+	}
+	return filepath.Join(home, "logs", "session", "unified"), nil
+}
+
+// isVibeStoreDir reports whether the transcript resolves to a Vibe
+// unified-store directory. Probe failures read as "not a Vibe store" so the
+// codex scanning path is unchanged on machines without a Vibe home.
+func isVibeStoreDir(transcriptID string) bool {
+	root, err := vibeUnifiedRoot()
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, transcriptID))
+	return err == nil && info.IsDir()
+}
+
 type sourceOwnershipSource struct {
 	key                   string
 	transcriptID          string
@@ -568,6 +689,10 @@ type sourceOwnershipSource struct {
 	readable              bool
 	preserveOnly          bool
 	omitUnverified        bool
+	// vibeStore marks a transcript that resolves to a Vibe unified-store
+	// directory; the reader reads it as a Vibe store instead of scanning
+	// codex transcript roots.
+	vibeStore bool
 }
 
 type sourceOwnershipClaimCounts struct {
@@ -683,6 +808,7 @@ func streamCombinedSourceOwnershipClaims(
 				Key:                   source.key,
 				TranscriptID:          source.transcriptID,
 				OwnershipSourceHandle: sourceOwnershipByteArray(source.handle),
+				VibeStore:             source.vibeStore,
 			})
 		}
 		request := sourceOwnershipReaderRequest{
@@ -827,6 +953,7 @@ func streamCombinedSourceOwnershipClaims(
 					SubjectBindings:       sourceOwnershipBindings(replaceBindings, source.bindings),
 					OwnershipSourceHandle: sourceOwnershipByteArray(source.handle),
 					SourceOrderRank:       &rank,
+					VibeStore:             source.vibeStore,
 				}},
 			}
 			requestStarted := time.Now()
@@ -1061,6 +1188,7 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 				coverageByBinding:     make(map[string][]pluginsdk.UsageOwnershipDayRangeV1),
 				forceReplaceByBinding: make(map[string]bool),
 				admittedByBinding:     make(map[string]bool),
+				vibeStore:             isVibeStoreDir(transcriptID),
 			}
 			byTranscript[transcriptID] = source
 		}
@@ -1160,6 +1288,7 @@ func mergeSourceOwnershipSource(destination, source *sourceOwnershipSource) erro
 	if len(destination.handle) == 0 {
 		destination.handle = append(destination.handle[:0], source.handle...)
 	}
+	destination.vibeStore = destination.vibeStore || source.vibeStore
 	for _, binding := range source.bindings {
 		if _, ok := destination.bindingSet[binding]; !ok {
 			destination.bindingSet[binding] = struct{}{}

@@ -173,6 +173,12 @@ func (r *sessionCostResponse) applyTokenDisplay(amounts tokenDisplay) {
 	}
 }
 
+// isEstimateClient reports whether a client's monetary values are pricing
+// estimates rather than measured billing data.
+func isEstimateClient(client string) bool {
+	return client == "devin-cli" || client == "mistral-vibe"
+}
+
 func sourceDisplay(response *sessionCostResponse) {
 	if response.sourceEntries == nil {
 		return
@@ -180,7 +186,7 @@ func sourceDisplay(response *sessionCostResponse) {
 	var rows []tokenDisplay
 	costTotal := new(big.Int)
 	for i, entry := range response.sourceEntries {
-		response.CostIsEstimate = response.CostIsEstimate || entry.Client == "devin-cli"
+		response.CostIsEstimate = response.CostIsEstimate || isEstimateClient(entry.Client)
 		response.Models[i].Provider = singleSourceProvider(response.Models[i].Provider)
 		presence := presenceForEntry(entry)
 		tokens := &pluginsdk.UsageTokenAmountsV1{InputTokens: ptrIf(presence.input, entry.Input), OutputTokens: ptrIf(presence.output, entry.Output), CacheReadTokens: ptrIf(presence.cacheRead, entry.CacheRead), CacheWriteTokens: ptrIf(presence.cacheWrite, entry.CacheWrite), ReasoningTokens: ptrIf(presence.reasoning, entry.Reasoning), TotalTokens: presence.totalValue}

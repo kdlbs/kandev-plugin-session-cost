@@ -3,3 +3,4 @@ bin/
 *.tar.gz
 server/reader_assets/source-reader.bin
 *.tar.gz.sha256
+reader-rs/target/

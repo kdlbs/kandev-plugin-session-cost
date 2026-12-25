@@ -20,14 +20,21 @@ const (
 	estimateReasonScopeChanged      = "source_scope_changed"
 	estimateReasonNoUsage           = "no_usage"
 	estimateReasonEstimateFailed    = "estimate_failed"
-	estimateReasonAccessDenied      = "access_denied"
-	estimateReasonUpgradeRequired   = "upgrade_required"
-	estimateReasonCanceled          = "canceled"
-	usageEstimateFailureCooldown    = 5 * time.Second
-	usageEstimateSuccessTTL         = 30 * time.Second
-	usageEstimateCacheLimit         = 32
-	usageEstimateCacheKeyDomain     = "usage-estimate-v1"
-	usageLiveEstimateBinding        = "live-source"
+	// Vibe unified-store probes keep their fail-closed states distinct from
+	// generic source failures: an existing store with an unknown format is
+	// not the same as a missing transcript or an unreadable Codex rollout.
+	estimateReasonVibeUnsupported = "vibe_unsupported"
+	// A Vibe store whose records are incomplete (rotated journal, unreadable
+	// records) fails closed separately from an unknown store format.
+	estimateReasonVibeIncomplete  = "vibe_incomplete"
+	estimateReasonAccessDenied    = "access_denied"
+	estimateReasonUpgradeRequired = "upgrade_required"
+	estimateReasonCanceled        = "canceled"
+	usageEstimateFailureCooldown  = 5 * time.Second
+	usageEstimateSuccessTTL       = 30 * time.Second
+	usageEstimateCacheLimit       = 32
+	usageEstimateCacheKeyDomain   = "usage-estimate-v1"
+	usageLiveEstimateBinding      = "live-source"
 )
 
 type usageEstimateCacheEntry struct {
@@ -439,6 +446,20 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 		response.ReportError = "source_read_failed"
 		response.Compatibility = "source_read_failed"
 		response.Error = "the local transcript could not be read safely"
+	case estimateReasonVibeUnsupported:
+		// A Vibe store that exists but whose format is unknown fails closed as
+		// explicitly unavailable, distinct from a missing transcript.
+		response.ReportError = reportErrorUnavailable
+		response.Compatibility = "source_unsupported"
+		response.Error = "vibe unified store format is unsupported"
+		response.Coverage = "unsupported"
+	case estimateReasonVibeIncomplete:
+		// A Vibe store whose records are incomplete fails closed as explicitly
+		// unavailable rather than presenting partial usage as complete.
+		response.ReportError = reportErrorUnavailable
+		response.Compatibility = "source_read_failed"
+		response.Error = "vibe unified store records are incomplete"
+		response.Coverage = "incomplete"
 	case estimateReasonPreparing:
 		response.ReportError = reportErrorTimeout
 		response.Error = "live usage read timed out"
@@ -480,6 +501,14 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 	if c, cancel := p.estimateContext(ctx); cancel != nil {
 		defer cancel()
 		ctx = c
+	}
+	// A Vibe ACP transcript answers from its unified store through the same
+	// scoped estimate flow: the probe result returns through this function's
+	// (entries, tokscale, generatedAt, reason) shape so callers keep their
+	// cache, dedup, and response building unchanged. Non-Vibe transcripts and
+	// probe failures fall through to the scoped reader below.
+	if entries, tokscale, generatedAt, reason, handled := p.readVibeEstimate(ctx, transcript); handled {
+		return entries, tokscale, generatedAt, reason
 	}
 	// Reuse a fresh matching in-memory report before launching the bounded
 	// reader, unless the caller explicitly asked for a refresh.
