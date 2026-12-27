@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0] - 2026-12-27
+
+### Changed
+
+- feat(costs): index session usage across Tokscale clients (#29) (3b9a4f7)
+
+
 ## [0.12.0] - 2026-12-23
 
 ### Changed
