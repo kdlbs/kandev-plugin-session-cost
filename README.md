@@ -419,6 +419,11 @@ make verify-package-host
 make verify-package
 ```
 
+Release builds omit Go symbols and debug information. `make verify-package`
+checks the 100 MiB URL download limit and installs the complete five-platform
+archive into a temporary directory using the pinned Kandev installer. This
+checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
+
 The source reader is pinned to Tokscale 4.23.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
 Go binary. Full packaging needs five native Rust artifacts under

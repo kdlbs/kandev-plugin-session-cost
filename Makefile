@@ -103,6 +103,7 @@ verify-package-host: package-host
 
 ## Build every declared platform and check its manifest, exact file list, and hashes.
 verify-package: package
+	sh scripts/verify-install.sh "$(KANDEV_PACK_BACKEND)" "$(CURDIR)/$(PKG_OUT)"
 	@set -eu; \
 		tmp="$$(mktemp -d)"; \
 		trap 'rm -rf "$$tmp"' EXIT; \

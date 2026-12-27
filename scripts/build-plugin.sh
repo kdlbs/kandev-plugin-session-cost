@@ -25,4 +25,4 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 cp "$reader_binary" "$asset_path"
-GOOS=$goos GOARCH=$goarch go build -tags source_reader_embed -o "$output" ./server
+GOOS=$goos GOARCH=$goarch go build -trimpath -ldflags="-s -w" -tags source_reader_embed -o "$output" ./server
