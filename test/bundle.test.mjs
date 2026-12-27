@@ -1663,3 +1663,22 @@ test("voice breakdown remains visible before agent usage arrives", async () => {
   assert.match(view.text(), /0.0005/);
   assert.equal(view.trigger().props.text,undefined);
 });
+
+test("refresh reloads personal estimates while the session popover stays pinned", async () => {
+  const options = { action: true, estimates: [] };
+  const view = createActionHarness(options);
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost: 1 }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text, "$1.00");
+
+  options.estimates = [{
+    pluginId: "kandev-plugin-voice", model: "whisper-1", day: "2026-12-27",
+    events: 1, unpriced: 0, nanoUsd: 20000000,
+  }];
+  view.refresh().props.onClick();
+  view.requests[1].resolve(costResponse({ cost: 1 }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text, "≈$1.02");
+  assert.match(view.text(), /Voice · whisper-1/);
+});

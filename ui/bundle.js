@@ -768,7 +768,7 @@ function validateCostResponse(data) {
 
 // Keep the agent measurement intact. Creation costs belong to the task
 // and are shown separately so summing sessions never repeats them.
-function useEstimates(host, task, session, opened, loaded) {
+function useEstimates(host, task, session, opened, loaded, revision) {
   var pair = host.React.useState(null);
   var key = task + "/" + session;
   host.React.useEffect(function () {
@@ -796,7 +796,7 @@ function useEstimates(host, task, session, opened, loaded) {
       window.removeEventListener("kandev:cost-estimates", refresh);
       if (request) request.abort();
     };
-  }, [key, opened, loaded]);
+  }, [key, opened, loaded, revision]);
   return pair[0] && pair[0].key === key ? pair[0] : null;
 }
 
@@ -1189,7 +1189,8 @@ function makeSessionCostAction(host) {
       [visibleOpen, activeSession, visibleState.pending, visibleState.loading],
     );
 
-    var estimates = useEstimates(host, ctx.taskId, activeSession, visibleOpen, !visibleOpen && Boolean(visibleState.data));
+    var estimateRevision = React.useState(0);
+    var estimates = useEstimates(host, ctx.taskId, activeSession, visibleOpen, !visibleOpen && Boolean(visibleState.data), estimateRevision[0]);
     var agent = visibleState.data;
     var loaded = estimatedTotal(agent, estimates);
     visibleState = Object.assign({}, visibleState, {data:loaded});
@@ -1325,6 +1326,7 @@ function makeSessionCostAction(host) {
                     "aria-label": label,
                     disabled: busy,
                     onClick: function () {
+                      estimateRevision[1](function (value) { return value + 1; });
                       load(true);
                     },
                   },
