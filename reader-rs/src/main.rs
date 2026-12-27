@@ -280,6 +280,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn open_claim_spool(path: &Path) -> io::Result<File> {
+    create_private_file(path)
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -339,6 +343,60 @@ async fn read_sources(request: Request) -> Result<Response, Box<dyn std::error::
 async fn read_sources_with_spool(
     request: Request,
     claim_spool: Option<File>,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    read_sources_in(request, claim_spool, None).await
+}
+
+// The Go caller removes its private request directory even on timeout.
+// Keep a fixed input for live estimates while Codex appends new events.
+// Durable claims still require the full inventory fingerprint checks.
+struct LiveSnapshot(PathBuf);
+
+impl Drop for LiveSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn live_snapshot(path: &Path, scratch: &Path, expected: Fingerprint) -> io::Result<LiveSnapshot> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing rollout name"))?;
+    let source = File::open(path)?;
+    let dest = scratch.join(name);
+    let mut output = create_private_file(&dest)?;
+    let snapshot = LiveSnapshot(dest);
+    let bytes = io::copy(&mut source.take(expected.len), &mut output)?;
+    let after = fingerprint(&fs::metadata(path)?);
+    if bytes != expected.len || (after != expected && after.len <= expected.len) {
+        return Err(io::Error::other("rollout changed during snapshot"));
+    }
+    Ok(snapshot)
+}
+
+// A live snapshot may lag behind new events, but never accept a rewritten
+// prefix as an append. Compare in blocks to avoid buffering the transcript.
+fn unchanged_prefix(snapshot: &LiveSnapshot, path: &Path) -> io::Result<bool> {
+    let mut original = File::open(&snapshot.0)?;
+    let mut current = File::open(path)?;
+    let mut left = vec![0; 64 * 1024];
+    let mut right = vec![0; left.len()];
+    loop {
+        let n = original.read(&mut left)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        current.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+async fn read_sources_in(
+    request: Request,
+    claim_spool: Option<File>,
+    scratch: Option<&Path>,
 ) -> Result<Response, Box<dyn std::error::Error>> {
     validate_request(&request)?;
     tokscale_core::network::go_offline();
@@ -547,9 +605,15 @@ async fn read_sources_with_spool(
             continue;
         }
         let before = fingerprint(&metadata);
+        let snapshot = scratch
+            .filter(|_| metadata.len() <= 128 * 1024 * 1024)
+            .and_then(|dir| live_snapshot(&candidate.canonical_path, dir, before).ok());
+        let input = snapshot
+            .as_ref()
+            .map_or(&candidate.canonical_path, |file| &file.0);
         // Validate bounded records before Tokscale parsing so malformed or
         // oversized trailing content cannot turn partial usage into a report.
-        match validate_codex_jsonl(&candidate.canonical_path) {
+        match validate_codex_jsonl(input) {
             Ok(()) => {}
             Err(JsonlValidationError::OversizedRecord) => {
                 set_target_status(&mut targets, keys, TargetStatus::Unsupported);
@@ -565,7 +629,7 @@ async fn read_sources_with_spool(
             }
         }
 
-        let parsed = parse_codex_file(&candidate.canonical_path);
+        let parsed = parse_codex_file(input);
         let after = match fs::metadata(&candidate.canonical_path) {
             Ok(metadata) => fingerprint(&metadata),
             Err(_) => {
@@ -573,7 +637,12 @@ async fn read_sources_with_spool(
                 continue;
             }
         };
-        if before != after {
+        if before != after
+            && !(after.len > before.len
+                && snapshot.as_ref().is_some_and(|file| {
+                    unchanged_prefix(file, &candidate.canonical_path).unwrap_or(false)
+                }))
+        {
             set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
             continue;
         }
@@ -2877,6 +2946,25 @@ mod tests {
 
     struct TestDir {
         path: PathBuf,
+    }
+
+    #[test]
+    fn live_snapshot_is_stable_across_appends_and_removed_after_use() {
+        let dir = TestDir::new();
+        let scratch = TestDir::new();
+        let path = dir.path.join("rollout.jsonl");
+        fs::write(&path, b"{}\n").unwrap();
+        let before = super::fingerprint(&fs::metadata(&path).unwrap());
+        let snapshot = super::live_snapshot(&path, &scratch.path, before).unwrap();
+        fs::write(&path, b"{}\n{}\n").unwrap();
+        assert_eq!(fs::read(&snapshot.0).unwrap(), b"{}\n");
+        assert!(super::unchanged_prefix(&snapshot, &path).unwrap());
+        fs::write(&path, b"[]\n{}\n").unwrap();
+        assert!(!super::unchanged_prefix(&snapshot, &path).unwrap());
+        drop(snapshot);
+        fs::write(&path, b"").unwrap();
+        assert!(super::live_snapshot(&path, &scratch.path, before).is_err());
+        assert!(!scratch.path.join("rollout.jsonl").exists());
     }
 
     impl TestDir {

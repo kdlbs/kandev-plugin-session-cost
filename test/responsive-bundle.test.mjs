@@ -749,6 +749,7 @@ test("pending reports poll without refresh, then explicit Refresh runs once and 
   assert.equal(view.requests.length, 3);
   const pendingRefresh = {
     ...previous,
+    saved: true,
     report_state: "pending",
     canonical_pending: true,
     projection_pending: true,
@@ -766,6 +767,7 @@ test("pending reports poll without refresh, then explicit Refresh runs once and 
     return false;
   });
   assert.equal(sweeps, 2);
+  assert.ok(view.text().lastIndexOf("Last saved") > view.text().indexOf("gpt-5.6-sol"));
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, true);
 
@@ -1028,6 +1030,15 @@ test("mobile preparation keeps one scrolling body and the retry action reachable
   assert.equal(desktopPointerStopped, true);
 });
 
+test("pending saved usage shows a spinner when there is no previous amount", async () => {
+  const view = createActionHarness();
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ found: false, canonical_pending: true, report_state: "pending" }));
+  await flushPromises();
+  assert.match(view.text(), /Saved usage is preparing/);
+  assert.ok(findElement(view.tree(), (node) => node.type === "Spinner"));
+});
+
 test("poll timeout prioritizes retry feedback over obsolete pending estimate copy and aborts work", async () => {
   const view = createActionHarness();
   view.trigger().props.onClick();
@@ -1155,4 +1166,32 @@ test("canonical outage clears estimates but retains only an authorized completed
   assert.doesNotMatch(saved.text(), /Saved usage is requesting|Saved usage is preparing/);
   assert.equal(saved.refresh().props.disabled, false);
   assert.equal(saved.refresh().props["aria-label"], "Retry");
+});
+
+test("failed publication keeps the live amount and offers retry until a saved amount is available", async () => {
+  const view = createActionHarness();
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ found: false, canonical_pending: true, report_state: "pending" }));
+  await flushPromises();
+  view.advanceTimers(2000);
+  view.requests[1].resolve(costResponse({
+    saved: false, live_estimate: true, cost: 0.12, report_state: "failed", report_error: "failed",
+  }));
+  await flushPromises();
+  assert.match(view.text(), /\$0\.12/);
+  assert.match(view.text(), /Couldn't save usage/);
+  assert.equal(view.refresh().props["aria-label"], "Retry");
+  assert.equal(view.pendingTimers(), 0);
+  view.refresh().props.onClick();
+  view.requests[2].resolve(costResponse({
+    saved: false, live_estimate: true, cost: 0.12, canonical_pending: true, report_state: "pending",
+  }));
+  await flushPromises();
+  assert.match(view.text(), /\$0\.12/);
+  assert.match(view.text(), /Refreshing/);
+  view.advanceTimers(2000);
+  view.requests[3].resolve(costResponse({ saved: true, cost: 0.15, report_state: "ready" }));
+  await flushPromises();
+  assert.match(view.text(), /\$0\.15/);
+  assert.doesNotMatch(view.text(), /Live estimate|Couldn't save usage/);
 });

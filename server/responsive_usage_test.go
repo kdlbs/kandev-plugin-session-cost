@@ -252,3 +252,39 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 		})
 	}
 }
+
+func TestIndexedMissingSessionShowsEstimateUntilPublication(t *testing.T) {
+	f := newUsageEstimateFixture(t, targetPage, nil)
+	var items []pluginsdk.SessionUsageMeasurement
+	f.host.usage.canonicalFn = func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+		return items, canonicalReadyPage("index.1", ""), nil
+	}
+	scope := ownershipRefreshScope("ws-1", testTarget(), "codex")
+	f.p.recordRefresh(scope, sourceTargetReady, nil)
+	for range 2 {
+		result := f.call(t, false)
+		require.True(t, result.LiveEstimate)
+		require.False(t, result.Saved)
+		require.Equal(t, reportStatePending, result.ReportState)
+		require.InDelta(t, 0.12, result.Cost, 1e-8)
+	}
+	f.p.recordRefresh(scope, sourceTargetReady, context.DeadlineExceeded)
+	failed := f.call(t, false)
+	require.True(t, failed.LiveEstimate)
+	require.Equal(t, reportStateFailed, failed.ReportState)
+	require.False(t, failed.CanonicalPending)
+	f.p.ownershipSourceRun = func(context.Context, string, ...string) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	}
+	retrying := f.call(t, true)
+	require.True(t, retrying.LiveEstimate)
+	require.Equal(t, reportStatePending, retrying.ReportState)
+	require.InDelta(t, failed.Cost, retrying.Cost, 1e-8)
+	waitForReport(t, f.p)
+	items = canonicalFixture(17)
+	saved := f.call(t, false)
+	require.True(t, saved.Saved)
+	require.False(t, saved.LiveEstimate)
+	require.EqualValues(t, 17, saved.Input)
+	require.EqualValues(t, 1, f.readerCalls.Load())
+}

@@ -51,6 +51,15 @@ the flat form in an earlier Kandev version.
   amount immediately and queues background collection for a missing entry or
   an active session whose observation is stale or at least 30 seconds old.
   Completed sessions keep their saved amount until an explicit refresh.
+  When a session has no saved amount, the tooltip shows a spinner. On
+  subsequent checks, Codex, Claude Code, OpenCode and Copilot can show a
+  live estimate from the authorized transcript while collection runs.
+  For Codex rollouts up to 128 MiB, the live reader can use a temporary
+  copy in the private request directory so new events can arrive during
+  parsing. The reader removes the copy after parsing and the plugin cleans
+  up the directory when the request ends. Larger files use a direct read.
+  If saving fails, the estimate stays visible with a Retry action in the
+  pinned details. Saved usage takes precedence as soon as it is available.
   Unknown cost remains unavailable rather than appearing as zero.
 - A matching refresh already in progress is shared. The plugin remembers only
   completion times and error codes for up to 32 refresh scopes, not another

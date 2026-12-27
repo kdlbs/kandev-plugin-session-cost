@@ -50,6 +50,7 @@ var TRANSLATIONS = {
     sourceMembershipChanged: "Source model groups changed. Restore the previous source grouping and refresh.",
     importPreparing: "Preparing historical source metadata.",
     estimatedCost: "Estimated cost",
+    estimateSaveFailed: "Couldn't save usage. Showing a live estimate.",
     updateFailed: "Couldn't refresh cost. Showing the previous result. Try again.",
     reportFailed: "Couldn't update cost. Try again.",
     reportTimeout: "The cost report took too long. Try again.",
@@ -119,6 +120,7 @@ var TRANSLATIONS = {
     sourceMembershipChanged: "Os grupos de modelos da origem mudaram. Reponha o agrupamento anterior e atualize.",
     importPreparing: "A preparar os metadados das origens do histórico.",
     estimatedCost: "Custo estimado",
+    estimateSaveFailed: "Não foi possível guardar a utilização. A mostrar uma estimativa em tempo real.",
     updateFailed: "Não foi possível atualizar o custo. A mostrar o resultado anterior. Tente novamente.",
     reportFailed: "Não foi possível atualizar o custo. Tente novamente.",
     reportTimeout: "O relatório de custos demorou demasiado tempo. Tente novamente.",
@@ -379,7 +381,7 @@ function costCard(h, d, t, status, refreshing) {
       basis ? h("span", {className:"sr-only"}, basis) : null,
       costText(d,d.cost,undefined,t)))];
   if (partialPrice(d)) rows.push(h("span", {style: {fontSize:"11px", opacity:0.8}}, translate(t,"unpriced",{values:{number:d.unpriced_count}})));
-  if (d.live_estimate || d.canonical_pending && d.saved) rows.push(h("span", {style:{fontSize:"11px"}}, basis));
+  if (d.live_estimate) rows.push(h("span", {style:{fontSize:"11px"}}, basis));
   if (refreshing) {
     rows.push(h("style", null, refreshStyles));
     rows.push(h("div", { role: "status", className: "sr-only" }, translate(t, "updatingCost")));
@@ -516,6 +518,10 @@ function costCard(h, d, t, status, refreshing) {
     );
   }
 
+  if (basisKey === "lastSaved" && d.saved) {
+    rows.push(h("div", { style: { fontSize: "10px", opacity: 0.65, textAlign: "right" } }, basis));
+  }
+
   return h(
     "div",
     { style: { display: "flex", flexDirection: "column", gap: "6px", minWidth: "190px" } },
@@ -613,7 +619,7 @@ function tooltipBody(h, ui, state, t, locale) {
           ? "reportUnavailable"
           : "reportFailed";
     status = hasCost
-      ? translate(t, "updateFailed")
+      ? translate(t, d.live_estimate ? "estimateSaveFailed" : "updateFailed")
       : translate(t, reportErrorKey);
   }
   if (!state.error) {
@@ -637,7 +643,8 @@ function tooltipBody(h, ui, state, t, locale) {
       status = translate(t, estimateReasonKey(d.estimate_reason));
     }
   }
-  if ((state.loading || state.pending) && !hasCost && !state.error && (!d || (d.report_state !== "failed" && !d.canonical_pending && d.compatibility !== "upgrade_required" && d.compatibility !== "source_context_preparing"))) {
+  var preparing = d && d.canonical_pending && !d.estimate_reason && !d.compatibility && d.report_state !== "failed";
+  if ((state.loading || state.pending) && !hasCost && !state.error && (!status || preparing)) {
     return stateShell(
       h,
       header,
@@ -645,7 +652,7 @@ function tooltipBody(h, ui, state, t, locale) {
         "span",
         { style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
         ui.Spinner ? h(ui.Spinner, { style: { width: "13px", height: "13px" } }) : null,
-        translate(t, "calculatingCost"),
+        status || translate(t, "calculatingCost"),
       ),
     );
   }

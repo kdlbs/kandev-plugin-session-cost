@@ -87,7 +87,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		}
 		return estimate, nil
 	}
-	if hasSaved {
+	if hasSaved && (saved.Found || savedUsageReadOnly(saved)) {
 		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 	}
 	if hasSaved && savedUsageReadOnly(saved) {
@@ -156,7 +156,30 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 			provider = client
 		}
 		if provider == "codex" || provider != "unsupported" && len(target.OwnershipSourceHandle) == pluginsdk.UsageOwnershipDigestSizeV1 {
+			// Give the first refresh a chance to publish without a second
+			// transcript read. Polls can fall back if it is slow or failed.
+			scope := ownershipRefreshScope(workspaceID, target, provider)
+			_, recent := p.recentRefresh(scope)
+			canEstimate := refresh || recent || p.ownershipCoordinator().hasScope(scope)
 			indexed := p.indexedSessionUsage(workspaceID, session, target, provider, saved, savedAt, refresh, warn, high)
+			// A ready index can still have no entry for this session. Keep
+			// publishing in the background while showing a scoped estimate.
+			if canEstimate && !indexed.Found && (indexed.ReportState == reportStatePending || indexed.ReportError == reportErrorFailed || indexed.ReportError == reportErrorTimeout) {
+				switch provider {
+				case "codex", "claude", "opencode", "copilot":
+					estimate, err := p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, indexed, false, refresh, warn, high)
+					if err != nil {
+						return nil, err
+					}
+					if estimate.LiveEstimate {
+						if indexed.ReportState == reportStateFailed {
+							estimate.CanonicalPending, estimate.ProjectionPending = false, false
+							estimate.ReportState, estimate.ReportError = indexed.ReportState, indexed.ReportError
+						}
+						return estimate, nil
+					}
+				}
+			}
 			if indexed.ReportState == reportStatePending {
 				indexed.Tokscale.Command = commandDisplay(cmd)
 				indexed.Tokscale.Source = cmd.Source
