@@ -492,8 +492,8 @@ The stable v0.10.0 package declares v0.109.0 as its minimum Host.
 
 ### Stable
 
-Session Cost 0.11.0 requires Kandev 0.110.0 or later. Use the published
-Go SDK v0.10.0 and the packaging revision in `.kandev-pack-ref`.
+Session Cost requires Kandev 0.111.0 or later. Use the published
+Go SDK v0.11.0 and the packaging revision in `.kandev-pack-ref`.
 The previous 0.11.0 preview was for development builds. Its publication
 guard blocks further previews until the next preview cycle is reviewed.
 
