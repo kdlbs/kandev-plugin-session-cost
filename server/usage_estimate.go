@@ -151,6 +151,16 @@ func (p *plugin) usageEstimateDuringPreparation(
 	refresh bool,
 	warn, high float64,
 ) (*sessionCostResponse, error) {
+	return p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, saved, refresh, false, warn, high)
+}
+
+func (p *plugin) usageEstimateForPendingUsage(
+	ctx context.Context,
+	workspaceID, taskID, sessionID string,
+	saved *sessionCostResponse,
+	refresh, cachedOnly bool,
+	warn, high float64,
+) (*sessionCostResponse, error) {
 	base := preparingUsageBase(saved)
 	if base.WarnThreshold == 0 {
 		base.WarnThreshold = warn
@@ -199,6 +209,11 @@ func (p *plugin) usageEstimateDuringPreparation(
 	now := p.now()
 	if entry, epoch, ok := p.lookupUsageEstimateEntry(key, workspaceID, taskID, sessionID, target.SubjectBinding, transcript, now, refresh); ok {
 		return p.finishUsageEstimate(ctx, base, entry, epoch, workspaceID, taskID, sessionID, transcript, target, warn, high)
+	}
+	// Retry queues a publication read. Keep a still-authorized cached
+	// estimate without starting a competing transcript read.
+	if cachedOnly {
+		return base, nil
 	}
 	p.estimateMu.Lock()
 	if p.estimateInFlight[key] {

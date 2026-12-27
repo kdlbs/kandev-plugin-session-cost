@@ -273,6 +273,14 @@ func TestIndexedMissingSessionShowsEstimateUntilPublication(t *testing.T) {
 	require.True(t, failed.LiveEstimate)
 	require.Equal(t, reportStateFailed, failed.ReportState)
 	require.False(t, failed.CanonicalPending)
+	f.p.ownershipSourceRun = func(context.Context, string, ...string) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	}
+	retrying := f.call(t, true)
+	require.True(t, retrying.LiveEstimate)
+	require.Equal(t, reportStatePending, retrying.ReportState)
+	require.InDelta(t, failed.Cost, retrying.Cost, 1e-8)
+	waitForReport(t, f.p)
 	items = canonicalFixture(17)
 	saved := f.call(t, false)
 	require.True(t, saved.Saved)

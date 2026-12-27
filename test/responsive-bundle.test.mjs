@@ -1183,7 +1183,14 @@ test("failed publication keeps the live amount and offers retry until a saved am
   assert.equal(view.refresh().props["aria-label"], "Retry");
   assert.equal(view.pendingTimers(), 0);
   view.refresh().props.onClick();
-  view.requests[2].resolve(costResponse({ saved: true, cost: 0.15, report_state: "ready" }));
+  view.requests[2].resolve(costResponse({
+    saved: false, live_estimate: true, cost: 0.12, canonical_pending: true, report_state: "pending",
+  }));
+  await flushPromises();
+  assert.match(view.text(), /\$0\.12/);
+  assert.match(view.text(), /Refreshing/);
+  view.advanceTimers(2000);
+  view.requests[3].resolve(costResponse({ saved: true, cost: 0.15, report_state: "ready" }));
   await flushPromises();
   assert.match(view.text(), /\$0\.15/);
   assert.doesNotMatch(view.text(), /Live estimate|Couldn't save usage/);

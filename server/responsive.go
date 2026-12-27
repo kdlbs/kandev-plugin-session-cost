@@ -160,14 +160,14 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 			// transcript read. Polls can fall back if it is slow or failed.
 			scope := ownershipRefreshScope(workspaceID, target, provider)
 			_, recent := p.recentRefresh(scope)
-			canEstimate := !refresh && (recent || p.ownershipCoordinator().hasScope(scope))
+			canEstimate := refresh || recent || p.ownershipCoordinator().hasScope(scope)
 			indexed := p.indexedSessionUsage(workspaceID, session, target, provider, saved, savedAt, refresh, warn, high)
 			// A ready index can still have no entry for this session. Keep
 			// publishing in the background while showing a scoped estimate.
 			if canEstimate && !indexed.Found && (indexed.ReportState == reportStatePending || indexed.ReportError == reportErrorFailed || indexed.ReportError == reportErrorTimeout) {
 				switch provider {
 				case "codex", "claude", "opencode", "copilot":
-					estimate, err := p.usageEstimateDuringPreparation(ctx, workspaceID, taskID, sessionID, indexed, refresh, warn, high)
+					estimate, err := p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, indexed, false, refresh, warn, high)
 					if err != nil {
 						return nil, err
 					}
