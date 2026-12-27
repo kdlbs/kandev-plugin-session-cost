@@ -360,8 +360,16 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 		}
 		coverageOverrides := make(map[string][]pluginsdk.UsageOwnershipDayRangeV1)
 		admittedBindings := make(map[string]struct{}, len(sessionsByWorkspace[workspaceID]))
+		clients := make(map[string]string, len(sessionsByWorkspace[workspaceID]))
 		for _, session := range sessionsByWorkspace[workspaceID] {
 			target := targetsBySession[session.ID]
+			client := registryClient(target)
+			if client == "" && session.AgentDisplayName != "" && session.ACPSessionID == stringValue(target.ExternalSessionID) {
+				client = sessionClient(session)
+			}
+			if client != "" {
+				clients[sourceOwnershipTargetKey(target)] = client
+			}
 			binding := reconciliationBindingHash(target)
 			admittedBindings[target.SubjectBinding] = struct{}{}
 			pending := checkpoint.Pending[session.ID]
@@ -378,7 +386,8 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 				})
 			}
 		}
-		stream, err := p.collectOwnershipUsagePending(ctx, workspaceID, nil, admittedBindings, usageCoverage{}, coverageOverrides, false, reportPriorityCollector, reportTimeout)
+		stream, err := p.collectOwnershipUsageOnSnapshotWithReconstruction(ctx, workspaceID, nil, nil, admittedBindings,
+			usageCoverage{}, coverageOverrides, false, reportPriorityCollector, reportTimeout, &sourceOwnershipReconstruction{Clients: clients})
 		if err != nil {
 			if errors.Is(err, errUsageCollectionDisabled) || (errors.Is(err, errUsageOwnershipAuthorizationChanged) && !p.collectionEnabled(ctx)) {
 				return errCollectorDisabled
@@ -435,6 +444,13 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 		}
 		if err := p.completePendingOwnershipSeal(ctx, workspaceID, stream); err != nil {
 			return err
+		}
+		for _, session := range sessionsByWorkspace[workspaceID] {
+			target := targetsBySession[session.ID]
+			key := sourceOwnershipTargetKey(target)
+			if client := clients[key]; client != "" && stream.Targets[key].Status == sourceTargetReady {
+				p.recordRefresh(ownershipRefreshScope(workspaceID, target, client), sourceTargetReady, nil)
+			}
 		}
 	}
 	return p.saveCollectorCheckpoint(ctx, host, checkpoint)

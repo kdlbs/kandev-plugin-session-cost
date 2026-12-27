@@ -66,6 +66,7 @@ type plugin struct {
 	ownershipMu        sync.Mutex
 	ownershipReports   *reportCoordinator
 	ownershipClosed    bool
+	refreshIndex       map[string]refreshObservation
 	adapter            usageAdapter
 	importWait         func(context.Context) bool
 	collectorMu        sync.Mutex
@@ -299,7 +300,8 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 		Coverage:        "missing",
 		CostKnown:       true,
 	}
-	response.ACPSessionID = p.resolveACPSessionID(ctx, taskID, activeSessionID)
+	transcript, client := p.sessionSource(ctx, taskID, activeSessionID)
+	response.ACPSessionID = transcript
 	if response.ACPSessionID == "" {
 		return &response, nil
 	}
@@ -307,7 +309,7 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 	if err != nil {
 		return p.unavailableSource(nil, activeSessionID, warn, high, err), nil
 	}
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, response.ACPSessionID, false)
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, response.ACPSessionID, false, client)
 	if ctx.Err() == nil {
 		revalidated, revalidateErr := p.currentSourceTarget(ctx, workspaceID, taskID, activeSessionID, response.ACPSessionID)
 		if revalidateErr != nil {
@@ -405,18 +407,15 @@ func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionI
 		return saved, nil
 	}
 	if p.collectionEnabled(ctx) && p.ownershipSourceReady(ctx) {
-		transcript := p.resolveACPSessionID(ctx, taskID, sessionID)
-		if transcript == "" {
+		transcript, client := p.sessionSource(ctx, taskID, sessionID)
+		if transcript == "" || client == "unsupported" {
 			return p.unavailableSource(saved, sessionID, warn, high, errUsageSourceUnavailable), nil
 		}
 		target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, transcript)
 		if targetErr != nil {
 			return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
 		}
-		if p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
-			return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
-		}
-		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target); writeErr != nil {
+		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target, client); writeErr != nil {
 			return p.unavailableSource(saved, sessionID, warn, high, writeErr), nil
 		}
 		return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
@@ -624,9 +623,14 @@ func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionI
 	return id
 }
 func (p *plugin) sessionSource(ctx context.Context, taskID, activeSessionID string) (string, string) {
+	s := p.sourceSession(ctx, taskID, activeSessionID)
+	return s.ACPSessionID, sessionClient(s)
+}
+
+func (p *plugin) sourceSession(ctx context.Context, taskID, activeSessionID string) pluginsdk.Session {
 	host := p.Host()
 	if host == nil || activeSessionID == "" {
-		return "", "unsupported"
+		return pluginsdk.Session{}
 	}
 	filter := pluginsdk.SessionFilter{}
 	if taskID != "" {
@@ -638,11 +642,11 @@ func (p *plugin) sessionSource(ctx context.Context, taskID, activeSessionID stri
 		sessions, info, err := host.Sessions().List(ctx, filter, page)
 		if err != nil {
 			log.Printf("resolving acp session id: %v", err)
-			return "", "unsupported"
+			return pluginsdk.Session{}
 		}
 		for _, s := range sessions {
 			if s.ID == activeSessionID {
-				return s.ACPSessionID, estimateProvider(s.AgentDisplayName)
+				return s
 			}
 		}
 		if info == nil || !info.HasMore || info.NextCursor == "" {
@@ -650,7 +654,7 @@ func (p *plugin) sessionSource(ctx context.Context, taskID, activeSessionID stri
 		}
 		page.Cursor = info.NextCursor
 	}
-	return "", "unsupported"
+	return pluginsdk.Session{}
 }
 
 func (p *plugin) configuredCommand(ctx context.Context) string {

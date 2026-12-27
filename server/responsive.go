@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/kdlbs/kandev/pluginsdk"
 )
 
 // Close cancels all process-owned work before the signal handler exits.
@@ -40,6 +42,7 @@ func (p *plugin) Close() {
 	}
 	p.ownershipMu.Lock()
 	p.ownershipClosed = true
+	p.refreshIndex = nil
 	ownershipReports := p.ownershipReports
 	p.ownershipMu.Unlock()
 	if ownershipReports != nil {
@@ -96,47 +99,15 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		return saved, nil
 	}
 	ownershipReady := cfg[configKeyCollect] == true && p.ownershipSourceReady(ctx)
-	if ownershipReady && !refresh {
-		p.toolbar.mu.Lock()
-		failure := p.toolbar.failure
-		p.toolbar.mu.Unlock()
-		if failure != nil && p.now().Sub(failure.at) < p.toolbar.cooldown {
-			if hasSaved && saved != nil {
-				stale := *saved
-				stale.Stale = true
-				stale.ReportState = reportStateFailed
-				stale.ReportError = failure.code
-				return &stale, nil
-			}
-			failed := p.canonicalReadFailure(sessionID, warn, high)
-			failed.ReportState = reportStateFailed
-			failed.ReportError = failure.code
-			return failed, nil
-		}
-		if hasSaved && (saved.Found || saved.CanonicalPending) && failure == nil {
-			if saved.CanonicalPending {
-				saved.ReportState = reportStatePending
-			} else {
-				if target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, saved.ACPSessionID); targetErr == nil &&
-					p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
-					return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
-				}
-				saved.ReportState = reportStateReady
-			}
-			return saved, nil
-		}
-	}
 	p.toolbar.mu.Lock()
 	active := p.toolbar.active
 	failure := p.toolbar.failure != nil
 	snapshot := p.toolbar.snapshot
 	p.toolbar.mu.Unlock()
-	savedAt, _ := time.Parse(time.RFC3339Nano, func() string {
-		if saved != nil {
-			return saved.LastRefresh
-		}
-		return ""
-	}())
+	var savedAt time.Time
+	if saved != nil {
+		savedAt, _ = time.Parse(time.RFC3339Nano, saved.LastRefresh)
+	}
 	if !ownershipReady && hasSaved && (saved.Found || saved.CanonicalPending) && !refresh && !active && (saved.CanonicalPending || (!failure && (snapshot == nil || !snapshot.generatedAt.After(savedAt)))) {
 		if saved.CanonicalPending {
 			saved.ReportState = reportStatePending
@@ -145,11 +116,12 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		}
 		return saved, nil
 	}
-	acpID, provider := p.sessionSource(ctx, taskID, sessionID)
+	session := p.sourceSession(ctx, taskID, sessionID)
+	acpID, provider := session.ACPSessionID, sessionClient(session)
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("host unavailable")
 	}
-	if provider != "codex" && hasSaved && saved.Found {
+	if hasSaved && saved.Found && acpID == "" && !refresh {
 		return saved, nil
 	}
 	response := responseForEntries(sessionID, acpID, nil, warn, high, p.now())
@@ -169,22 +141,32 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	}
 	command, _ := cfg[configKeyCommand].(string)
 	cmd := resolveCommand(strings.TrimSpace(command), p.lookPath)
-	if ownershipReady && provider == "codex" && (!hasSaved || refresh || failure) {
+	if ownershipReady {
 		target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, acpID)
 		if targetErr != nil {
+			if !refresh && hasSaved && saved.Found {
+				return saved, nil
+			}
 			return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
 		}
-		if p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
-			return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
+		if client := registryClient(target); client != "" {
+			if registryClient(session) != "" && client != provider {
+				return p.unavailableSource(saved, sessionID, warn, high, errUsageScopeChanged), nil
+			}
+			provider = client
 		}
-		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target); writeErr != nil {
-			return p.unavailableSource(saved, sessionID, warn, high, writeErr), nil
+		if provider == "codex" || provider != "unsupported" && len(target.OwnershipSourceHandle) == pluginsdk.UsageOwnershipDigestSizeV1 {
+			indexed := p.indexedSessionUsage(workspaceID, session, target, provider, saved, savedAt, refresh, warn, high)
+			if indexed.ReportState == reportStatePending {
+				indexed.Tokscale.Command = commandDisplay(cmd)
+				indexed.Tokscale.Source = cmd.Source
+				indexed.Tokscale.Installed = true
+			}
+			return indexed, nil
 		}
-		pending := p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high)
-		pending.Tokscale.Command = commandDisplay(cmd)
-		pending.Tokscale.Source = cmd.Source
-		pending.Tokscale.Installed = true
-		return pending, nil
+	}
+	if hasSaved && saved.Found && provider != "codex" {
+		return saved, nil
 	}
 	target, targetErr := p.currentSourceTarget(ctx, workspaceID, taskID, sessionID, acpID)
 	if targetErr != nil {
@@ -259,4 +241,44 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		response.ReportState = reportStatePending
 	}
 	return &response, nil
+}
+
+// The Host's authorized canonical selection is the session index. A refresh
+// never substitutes raw reader output for the next canonical publication.
+func (p *plugin) indexedSessionUsage(workspace string, session pluginsdk.Session, target pluginsdk.UsageCollectionTargetV1, client string, saved *sessionCostResponse, savedAt time.Time, refresh bool, warn, high float64) *sessionCostResponse {
+	scope := ownershipRefreshScope(workspace, target, client)
+	found := saved != nil && saved.Found
+	pending := func() *sessionCostResponse {
+		return p.ownershipRefreshPendingResponse(saved, found, session.ID, warn, high)
+	}
+	if p.ownershipCoordinator().hasScope(scope) {
+		return pending()
+	}
+	if !refresh {
+		if last, ok := p.recentRefresh(scope); ok {
+			if last.code != "" && !savedAt.After(last.at) {
+				failed := p.canonicalReadFailure(session.ID, warn, high)
+				if found {
+					failed = saved
+					failed.Stale = true
+				}
+				failed.ReportState, failed.ReportError = reportStateFailed, last.code
+				if last.code == "source_missing" || last.code == "source_unsupported" {
+					failed.Compatibility = last.code
+				}
+				return failed
+			}
+			if !found {
+				return pending()
+			}
+			return saved
+		}
+		if found && (!isActiveState(session.State) || !saved.Stale && p.now().Sub(savedAt) < usageEstimateSuccessTTL) {
+			return saved
+		}
+	}
+	if err := p.enqueueOwnershipRefresh(workspace, &target, client); err != nil {
+		return p.unavailableSource(saved, session.ID, warn, high, err)
+	}
+	return pending()
 }

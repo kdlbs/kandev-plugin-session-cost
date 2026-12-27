@@ -452,19 +452,62 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 	return &response
 }
 
+func sessionClient(session pluginsdk.Session) string {
+	// Older SDKs expose only the launch-time display name, not the registry ID.
+	if client := registryClient(session); client != "" {
+		return client
+	}
+	return estimateProvider(session.AgentDisplayName)
+}
+
+func registryClient(value any) string {
+	source, ok := value.(interface{ RegistryID() string })
+	if !ok || source.RegistryID() == "" {
+		return ""
+	}
+	id := strings.ToLower(strings.TrimSpace(source.RegistryID()))
+	if client := estimateProvider(id); client != "unsupported" {
+		return client
+	}
+	if strings.HasSuffix(id, "-acp") || id == "" {
+		return "unsupported"
+	}
+	// The embedded Tokscale registry validates other exact client IDs.
+	return id
+}
+
 func estimateProvider(name string) string {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	id := strings.ToLower(strings.TrimSpace(name))
+	switch id {
 	case "claude code", "claude", "claude-code", "claude-acp":
 		return "claude"
 	case "opencode", "open code", "opencode-acp":
 		return "opencode"
-	case "codex", "openai codex", "codex cli", "codex-app-server", "codex-acp":
+	case "codex", "openai codex", "codex cli", "codex app server", "codex-app-server", "codex-acp":
 		return "codex"
+	case "github copilot", "copilot cli", "copilot":
+		return "copilot"
+	case "auggie":
+		return "augment"
+	case "kilocode", "kilocode-acp":
+		return "kilo"
+	case "devin", "devin-acp":
+		return "devin-cli"
+	case "mistral vibe", "mistral-vibe-acp":
+		return "vibe"
+	case "amp", "droid", "gemini", "goose", "grok", "hermes", "kimi", "kiro", "muse", "omp", "pi", "qoder", "qwen", "zcode":
+		return id
+	case "antigravity-acp", "cursor-acp", "trae-acp":
+		// The corresponding IDE clients do not establish ACP session identity.
+		return "unsupported"
 	default:
+		if client, ok := strings.CutSuffix(id, "-acp"); ok && client != "" {
+			return client
+		}
 		return "unsupported"
 	}
 }
-func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool, providers ...string) ([]sessionModelEntry, InstallStatus, time.Time, string) {
+func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool, provider string) ([]sessionModelEntry, InstallStatus, time.Time, string) {
 	if target.ExternalSessionID == nil || *target.ExternalSessionID != transcript {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonScopeChanged
 	}
@@ -483,11 +526,7 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 	}
 	// Reuse a fresh matching in-memory report before launching the bounded
 	// reader, unless the caller explicitly asked for a refresh.
-	provider := "codex"
-	if len(providers) > 0 {
-		provider = providers[0]
-	}
-	if provider == "unsupported" {
+	if provider == "" || provider == "unsupported" {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable
 	}
 	if matched, tokscale, generatedAt, ok := p.matchingToolbarEstimate(transcript, p.now(), refresh); ok && provider == "codex" {

@@ -64,6 +64,7 @@ type sourceOrderKey struct {
 }
 
 type sourceOwnershipTarget struct {
+	Client                string
 	SessionID             string
 	TranscriptID          string
 	SubjectBinding        string
@@ -90,6 +91,7 @@ type sourceOwnershipReaderRequest struct {
 }
 
 type sourceOwnershipReaderTarget struct {
+	Client                string   `json:"client,omitempty"`
 	Key                   string   `json:"key"`
 	TranscriptID          string   `json:"transcriptId"`
 	SubjectBindings       []string `json:"subjectBindings,omitempty"`
@@ -553,6 +555,7 @@ func sourceReaderFilename() string {
 }
 
 type sourceOwnershipSource struct {
+	client                string
 	key                   string
 	transcriptID          string
 	handle                []byte
@@ -680,6 +683,7 @@ func streamCombinedSourceOwnershipClaims(
 		targetsBatch := make([]sourceOwnershipReaderTarget, 0, end-start)
 		for _, source := range readableSources[start:end] {
 			targetsBatch = append(targetsBatch, sourceOwnershipReaderTarget{
+				Client:                source.client,
 				Key:                   source.key,
 				TranscriptID:          source.transcriptID,
 				OwnershipSourceHandle: sourceOwnershipByteArray(source.handle),
@@ -822,6 +826,7 @@ func streamCombinedSourceOwnershipClaims(
 				NamespaceKey:       sourceOwnershipByteArray(namespaceKey),
 				ClaimOutputPath:    spoolPath,
 				Targets: []sourceOwnershipReaderTarget{{
+					Client:                source.client,
 					Key:                   source.key,
 					TranscriptID:          source.transcriptID,
 					SubjectBindings:       sourceOwnershipBindings(replaceBindings, source.bindings),
@@ -1027,6 +1032,13 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 		lowerID := strings.ToLower(target.TranscriptID)
 		parsed, parseErr := uuid.Parse(lowerID)
 		readable := parseErr == nil && parsed.String() == lowerID
+		transcriptID := parsed.String()
+		if target.Client != "" && target.Client != "codex" {
+			transcriptID = target.TranscriptID
+			readable = target.Client != "unsupported" && len(target.OwnershipSourceHandle) == 32 &&
+				transcriptID != "" && len(transcriptID) <= 1024 && strings.TrimSpace(transcriptID) == transcriptID &&
+				!strings.ContainsAny(transcriptID, "\x00\r\n")
+		}
 		if !readable {
 			if len(target.OwnershipSourceHandle) != 32 || target.PriorOwnershipSource == nil {
 				results[target.SessionID] = sourceTargetResult{Status: sourceTargetUnsupported}
@@ -1051,10 +1063,14 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 			}
 			continue
 		}
-		transcriptID := parsed.String()
-		source := byTranscript[transcriptID]
+		identity := transcriptID
+		if target.Client != "" && target.Client != "codex" {
+			identity = target.Client + "\x00" + transcriptID
+		}
+		source := byTranscript[identity]
 		if source == nil {
 			source = &sourceOwnershipSource{
+				client:                target.Client,
 				transcriptID:          transcriptID,
 				bindingSet:            make(map[string]struct{}),
 				priorByBinding:        make(map[string]sourceOwnershipPriorSource),
@@ -1062,7 +1078,7 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 				forceReplaceByBinding: make(map[string]bool),
 				admittedByBinding:     make(map[string]bool),
 			}
-			byTranscript[transcriptID] = source
+			byTranscript[identity] = source
 		}
 		if len(target.OwnershipSourceHandle) != 0 {
 			if len(source.handle) != 0 && !bytesEqual(source.handle, target.OwnershipSourceHandle) {
@@ -1070,7 +1086,7 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 			}
 			source.handle = append(source.handle[:0], target.OwnershipSourceHandle...)
 			if preserveSource := byHandle[string(source.handle)]; preserveSource != nil && preserveSource != source {
-				if preserveSource.transcriptID != "" && preserveSource.transcriptID != transcriptID {
+				if preserveSource.transcriptID != "" && (preserveSource.transcriptID != transcriptID || preserveSource.client != source.client) {
 					return nil, errors.New("source handle maps to multiple transcript identities")
 				}
 				if err := mergeSourceOwnershipSource(source, preserveSource); err != nil {
@@ -1106,6 +1122,9 @@ func sourceOwnershipSources(targets []sourceOwnershipTarget, results map[string]
 		})
 	}
 	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].client != sources[j].client {
+			return sources[i].client < sources[j].client
+		}
 		if sources[i].transcriptID != sources[j].transcriptID {
 			return sources[i].transcriptID < sources[j].transcriptID
 		}

@@ -9,7 +9,7 @@ import sys
 from urllib.parse import quote
 
 MODULE = "github.com/kdlbs/kandev/pluginsdk"
-VERSION = "v0.10.0"
+VERSION = "v0.11.0"
 
 
 def command(*args):

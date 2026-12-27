@@ -7,6 +7,11 @@ pub(super) fn read(request: &Request, pricing: &PricingService) -> Result<Respon
     let home = tokscale_core::paths::home_dir().ok_or("no home")?;
     let id = t.transcript_id.as_str();
     let entries = match request.provider.as_str() {
+        "copilot" => copilot(
+            &provider_root("COPILOT_HOME", home.join(".copilot")),
+            id,
+            pricing,
+        ),
         "claude" => claude(
             &provider_root("CLAUDE_CONFIG_DIR", home.join(".claude")).join("projects"),
             id,
@@ -86,10 +91,44 @@ fn claude(
     let Some((path, before)) = matched else {
         return Ok(vec![]);
     };
-    validate_codex_jsonl(&path).map_err(|_| "invalid session")?;
+    aggregate_file(&path, before, id, pricing, || {
+        tokscale_core::sessions::claudecode::parse_claude_file_with_home(&path, None)
+    })
+}
+
+fn copilot(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+    let uuid = normalize_uuid(id).ok_or("invalid session")?;
+    let state = root.join("session-state");
+    let session = state.join(uuid);
+    for dir in [root, &state, &session] {
+        match dir.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Ok(meta) if meta.is_dir() => {}
+            _ => return Err("invalid session directory".into()),
+        }
+    }
+    let path = session.join("events.jsonl");
+    let before = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_CLAIM_SPOOL_BYTES => fingerprint(&meta),
+        _ => return Err("invalid session file".into()),
+    };
+    aggregate_file(&path, before, id, pricing, || {
+        tokscale_core::sessions::copilot_session_state::parse_copilot_session_state_file(&path)
+    })
+}
+
+fn aggregate_file(
+    path: &Path,
+    before: Fingerprint,
+    id: &str,
+    pricing: &PricingService,
+    parse: impl FnOnce() -> Vec<UnifiedMessage>,
+) -> Result<Vec<Entry>, Error> {
+    validate_codex_jsonl(path).map_err(|_| "invalid session")?;
     let mut result = HashMap::new();
     let mut seen = HashSet::new();
-    for mut m in tokscale_core::sessions::claudecode::parse_claude_file_with_home(&path, None) {
+    for mut m in parse() {
         if m.session_id.as_str() != id {
             return Err("session changed".into());
         }
@@ -107,7 +146,7 @@ fn claude(
         };
         add_message(&mut result, &m, None, priced);
     }
-    if fingerprint(&fs::symlink_metadata(&path)?) != before {
+    if fingerprint(&fs::symlink_metadata(path)?) != before {
         return Err("source changed".into());
     }
     Ok(finish(result))
@@ -189,11 +228,7 @@ mod tests {
     use super::*;
     #[test]
     fn claude_requires_one_matching_session() {
-        tokscale_core::network::go_offline();
-        let pricing = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(PricingService::get_or_init())
-            .unwrap();
+        let pricing = PricingService::new(HashMap::new(), HashMap::new());
         let id = "00000000-0000-7000-8000-000000000001";
         let root = std::env::temp_dir().join(format!(
             "cost-project-{}-{}",
