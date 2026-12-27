@@ -620,10 +620,9 @@ func TestSessionUsageActionScopedReadsDoNotStartGlobalReport(t *testing.T) {
 func TestSessionUsageAction_ColdFailuresAndInvalidOutputAreRetryable(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		p := newTestPlugin(nil, []pluginsdk.Session{session("one", "abc-123")}, rejectingBroadRunner(t))
-		p.hostRead = 20 * time.Millisecond
-		p.ownershipSourceRun = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
+		// Expire only the reader. A short hostRead also races the source preflight.
+		p.ownershipSourceRun = func(context.Context, string, ...string) ([]byte, error) {
+			return nil, context.DeadlineExceeded
 		}
 		defer p.Close()
 		_, failed := callSessionUsageAction(t, p, "task_id=task-1&active=one")
