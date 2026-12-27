@@ -257,6 +257,7 @@ function createActionHarness(options = {}) {
   if (options.action) ui.Action = function Action() {};
   const sandbox = {
     window: {
+      addEventListener() {}, removeEventListener() {},
       registerKandevPlugin(_id, nextDefinition) {
         definition = nextDefinition;
       },
@@ -304,8 +305,10 @@ function createActionHarness(options = {}) {
       : {}),
     ...(options.context ? { context: options.context } : {}),
     api: {
+      supportsCostEstimates: Boolean(options.estimates),
       ...(options.invokeAction ? { invokeAction: options.invokeAction } : {}),
       fetch(url) {
+        if (options.estimates && url.startsWith("cost-estimates")) return Promise.resolve({ok:true,json:() => options.estimates});
         let resolve;
         let reject;
         const promise = new Promise((nextResolve, nextReject) => {
@@ -1620,4 +1623,43 @@ test("partial session preserves the known estimate in both locations",async()=>{
  await flushPromises();
  assert.match(view.text(),/≈\$136.29\+/);
  assert.equal(view.trigger().props.text,"≈$136.29+");
+});
+
+test("adds personal voice charges once, excluding task-only costs and preserving agent cost per turn", async () => {
+  const item = {pluginId:"kandev-plugin-voice", model:"gpt-live-transcribe", day:"2026-12-27", events:1, unpriced:0, nanoUsd:17000000};
+  const view = createActionHarness({action:true, estimates:[item,{...item, taskOnly:1, nanoUsd:500000000}]});
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost:1, turns:2, cost_per_turn:0.5 }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text,"≈$1.02");
+  assert.match(view.text(), /Voice · gpt-live-transcribe/);
+  assert.match(view.text(), /Task only/);
+  assert.match(view.text(), /\$0.50/);
+  view.rerender({taskId:"t2", activeSessionId:"s2"});
+  assert.doesNotMatch(view.textBeforeEffects(), /gpt-live-transcribe/);
+});
+
+test("unpriced plugin use does not turn a partial estimate into a known total", async () => {
+  const view = createActionHarness({action:true, estimates:[{
+    pluginId:"kandev-plugin-voice", model:"custom-server", day:"2026-12-27", events:1, unpriced:1, nanoUsd:0,
+  }]});
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({turns:4, cost_per_turn:0.25}));
+  await flushPromises();
+  assert.equal(view.trigger().props.text,"≈$1.00+");
+  assert.match(view.text(), /4 turns/);
+  assert.match(view.text(), /\$0\.25 \/ turn/);
+  assert.doesNotMatch(view.text(), /Tokscale model cost estimate/);
+});
+
+test("voice breakdown remains visible before agent usage arrives", async () => {
+  const view = createActionHarness({action:true, estimates:[{
+    pluginId:"kandev-plugin-voice", model:"whisper-1", day:"2026-12-27", events:1, unpriced:0, nanoUsd:500000,
+  }]});
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({found:false}));
+  await flushPromises();
+  assert.match(view.text(), /Voice · whisper-1/);
+  assert.match(view.text(), /0.0005/);
+  assert.equal(view.trigger().props.text,undefined);
 });

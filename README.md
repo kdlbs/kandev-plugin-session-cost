@@ -531,3 +531,13 @@ without those APIs return fixed `upgrade_required` guidance.
 ## License
 
 See [LICENSE](LICENSE).
+
+### Personal plugin estimates
+
+On compatible Kandev hosts the composer also reads your personal plugin estimates.
+Enable **Track my voice usage** in Voice Mode's **Usage and costs** section.
+Session Cost shows the agent subtotal, your charges by model, and a daily UTC breakdown.
+The combined amount is approximate. A plus sign marks incomplete pricing.
+Task-only expenses, such as dictation before task creation, are displayed separately
+and excluded from individual sessions. The agent's per-turn price, token counts,
+transcript measurements and shared Stats stay unchanged.

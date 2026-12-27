@@ -4,7 +4,7 @@
 // resolves the ACP transcript id server-side via the Host data API, runs
 // tokscale, and computes cost-per-turn. The whole
 // payload — total spend, cost/turn, per-model split, and the amber/red colour
-// thresholds — is produced backend-side; this bundle only renders it.
+// thresholds — is produced backend-side. Personal plugin estimates are added only for display.
 //
 // No build step, no bundled React: everything comes from the shared host.
 
@@ -66,6 +66,8 @@ var TRANSLATIONS = {
     loadCostError: "Couldn't load cost: {{error}}",
     openToLoadCost: "Open to load session cost",
     tokscaleUnavailable: "tokscale isn't available — set its command in Settings → Plugins → Session Cost.",
+    voice: "Voice", agentSubtotal: "Agent", taskOnly: "Task only · excluded from session",
+    estimatesFailed: "Personal estimates unavailable", dailyHistory: "Daily breakdown (UTC)", personalCosts: "My plugin estimates",
     noAgentTranscript: "No agent transcript for this session yet — run the agent first.",
     noRecordedUsage: "No recorded usage for this session yet.",
     turnCount_one: "{{count}} turn",
@@ -136,6 +138,8 @@ var TRANSLATIONS = {
     loadCostError: "Não foi possível carregar o custo: {{error}}",
     openToLoadCost: "Abra para carregar o custo da sessão",
     tokscaleUnavailable: "tokscale não está disponível — defina o comando em Definições → Plugins → Session Cost.",
+    voice: "Voz", agentSubtotal: "Agente", taskOnly: "Só tarefa · excluído da sessão",
+    estimatesFailed: "Estimativas pessoais indisponíveis", dailyHistory: "Detalhes por dia (UTC)", personalCosts: "As minhas estimativas de plugins",
     noAgentTranscript: "Ainda não existe uma transcrição do agente para esta sessão — execute o agente primeiro.",
     noRecordedUsage: "Ainda não há utilização registada para esta sessão.",
     turnCount_one: "{{count}} turno",
@@ -213,6 +217,7 @@ function fmtUSD(n, maxFrac) {
 
 function costText(data, value, maxFrac, t) {
   var partial = partialPrice(data);
+  if (!maxFrac && data.includes_estimates && displayPrice(data) < 0.01) maxFrac = 5;
   if (!partial && data.cost_known === false) return translate(t, "unavailable");
   var estimate = data.cost_is_estimate || data.includes_estimates || data.cost_basis === "estimated";
   return (estimate ? "≈" : "") + fmtUSD(partial ? data.priced_usd : value, maxFrac) + (partial ? "+" : "");
@@ -409,7 +414,7 @@ function costCard(h, d, t, status, refreshing) {
   }
 
   // Cost / turn — the headline secondary metric, computed server-side.
-  if (costKnown && d.turns > 0) {
+  if ((d.agent_cost_known ?? costKnown) && d.turns > 0) {
     rows.push(
       h(
         "div",
@@ -761,6 +766,93 @@ function validateCostResponse(data) {
   return data;
 }
 
+// Keep the agent measurement intact. Creation costs belong to the task
+// and are shown separately so summing sessions never repeats them.
+function useEstimates(host, task, session, opened, loaded) {
+  var pair = host.React.useState(null);
+  var key = task + "/" + session;
+  host.React.useEffect(function () {
+    if (!host.api.supportsCostEstimates || !task || !session) return;
+    var request;
+    function refresh() {
+      if (request) request.abort();
+      var controller = new AbortController();
+      request = controller;
+      var path = "cost-estimates?scope=session&taskId=" + encodeURIComponent(task) +
+        "&sessionId=" + encodeURIComponent(session);
+      host.api.fetch(path, {signal: controller.signal}).then(function (res) {
+        if (!res.ok) throw new Error();
+        return res.json();
+      }).then(function (items) {
+        if (!controller.signal.aborted) pair[1]({ key: key, items: items });
+      }).catch(function () {
+        if (!controller.signal.aborted) pair[1]({key:key, failed:true});
+      });
+    }
+    if (opened || loaded) refresh();
+    if (!opened && !loaded) return;
+    window.addEventListener("kandev:cost-estimates", refresh);
+    return function () {
+      window.removeEventListener("kandev:cost-estimates", refresh);
+      if (request) request.abort();
+    };
+  }, [key, opened, loaded]);
+  return pair[0] && pair[0].key === key ? pair[0] : null;
+}
+
+function estimatedTotal(agent, estimates) {
+  if (!estimates || !estimates.items || !agent || !agent.found) return agent;
+  var amount = 0, missing = 0;
+  estimates.items.forEach(function (item) {
+    if (item.taskOnly) return;
+    amount += item.nanoUsd;
+    missing += item.unpriced;
+  });
+  if (!amount && !missing) return agent;
+  var priced = displayPrice(agent);
+  if (!validNumber(priced) || (agent.cost_known === false && !partialPrice(agent))) return agent;
+  var total = priced + amount / 1e9;
+  return Object.assign({}, agent, {
+    cost: total, priced_usd: total, includes_estimates: true,
+    agent_cost_known: agent.cost_known !== false,
+    cost_known: agent.cost_known !== false && !missing,
+    unpriced_count: (agent.unpriced_count || 0) + missing,
+  });
+}
+
+function estimateRows(h, estimates, agent, t) {
+  if (!estimates) return null;
+  if (estimates.failed) return h("span", {className:"text-xs"}, translate(t,"estimatesFailed"));
+  if (!estimates.items.length) return null;
+  var totals = new Map();
+  estimates.items.forEach(function (item) {
+    var name = (item.taskOnly ? translate(t,"taskOnly") + " · " : "") +
+      (item.pluginId === "kandev-plugin-voice" ? translate(t,"voice") : item.pluginId) + " · " + item.model;
+    var row = totals.get(name) || { nano:0, unknown:0, count:0 };
+    row.nano += item.nanoUsd;
+    row.unknown += item.unpriced;
+    row.count += item.events;
+    totals.set(name, row);
+  });
+  function line(label, value) {
+    return h("div", {key:label, style:{display:"flex", gap:"12px", justifyContent:"space-between"}},
+      h("span", {style:{overflowWrap:"anywhere"}}, label), h("span", null, value));
+  }
+  return h("div", {style:{fontSize:"12px",display:"grid",gap:"4px"}},
+    agent && agent.found ? line(translate(t,"agentSubtotal"), costText(agent,agent.cost,5,t)) : null,
+    h("strong",null,translate(t,"personalCosts")),
+    Array.from(totals, function (entry) {
+      var row = entry[1];
+      return line(entry[0], row.unknown === row.count ? translate(t,"unavailable")
+        : "≈" + fmtUSD(row.nano / 1e9,5) + (row.unknown ? "+" : ""));
+    }),
+    h("details",null,h("summary",{style:{cursor:"pointer"}},translate(t,"dailyHistory")),
+      h("div",{style:{maxHeight:"140px",overflowY:"auto"}}, estimates.items.map(function (item) {
+        return line(item.day + " · " + item.pluginId + " · " + item.model + (item.taskOnly ? " · " + translate(t,"taskOnly") : ""),
+          item.unpriced === item.events ? translate(t,"unavailable") : "≈" + fmtUSD(item.nanoUsd / 1e9,5) + (item.unpriced ? "+" : ""));
+      }))));
+}
+
 function makeSessionCostAction(host) {
   var React = host.React;
   var h = host.jsx;
@@ -1097,7 +1189,10 @@ function makeSessionCostAction(host) {
       [visibleOpen, activeSession, visibleState.pending, visibleState.loading],
     );
 
-    var loaded = visibleState.data;
+    var estimates = useEstimates(host, ctx.taskId, activeSession, visibleOpen, !visibleOpen && Boolean(visibleState.data));
+    var agent = visibleState.data;
+    var loaded = estimatedTotal(agent, estimates);
+    visibleState = Object.assign({}, visibleState, {data:loaded});
     var iconColor = loaded && loaded.found && (loaded.cost_known !== false || partialPrice(loaded)) ? tierColor(displayPrice(loaded), loaded.warn_threshold, loaded.high_threshold) : undefined;
     var hasInlineCost = loaded && loaded.found && (loaded.cost_known !== false || partialPrice(loaded)) && !(loaded.tokscale && loaded.tokscale.installed === false);
 
@@ -1207,6 +1302,7 @@ function makeSessionCostAction(host) {
             ),
           },
           tooltipBody(h, ui, visibleState, t, translation && translation.locale),
+          estimateRows(h, estimates, agent, t),
           visiblePinned
             ? (function () {
                 var failed =
