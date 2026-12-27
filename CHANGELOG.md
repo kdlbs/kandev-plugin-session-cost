@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0] - 2026-12-27
+
+### Changed
+
+- feat: show personal plugin estimates in session cost (#33) (0f458fa)
+
+
 ## [0.15.0] - 2026-12-27
 
 ### Changed
