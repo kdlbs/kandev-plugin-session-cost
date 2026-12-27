@@ -12,7 +12,7 @@ pub(super) async fn read(
 ) -> Result<Response, Error> {
     validate_request(&request)?;
     if request.claim_stream_version.is_none() {
-        return read_sources_with_spool(request, spool).await;
+        return read_sources_in(request, spool, Some(scratch)).await;
     }
     let (codex, others): (Vec<_>, Vec<_>) = request
         .targets
