@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.0] - 2026-12-27
+
+### Changed
+
+- fix: show live session cost while saved usage is pending (#32) (1833e04)
+- test: isolate session usage reader timeout from host preflight (#31) (a29e2e9)
+
+
 ## [0.14.0] - 2026-12-27
 
 ### Changed
