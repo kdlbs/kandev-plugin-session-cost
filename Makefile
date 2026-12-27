@@ -16,7 +16,7 @@ HOST_READER_BUILD := $(RUST_TARGET_DIR)/release/session-cost-source-reader$(shel
 
 ## Build the pinned source reader and plugin binary for this machine.
 build: sdk-check reader-host
-	scripts/build-plugin.sh "$(shell go env GOOS)" "$(shell go env GOARCH)" "$(HOST_READER)" "$(BIN)"
+	scripts/build-plugin.sh "$(shell go env GOOS)" "$(shell go env GOARCH)" "$(HOST_READER)" "$(BIN)" --debug
 
 ## Build the pinned Rust reader for this machine and stage it for embedding.
 reader-host:

@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 4 ]; then
-	printf '%s\n' 'usage: build-plugin.sh GOOS GOARCH READER_BINARY OUTPUT' >&2
+if [ "$#" -ne 4 ] && ! { [ "$#" -eq 5 ] && [ "$5" = --debug ]; }; then
+	printf '%s\n' 'usage: build-plugin.sh GOOS GOARCH READER_BINARY OUTPUT [--debug]' >&2
 	exit 2
 fi
 
@@ -25,4 +25,9 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 cp "$reader_binary" "$asset_path"
-GOOS=$goos GOARCH=$goarch go build -trimpath -ldflags="-s -w" -tags source_reader_embed -o "$output" ./server
+if [ "${5-}" = --debug ]; then
+	set --
+else
+	set -- -trimpath -ldflags="-s -w"
+fi
+GOOS=$goos GOARCH=$goarch go build "$@" -tags source_reader_embed -o "$output" ./server
