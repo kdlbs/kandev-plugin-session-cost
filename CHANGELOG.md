@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0] - 2026-12-27
+
+### Changed
+
+- fix(packaging): shrink Session Cost binaries and verify full archive installation (#30) (5deb99b)
+
+
 ## [0.13.0] - 2026-12-27
 
 ### Changed
