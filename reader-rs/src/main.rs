@@ -1577,6 +1577,57 @@ mod tests {
     }
 
     #[test]
+    fn ownership_claims_cover_cursor_usage_cache() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let cache = root.path.join("config").join("cursor-cache");
+        fs::create_dir_all(&cache).expect("create Cursor cache");
+        fs::create_dir_all(&home).expect("create home");
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", root.path.join("config").as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        let row = serde_json::json!({"conversationId":ID,"usageEventId":"event-1","model":"gpt-5","timestamp":"1798280973158","tokenUsage":{"inputTokens":10,"outputTokens":5,"totalCents":25.0}});
+        fs::write(
+            cache.join("usage.json"),
+            serde_json::json!({"usageEventsDisplay":[row]}).to_string(),
+        )
+        .expect("write Cursor cache");
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        let mut source = target("cursor-0", ID);
+        source.client = "cursor".into();
+        source.ownership_source_handle = super::source_handle(&namespace_key, ID);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let response = runtime
+            .block_on(super::history::read(
+                Request {
+                    provider: String::new(),
+                    metadata_only: true,
+                    claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+                    namespace_key,
+                    claim_output_path: None,
+                    discovery_entry_limit: None,
+                    targets: vec![source],
+                },
+                None,
+                &root.path,
+            ))
+            .expect("read Cursor inventory");
+        assert_eq!(
+            response.targets["cursor-0"].status,
+            super::TargetStatus::Ready
+        );
+    }
+
+    #[test]
     fn ownership_claim_read_preserves_source_order_and_all_bindings() {
         let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
         let root = TestDir::new();

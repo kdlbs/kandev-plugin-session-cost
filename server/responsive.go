@@ -11,6 +11,7 @@ import (
 
 // Close cancels all process-owned work before the signal handler exits.
 func (p *plugin) Close() {
+	p.cursor.close()
 	p.usageCleanupMu.Lock()
 	p.usageCleanupClosed = true
 	if p.usageCleanupCancel != nil {
@@ -166,7 +167,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 			// publishing in the background while showing a scoped estimate.
 			if canEstimate && !indexed.Found && (indexed.ReportState == reportStatePending || indexed.ReportError == reportErrorFailed || indexed.ReportError == reportErrorTimeout) {
 				switch provider {
-				case "codex", "claude", "opencode", "copilot":
+				case "codex", "claude", "opencode", "copilot", cursorClient:
 					estimate, err := p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, indexed, false, refresh, warn, high)
 					if err != nil {
 						return nil, err
@@ -277,7 +278,18 @@ func (p *plugin) indexedSessionUsage(workspace string, session pluginsdk.Session
 	if p.ownershipCoordinator().hasScope(scope) {
 		return pending()
 	}
-	if !refresh {
+	outdated := false
+	if client == cursorClient {
+		syncing, syncedAt := p.cursor.state()
+		// Reading now would publish the cache from before this sync. A later
+		// poll queues the read.
+		if syncing {
+			return pending()
+		}
+		last, ok := p.recentRefresh(scope)
+		outdated = savedAt.Before(syncedAt) && (!ok || last.at.Before(syncedAt))
+	}
+	if !refresh && !outdated {
 		if last, ok := p.recentRefresh(scope); ok {
 			if last.code != "" && !savedAt.After(last.at) {
 				failed := p.canonicalReadFailure(session.ID, warn, high)

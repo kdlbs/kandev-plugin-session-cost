@@ -69,6 +69,7 @@ type plugin struct {
 	refreshIndex       map[string]refreshObservation
 	adapter            usageAdapter
 	importWait         func(context.Context) bool
+	cursor             cursorSync
 	collectorMu        sync.Mutex
 	collectorStarted   bool
 	collectorCancel    context.CancelFunc
@@ -182,7 +183,9 @@ type sessionCostResponse struct {
 	ProjectionPending           bool   `json:"projection_pending,omitempty"`
 	PendingProjectionGeneration string `json:"pending_projection_generation,omitempty"`
 	LiveEstimate                bool   `json:"live_estimate,omitempty"`
-	EstimateReason              string `json:"estimate_reason,omitempty"`
+	// CursorSync is set only for Cursor sessions.
+	CursorSync     *cursorSyncInfo `json:"cursor_sync,omitempty"`
+	EstimateReason string          `json:"estimate_reason,omitempty"`
 
 	genuinePreparation bool
 }
@@ -255,6 +258,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		}
 		return nil, err
 	}
+	cursor := p.cursorSyncForSession(ctx, req.Context.TaskID, req.Context.SessionID, body.Refresh)
 	response, err := p.responsiveSessionUsage(ctx, req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID, body.Refresh)
 	if err != nil {
 		if accessStatus := canonicalAccessStatus(err); accessStatus != 0 {
@@ -262,6 +266,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		}
 		return nil, err
 	}
+	applyCursorSync(response, cursor)
 	return sessionCostActionResponse(response)
 }
 

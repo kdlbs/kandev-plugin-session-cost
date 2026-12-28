@@ -222,11 +222,34 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-Live estimates support local Codex, Claude Code, OpenCode and Copilot CLI sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
+Live estimates support local Codex, Claude Code, OpenCode, Copilot CLI and Cursor sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
 The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
 Missing or unsupported transcripts return availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
 
-For collection and import, the plugin maps the launch-time registry ID to a Tokscale client, not a model provider. For example, `copilot-acp` maps to `copilot`, `kilocode-acp` to `kilo`, and `mistral-vibe-acp` to `vibe`. Codex retains its rollout reader. Other clients use a local, offline Tokscale scan filtered to the clients in the inventory batch. Only exact client and external session ID matches are staged as usage claims in the private temporary directory. A matching client name alone does not establish coverage. Cursor, Trae and standalone Antigravity ACP are not assumed to use IDE records.
+For collection and import, the plugin maps the launch-time registry ID to a Tokscale client, not a model provider. For example, `copilot-acp` maps to `copilot`, `kilocode-acp` to `kilo`, and `mistral-vibe-acp` to `vibe`. Codex retains its rollout reader. Other clients use a local, offline Tokscale scan filtered to the clients in the inventory batch. Only exact client and external session ID matches are staged as usage claims in the private temporary directory. A matching client name alone does not establish coverage. Trae and standalone Antigravity ACP are not assumed to use IDE records. Cursor is covered as described in [Cursor sessions](#cursor-sessions).
+
+### Cursor sessions
+
+Cursor keeps no local usage transcript. Session Cost reads the cache that
+Tokscale downloads from Cursor's dashboard API, and matches each event's
+`conversationId` with the ACP session ID. Log in once on the Kandev machine:
+
+```bash
+npx tokscale@4.23.0 cursor login
+```
+
+- A hover, focus or click shows the cached cost at once. If the cache is more
+  than 60 seconds old, the plugin runs `<tokscale command> cursor sync` in the
+  background and the open popover updates when it ends. **Refresh** syncs
+  regardless of age.
+- The sync is a network request to Cursor with your Tokscale login. One runs at
+  a time, and a failed sync is not retried for 60 seconds.
+- With statistics collection on, each pass that includes a Cursor session syncs
+  first if the cache is stale. With it off, only your interaction starts a sync.
+- Amounts are marked `≈`. They are Cursor's metered token cost, which can differ
+  from the amount charged to your plan.
+- Only the Cursor account logged in to Tokscale is covered. A request appears
+  after Cursor records it and a later sync downloads it.
 
 This background path can populate costs for clients such as Pi without a dedicated live adapter. The first amount appears after collection and Host publication. With history off there is no persistent index or client-wide scan: only bounded live adapters are available.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.

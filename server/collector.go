@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -351,6 +353,7 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 		workspaces = append(workspaces, workspaceID)
 	}
 	sort.Strings(workspaces)
+	cursorSynced := false
 	for _, workspaceID := range workspaces {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -385,6 +388,10 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 					StartDay: date, EndDay: date, SourceTimezone: zone,
 				})
 			}
+		}
+		if !cursorSynced && slices.Contains(slices.Collect(maps.Values(clients)), cursorClient) {
+			p.waitCursorSync(ctx)
+			cursorSynced = true
 		}
 		stream, err := p.collectOwnershipUsageOnSnapshotWithReconstruction(ctx, workspaceID, nil, nil, admittedBindings,
 			usageCoverage{}, coverageOverrides, false, reportPriorityCollector, reportTimeout, &sourceOwnershipReconstruction{Clients: clients})

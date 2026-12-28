@@ -617,6 +617,43 @@ test("per-model token columns align left, center, and right", async () => {
   assert.match(view.text(), /In 200KOut 11\.7KCache 300K/);
 });
 
+test("Cursor costs are approximate, show their sync time, and explain sync problems", async () => {
+  const synced = { synced_at: "2026-12-28T08:00:00Z" };
+  const view = createActionHarness({ action: true });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost: 0.09, cost_is_estimate: true, cursor_sync: synced }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text, "≈$0.09");
+  assert.match(view.text(), /Cursor token cost\. Synced .*2026/);
+  assert.doesNotMatch(view.text(), /Tokscale model cost estimate/);
+
+  const failed = createActionHarness({ action: true });
+  failed.trigger().props.onClick();
+  failed.requests[0].resolve(costResponse({ cursor_sync: { ...synced, problem: "sync_failed" } }));
+  await flushPromises();
+  assert.match(failed.text(), /Couldn't sync Cursor usage/);
+
+  for (const [locale, pattern] of [["en", /tokscale cursor login/], ["pt-pt", /Inicie sessão no Cursor/]]) {
+    const loggedOut = createActionHarness({ action: true, locale });
+    loggedOut.trigger().props.onClick();
+    loggedOut.requests[0].resolve(costResponse({ found: false, cost: 0, turns: 0, input: 0, output: 0, cursor_sync: { problem: "login_required" } }));
+    await flushPromises();
+    assert.match(loggedOut.text(), pattern);
+  }
+});
+
+test("a missing Cursor login is explained instead of a missing transcript", async () => {
+  const empty = { found: false, cost: 0, turns: 0, input: 0, output: 0, report_state: "failed", report_error: "source_missing", compatibility: "source_missing", acp_session_id: "" };
+  for (const [sync, pattern] of [[{ problem: "login_required" }, /tokscale cursor login/], [{}, /No recorded usage/]]) {
+    const view = createActionHarness({ action: true });
+    view.trigger().props.onClick();
+    view.requests[0].resolve(costResponse({ ...empty, cursor_sync: sync }));
+    await flushPromises();
+    assert.match(view.text(), pattern);
+    assert.doesNotMatch(view.text(), /transcript/);
+  }
+});
+
 test("second tap closes without loading and reopening rechecks saved usage", async () => {
   const view = createActionHarness();
 

@@ -22,6 +22,12 @@ pub(super) fn read(request: &Request, pricing: &PricingService) -> Result<Respon
             &provider_root("XDG_DATA_HOME", home.join(".local/share")).join("opencode/opencode.db"),
             id,
         ),
+        "cursor" => cursor(
+            &provider_root("TOKSCALE_CONFIG_DIR", home.join(".config/tokscale"))
+                .join("cursor-cache"),
+            id,
+            pricing,
+        ),
         _ => Err("unsupported provider".into()),
     };
     let (status, lifetime) = match entries {
@@ -116,6 +122,62 @@ fn copilot(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>
     aggregate_file(&path, before, id, pricing, || {
         tokscale_core::sessions::copilot_session_state::parse_copilot_session_state_file(&path)
     })
+}
+
+// Cursor keeps no local transcript. Tokscale's synced usage caches key each
+// event by conversation ID, which is the ACP session ID. `tokscale cursor sync`
+// owns the network access; this only reads what it saved.
+fn cursor(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+    if normalize_uuid(id).is_none() {
+        return Err("invalid session".into());
+    }
+    match root.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Err("invalid usage cache".into()),
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("usage")
+            || !name.ends_with(".json")
+            || name.starts_with("usage.backup")
+        {
+            continue;
+        }
+        let meta = entry.path().symlink_metadata()?;
+        if !meta.is_file() || meta.len() > MAX_CLAIM_SPOOL_BYTES {
+            return Err("invalid usage cache".into());
+        }
+        paths.push(entry.path());
+    }
+    paths.sort();
+    let mut result = HashMap::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        // Sync replaces a cache atomically, so one read sees one version.
+        for mut m in tokscale_core::sessions::cursor::parse_cursor_file_deduped(&path) {
+            if m.session_id.as_str() != id {
+                continue;
+            }
+            if let Some(key) = &m.dedup_key {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+            }
+            let priced = if m.cost_source == CostSource::ProviderReported {
+                true
+            } else {
+                let estimate = pricing.estimate_message(&m);
+                m.cost = estimate.cost;
+                estimate.coverage
+            };
+            add_message(&mut result, &m, None, priced);
+        }
+    }
+    Ok(finish(result))
 }
 
 fn aggregate_file(
@@ -248,6 +310,55 @@ mod tests {
         fs::create_dir(root.join("b")).unwrap();
         fs::copy(&file, root.join("b").join(format!("{id}.jsonl"))).unwrap();
         assert!(claude(&root, id, 100, &pricing).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn cursor_reads_only_the_authorized_conversation() {
+        let pricing = PricingService::new(HashMap::new(), HashMap::new());
+        let id = "00000000-0000-7000-8000-000000000001";
+        let root = std::env::temp_dir().join(format!(
+            "cost-cursor-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(cursor(&root, id, &pricing).unwrap().is_empty());
+        fs::create_dir_all(root.join("archive")).unwrap();
+        let event = |conversation: &str, event: &str, cents: f64| serde_json::json!({"conversationId":conversation,"usageEventId":event,"model":"gpt-5","timestamp":"1798280973158","chargedCents":1.0,"tokenUsage":{"inputTokens":10,"outputTokens":5,"cacheReadTokens":2,"totalCents":cents}});
+        let write = |name: &str, rows: Vec<serde_json::Value>| {
+            fs::write(
+                root.join(name),
+                serde_json::json!({"usageEventsDisplay":rows}).to_string(),
+            )
+            .unwrap();
+        };
+        write(
+            "usage.json",
+            vec![event(id, "a", 25.0), event("other", "b", 900.0)],
+        );
+        // A second account cache repeats one event and adds another.
+        write(
+            "usage.second.json",
+            vec![event(id, "a", 25.0), event(id, "c", 50.0)],
+        );
+        write("usage.backup.json", vec![event(id, "d", 900.0)]);
+        write("archive/usage.json", vec![event(id, "e", 900.0)]);
+        let rows = cursor(&root, id, &pricing).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message_count, 2);
+        assert_eq!(rows[0].input, 20);
+        assert_eq!(rows[0].client, "cursor");
+        assert!((rows[0].cost - 0.75).abs() < 1e-9);
+        assert!(rows[0].price_coverage_complete);
+        assert!(cursor(&root, "../", &pricing).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("usage.json"), root.join("usage.link.json"))
+                .unwrap();
+            assert!(cursor(&root, id, &pricing).is_err());
+        }
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
