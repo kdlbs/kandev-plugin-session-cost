@@ -66,8 +66,10 @@ type plugin struct {
 	ownershipMu        sync.Mutex
 	ownershipReports   *reportCoordinator
 	ownershipClosed    bool
+	refreshIndex       map[string]refreshObservation
 	adapter            usageAdapter
 	importWait         func(context.Context) bool
+	cursor             cursorSync
 	collectorMu        sync.Mutex
 	collectorStarted   bool
 	collectorCancel    context.CancelFunc
@@ -127,6 +129,7 @@ func (p *plugin) startUsageWorkers() {
 // sessionCostResponse is the authenticated session-usage action payload the
 // chat-toolbar UI renders in its hover popover.
 type sessionCostResponse struct {
+	priceSummary
 	GeneratedAt string        `json:"generated_at"`
 	ReportState string        `json:"report_state,omitempty"`
 	ReportError string        `json:"report_error,omitempty"`
@@ -180,12 +183,15 @@ type sessionCostResponse struct {
 	ProjectionPending           bool   `json:"projection_pending,omitempty"`
 	PendingProjectionGeneration string `json:"pending_projection_generation,omitempty"`
 	LiveEstimate                bool   `json:"live_estimate,omitempty"`
-	EstimateReason              string `json:"estimate_reason,omitempty"`
+	// CursorSync is set only for Cursor sessions.
+	CursorSync     *cursorSyncInfo `json:"cursor_sync,omitempty"`
+	EstimateReason string          `json:"estimate_reason,omitempty"`
 
 	genuinePreparation bool
 }
 
 type sessionModel struct {
+	priceSummary
 	TokenAmounts tokenDisplay `json:"token_amounts,omitempty"`
 	CostKnown    *bool        `json:"cost_known,omitempty"`
 	Currency     string       `json:"currency,omitempty"`
@@ -252,6 +258,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		}
 		return nil, err
 	}
+	cursor := p.cursorSyncForSession(ctx, req.Context.TaskID, req.Context.SessionID, body.Refresh)
 	response, err := p.responsiveSessionUsage(ctx, req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID, body.Refresh)
 	if err != nil {
 		if accessStatus := canonicalAccessStatus(err); accessStatus != 0 {
@@ -259,6 +266,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		}
 		return nil, err
 	}
+	applyCursorSync(response, cursor)
 	return sessionCostActionResponse(response)
 }
 
@@ -297,7 +305,8 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 		Coverage:        "missing",
 		CostKnown:       true,
 	}
-	response.ACPSessionID = p.resolveACPSessionID(ctx, taskID, activeSessionID)
+	transcript, client := p.sessionSource(ctx, taskID, activeSessionID)
+	response.ACPSessionID = transcript
 	if response.ACPSessionID == "" {
 		return &response, nil
 	}
@@ -305,7 +314,7 @@ func (p *plugin) calculateSessionCostInScope(ctx context.Context, workspaceID, t
 	if err != nil {
 		return p.unavailableSource(nil, activeSessionID, warn, high, err), nil
 	}
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, response.ACPSessionID, false)
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, response.ACPSessionID, false, client)
 	if ctx.Err() == nil {
 		revalidated, revalidateErr := p.currentSourceTarget(ctx, workspaceID, taskID, activeSessionID, response.ACPSessionID)
 		if revalidateErr != nil {
@@ -403,18 +412,15 @@ func (p *plugin) sessionUsage(ctx context.Context, workspaceID, taskID, sessionI
 		return saved, nil
 	}
 	if p.collectionEnabled(ctx) && p.ownershipSourceReady(ctx) {
-		transcript := p.resolveACPSessionID(ctx, taskID, sessionID)
-		if transcript == "" {
+		transcript, client := p.sessionSource(ctx, taskID, sessionID)
+		if transcript == "" || client == "unsupported" {
 			return p.unavailableSource(saved, sessionID, warn, high, errUsageSourceUnavailable), nil
 		}
 		target, targetErr := p.resolveUsageTarget(ctx, workspaceID, taskID, sessionID, transcript)
 		if targetErr != nil {
 			return p.unavailableSource(saved, sessionID, warn, high, targetErr), nil
 		}
-		if p.ownershipRefreshActive(workspaceID, target.SubjectBinding) {
-			return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
-		}
-		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target); writeErr != nil {
+		if writeErr := p.enqueueOwnershipRefresh(workspaceID, &target, client); writeErr != nil {
 			return p.unavailableSource(saved, sessionID, warn, high, writeErr), nil
 		}
 		return p.ownershipRefreshPendingResponse(saved, hasSaved, sessionID, warn, high), nil
@@ -522,11 +528,14 @@ func responseFromSaved(items []pluginsdk.SessionUsageMeasurement, sessionID stri
 			modelOrder = append(modelOrder, key)
 		}
 		modelRows[key] = append(modelRows[key], item)
-		if item.CollectedAt != "" && item.CollectedAt > response.LastRefresh {
+		stamp, err := time.Parse(time.RFC3339Nano, item.CollectedAt)
+		previous, prevErr := time.Parse(time.RFC3339Nano, response.LastRefresh)
+		if err == nil && (prevErr != nil || stamp.After(previous)) || err != nil && prevErr != nil && item.CollectedAt > response.LastRefresh {
 			response.LastRefresh = item.CollectedAt
 		}
 	}
 	amounts := savedMetricAmounts(items)
+	response.priceSummary = amounts.priceSummary
 	response.applyTokenDisplay(amounts.tokens)
 	response.Cost, response.CostKnown = amounts.cost, amounts.costKnown
 	response.Currency, response.CostBasis = amounts.currency, amounts.basis
@@ -534,7 +543,7 @@ func responseFromSaved(items []pluginsdk.SessionUsageMeasurement, sessionID stri
 		amounts := savedMetricAmounts(modelRows[key])
 		known := amounts.costKnown
 		response.Models = append(response.Models, sessionModel{
-			TokenAmounts: amounts.tokens, CostKnown: &known, Currency: amounts.currency, CostBasis: amounts.basis, ExactCost: amounts.exactCost,
+			priceSummary: amounts.priceSummary, TokenAmounts: amounts.tokens, CostKnown: &known, Currency: amounts.currency, CostBasis: amounts.basis, ExactCost: amounts.exactCost,
 			Model: key.model, Provider: key.provider, Cost: amounts.cost,
 			Input: displayInt64(amounts.tokens["input"]), Output: displayInt64(amounts.tokens["output"]),
 			CacheRead: displayInt64(amounts.tokens["cache_read"]), CacheWrite: displayInt64(amounts.tokens["cache_write"]),
@@ -615,9 +624,18 @@ func responsePresenceForModel(response *sessionCostResponse, model sessionModel)
 // returns "" when the Host is unavailable, the capability is denied, or the
 // agent has not reported a transcript id yet.
 func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionID string) string {
+	id, _ := p.sessionSource(ctx, taskID, activeSessionID)
+	return id
+}
+func (p *plugin) sessionSource(ctx context.Context, taskID, activeSessionID string) (string, string) {
+	s := p.sourceSession(ctx, taskID, activeSessionID)
+	return s.ACPSessionID, sessionClient(s)
+}
+
+func (p *plugin) sourceSession(ctx context.Context, taskID, activeSessionID string) pluginsdk.Session {
 	host := p.Host()
 	if host == nil || activeSessionID == "" {
-		return ""
+		return pluginsdk.Session{}
 	}
 	filter := pluginsdk.SessionFilter{}
 	if taskID != "" {
@@ -629,11 +647,11 @@ func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionI
 		sessions, info, err := host.Sessions().List(ctx, filter, page)
 		if err != nil {
 			log.Printf("resolving acp session id: %v", err)
-			return ""
+			return pluginsdk.Session{}
 		}
 		for _, s := range sessions {
 			if s.ID == activeSessionID {
-				return s.ACPSessionID
+				return s
 			}
 		}
 		if info == nil || !info.HasMore || info.NextCursor == "" {
@@ -641,7 +659,7 @@ func (p *plugin) resolveACPSessionID(ctx context.Context, taskID, activeSessionI
 		}
 		page.Cursor = info.NextCursor
 	}
-	return ""
+	return pluginsdk.Session{}
 }
 
 func (p *plugin) configuredCommand(ctx context.Context) string {
@@ -736,6 +754,8 @@ type sessionModelEntry struct {
 	PriceCoverageComplete *bool `json:"priceCoverageComplete,omitempty"`
 	TokenCoverageComplete *bool `json:"tokenCoverageComplete,omitempty"`
 	costValue             *int64
+	PricedUSD             *float64 `json:"pricedUsd,omitempty"`
+	pricedAmount          *int64
 	Cost                  float64 `json:"cost"`
 
 	presenceRecorded    bool
@@ -778,6 +798,13 @@ func (e *sessionModelEntry) UnmarshalJSON(data []byte) error {
 		e.costValue, err = parseUSDAmount(string(fields["cost"]))
 		if err != nil {
 			return fmt.Errorf("parsing tokscale cost: %w", err)
+		}
+	}
+	if hasJSONValue(fields, "pricedUsd") {
+		var err error
+		e.pricedAmount, err = parseUSDAmount(string(fields["pricedUsd"]))
+		if err != nil {
+			return fmt.Errorf("parsing priced usage subtotal: %w", err)
 		}
 	}
 	for _, v := range []int64{e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Reasoning, e.MessageCount} {

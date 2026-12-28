@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/kdlbs/kandev/pluginsdk"
@@ -157,6 +158,16 @@ func (p *plugin) usageEstimateDuringPreparation(
 	refresh bool,
 	warn, high float64,
 ) (*sessionCostResponse, error) {
+	return p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, saved, refresh, false, warn, high)
+}
+
+func (p *plugin) usageEstimateForPendingUsage(
+	ctx context.Context,
+	workspaceID, taskID, sessionID string,
+	saved *sessionCostResponse,
+	refresh, cachedOnly bool,
+	warn, high float64,
+) (*sessionCostResponse, error) {
 	base := preparingUsageBase(saved)
 	if base.WarnThreshold == 0 {
 		base.WarnThreshold = warn
@@ -175,7 +186,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 		}
 		return preparingUsageUnavailable(base, estimateReasonPreparing), nil
 	}
-	transcript := p.resolveACPSessionID(ctx, taskID, sessionID)
+	transcript, provider := p.sessionSource(ctx, taskID, sessionID)
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return base, nil
@@ -206,6 +217,11 @@ func (p *plugin) usageEstimateDuringPreparation(
 	if entry, epoch, ok := p.lookupUsageEstimateEntry(key, workspaceID, taskID, sessionID, target.SubjectBinding, transcript, now, refresh); ok {
 		return p.finishUsageEstimate(ctx, base, entry, epoch, workspaceID, taskID, sessionID, transcript, target, warn, high)
 	}
+	// Retry queues a publication read. Keep a still-authorized cached
+	// estimate without starting a competing transcript read.
+	if cachedOnly {
+		return base, nil
+	}
 	p.estimateMu.Lock()
 	if p.estimateInFlight[key] {
 		p.estimateMu.Unlock()
@@ -223,7 +239,7 @@ func (p *plugin) usageEstimateDuringPreparation(
 		p.estimateMu.Unlock()
 	}()
 
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh, provider)
 	if reason != "" {
 		if reason == estimateReasonCanceled {
 			return base, nil
@@ -436,7 +452,7 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 	case estimateReasonNoTranscript:
 		response.ReportError = "source_missing"
 		response.Compatibility = "source_missing"
-		response.Error = "no readable local transcript was found for this session"
+		response.Error = "no readable local agent transcript was found for this session"
 	case estimateReasonSourceUnavailable:
 		response.ReportError = "source_unsupported"
 		response.Compatibility = "source_unsupported"
@@ -472,7 +488,65 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 	return &response
 }
 
-func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool) ([]sessionModelEntry, InstallStatus, time.Time, string) {
+func sessionClient(session pluginsdk.Session) string {
+	// Older SDKs expose only the launch-time display name, not the registry ID.
+	if client := registryClient(session); client != "" {
+		return client
+	}
+	return estimateProvider(session.AgentDisplayName)
+}
+
+func registryClient(value any) string {
+	source, ok := value.(interface{ RegistryID() string })
+	if !ok || source.RegistryID() == "" {
+		return ""
+	}
+	id := strings.ToLower(strings.TrimSpace(source.RegistryID()))
+	if client := estimateProvider(id); client != "unsupported" {
+		return client
+	}
+	if strings.HasSuffix(id, "-acp") || id == "" {
+		return "unsupported"
+	}
+	// The embedded Tokscale registry validates other exact client IDs.
+	return id
+}
+
+func estimateProvider(name string) string {
+	id := strings.ToLower(strings.TrimSpace(name))
+	switch id {
+	case "claude code", "claude", "claude-code", "claude-acp":
+		return "claude"
+	case "opencode", "open code", "opencode-acp":
+		return "opencode"
+	case "codex", "openai codex", "codex cli", "codex app server", "codex-app-server", "codex-acp":
+		return "codex"
+	case "github copilot", "copilot cli", "copilot":
+		return "copilot"
+	case "auggie":
+		return "augment"
+	case "kilocode", "kilocode-acp":
+		return "kilo"
+	case "devin", "devin-acp":
+		return "devin-cli"
+	case "mistral vibe", "mistral-vibe-acp":
+		return "vibe"
+	case "amp", "droid", "gemini", "goose", "grok", "hermes", "kimi", "kiro", "muse", "omp", "pi", "qoder", "qwen", "zcode":
+		return id
+	case "cursor", "cursor-acp":
+		// Cursor's usage events carry the ACP session ID as conversationId.
+		return cursorClient
+	case "antigravity-acp", "trae-acp":
+		// The corresponding IDE clients do not establish ACP session identity.
+		return "unsupported"
+	default:
+		if client, ok := strings.CutSuffix(id, "-acp"); ok && client != "" {
+			return client
+		}
+		return "unsupported"
+	}
+}
+func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCollectionTargetV1, transcript string, refresh bool, provider string) ([]sessionModelEntry, InstallStatus, time.Time, string) {
 	if target.ExternalSessionID == nil || *target.ExternalSessionID != transcript {
 		return nil, InstallStatus{}, time.Time{}, estimateReasonScopeChanged
 	}
@@ -499,7 +573,10 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 	}
 	// Reuse a fresh matching in-memory report before launching the bounded
 	// reader, unless the caller explicitly asked for a refresh.
-	if matched, tokscale, generatedAt, ok := p.matchingToolbarEstimate(transcript, p.now(), refresh); ok {
+	if provider == "" || provider == "unsupported" {
+		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable
+	}
+	if matched, tokscale, generatedAt, ok := p.matchingToolbarEstimate(transcript, p.now(), refresh); ok && provider == "codex" {
 		return matched, tokscale, generatedAt, ""
 	}
 	budget := p.hostRead
@@ -515,7 +592,7 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		embeddedSourceReader,
 		false,
 		1,
-		estimateDiscoveryEntryLimit,
+		estimateDiscoveryEntryLimit, provider,
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -550,6 +627,10 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		}
 		return entries, InstallStatus{Installed: true}, p.now(), ""
 	case sourceTargetMissing:
+		// Cursor has no transcript to miss; its usage is not synced yet.
+		if provider == cursorClient {
+			return nil, InstallStatus{Installed: true}, p.now(), ""
+		}
 		return nil, InstallStatus{}, time.Time{}, estimateReasonNoTranscript
 	case sourceTargetUnsupported:
 		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable

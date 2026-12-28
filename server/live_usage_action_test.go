@@ -29,6 +29,7 @@ func TestSessionUsageActionLiveWithoutHistory(t *testing.T) {
 				},
 			})
 			host.config[configKeyCollect] = collect
+			host.sessions[0].AgentDisplayName = "Claude Code"
 			transcript := "00000000-0000-7000-8000-000000000001"
 			var runs atomic.Int32
 			p.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -38,6 +39,7 @@ func TestSessionUsageActionLiveWithoutHistory(t *testing.T) {
 				require.NoError(t, err)
 				var sourceRequest sourceReaderRequest
 				require.NoError(t, json.Unmarshal(body, &sourceRequest))
+				require.Equal(t, "claude", sourceRequest.Provider)
 				require.False(t, sourceRequest.MetadataOnly)
 				require.Equal(t, estimateDiscoveryEntryLimit, sourceRequest.DiscoveryEntryLimit,
 					"history-off estimates bound directory discovery explicitly")

@@ -1,3 +1,5 @@
+mod history;
+mod scoped;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -38,6 +40,8 @@ static PARSED_SOURCE_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 #[serde(rename_all = "camelCase")]
 struct Request {
     #[serde(default)]
+    provider: String,
+    #[serde(default)]
     metadata_only: bool,
     #[serde(default)]
     claim_stream_version: Option<u32>,
@@ -53,6 +57,8 @@ struct Request {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Target {
+    #[serde(default)]
+    client: String,
     key: String,
     transcript_id: String,
     #[serde(default)]
@@ -140,6 +146,8 @@ struct Entry {
     // known pricing, so readers report unknown cost rather than a zero.
     cost: f64,
     price_coverage_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priced_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -234,6 +242,7 @@ struct Aggregate {
     first_client: String,
     cost: f64,
     price_incomplete: bool,
+    has_priced_usage: bool,
     token_overflowed: bool,
 }
 
@@ -247,7 +256,7 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request_path = std::env::args_os().nth(1).ok_or("request file required")?;
     let mut input = Vec::new();
-    fs::File::open(request_path)?
+    fs::File::open(&request_path)?
         .take(MAX_REQUEST_BYTES + 1)
         .read_to_end(&mut input)?;
     if input.len() as u64 > MAX_REQUEST_BYTES {
@@ -268,7 +277,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let response = match runtime.block_on(read_sources_with_spool(request, claim_spool)) {
+    let scratch = Path::new(&request_path)
+        .parent()
+        .ok_or("missing reader directory")?;
+    let response = match runtime.block_on(history::read(request, claim_spool, scratch)) {
         Ok(response) => response,
         Err(error) => {
             if let Some(path) = claim_spool_path {
@@ -289,6 +301,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn open_claim_spool(path: &Path) -> io::Result<File> {
+    create_private_file(path)
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -350,6 +366,60 @@ async fn read_sources_with_spool(
     request: Request,
     claim_spool: Option<File>,
 ) -> Result<Response, Box<dyn std::error::Error>> {
+    read_sources_in(request, claim_spool, None).await
+}
+
+// The Go caller removes its private request directory even on timeout.
+// Keep a fixed input for live estimates while Codex appends new events.
+// Durable claims still require the full inventory fingerprint checks.
+struct LiveSnapshot(PathBuf);
+
+impl Drop for LiveSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn live_snapshot(path: &Path, scratch: &Path, expected: Fingerprint) -> io::Result<LiveSnapshot> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing rollout name"))?;
+    let source = File::open(path)?;
+    let dest = scratch.join(name);
+    let mut output = create_private_file(&dest)?;
+    let snapshot = LiveSnapshot(dest);
+    let bytes = io::copy(&mut source.take(expected.len), &mut output)?;
+    let after = fingerprint(&fs::metadata(path)?);
+    if bytes != expected.len || (after != expected && after.len <= expected.len) {
+        return Err(io::Error::other("rollout changed during snapshot"));
+    }
+    Ok(snapshot)
+}
+
+// A live snapshot may lag behind new events, but never accept a rewritten
+// prefix as an append. Compare in blocks to avoid buffering the transcript.
+fn unchanged_prefix(snapshot: &LiveSnapshot, path: &Path) -> io::Result<bool> {
+    let mut original = File::open(&snapshot.0)?;
+    let mut current = File::open(path)?;
+    let mut left = vec![0; 64 * 1024];
+    let mut right = vec![0; left.len()];
+    loop {
+        let n = original.read(&mut left)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        current.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+async fn read_sources_in(
+    request: Request,
+    claim_spool: Option<File>,
+    scratch: Option<&Path>,
+) -> Result<Response, Box<dyn std::error::Error>> {
     validate_request(&request)?;
     tokscale_core::network::go_offline();
     let claim_stream = request.claim_stream_version == Some(CLAIM_STREAM_VERSION);
@@ -371,6 +441,12 @@ async fn read_sources_with_spool(
                 .map_err(io::Error::other)?,
         )
     };
+    if !request.provider.is_empty() && request.provider != "codex" {
+        if claim_stream || metadata_only || request.targets.len() != 1 {
+            return Err("live target required".into());
+        }
+        return scoped::read(&request, pricing.as_ref().unwrap());
+    }
     let timezone = BucketTimezone::from_scanner_settings(&settings);
     let source_timezone = effective_source_timezone(&timezone);
     let mut targets = BTreeMap::new();
@@ -546,9 +622,15 @@ async fn read_sources_with_spool(
             continue;
         }
         let before = fingerprint(&metadata);
+        let snapshot = scratch
+            .filter(|_| metadata.len() <= 128 * 1024 * 1024)
+            .and_then(|dir| live_snapshot(&candidate.canonical_path, dir, before).ok());
+        let input = snapshot
+            .as_ref()
+            .map_or(&candidate.canonical_path, |file| &file.0);
         // Validate bounded records before Tokscale parsing so malformed or
         // oversized trailing content cannot turn partial usage into a report.
-        match validate_codex_jsonl(&candidate.canonical_path) {
+        match validate_codex_jsonl(input) {
             Ok(()) => {}
             Err(JsonlValidationError::OversizedRecord) => {
                 set_target_status(&mut targets, keys, TargetStatus::Unsupported);
@@ -564,7 +646,7 @@ async fn read_sources_with_spool(
             }
         }
 
-        let parsed = parse_codex_file(&candidate.canonical_path);
+        let parsed = parse_codex_file(input);
         let after = match fs::metadata(&candidate.canonical_path) {
             Ok(metadata) => fingerprint(&metadata),
             Err(_) => {
@@ -572,7 +654,12 @@ async fn read_sources_with_spool(
                 continue;
             }
         };
-        if before != after {
+        if before != after
+            && !(after.len > before.len
+                && snapshot.as_ref().is_some_and(|file| {
+                    unchanged_prefix(file, &candidate.canonical_path).unwrap_or(false)
+                }))
+        {
             set_target_status(&mut targets, keys, TargetStatus::ReadFailed);
             continue;
         }
@@ -1610,11 +1697,11 @@ fn add_message(
         entry.first_client = message.client.to_string();
     }
     entry.provider_ids.insert(message.provider_id.to_string());
-    if !price_coverage_complete {
-        entry.price_incomplete = true;
-    }
-    if message.cost.is_finite() && message.cost >= 0.0 {
+    if price_coverage_complete && message.cost.is_finite() && message.cost >= 0.0 {
+        entry.has_priced_usage = true;
         entry.cost += message.cost;
+    } else {
+        entry.price_incomplete = true;
     }
 }
 
@@ -1677,6 +1764,8 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
                     value.cost
                 },
                 price_coverage_complete: !value.price_incomplete,
+                priced_usd: (value.price_incomplete && value.has_priced_usage)
+                    .then_some(value.cost),
             }
         })
         .collect();
@@ -1774,6 +1863,57 @@ mod tests {
     }
 
     #[test]
+    fn ownership_claims_cover_cursor_usage_cache() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let cache = root.path.join("config").join("cursor-cache");
+        fs::create_dir_all(&cache).expect("create Cursor cache");
+        fs::create_dir_all(&home).expect("create home");
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", root.path.join("config").as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        let row = serde_json::json!({"conversationId":ID,"usageEventId":"event-1","model":"gpt-5","timestamp":"1798280973158","tokenUsage":{"inputTokens":10,"outputTokens":5,"totalCents":25.0}});
+        fs::write(
+            cache.join("usage.json"),
+            serde_json::json!({"usageEventsDisplay":[row]}).to_string(),
+        )
+        .expect("write Cursor cache");
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        let mut source = target("cursor-0", ID);
+        source.client = "cursor".into();
+        source.ownership_source_handle = super::source_handle(&namespace_key, ID);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let response = runtime
+            .block_on(super::history::read(
+                Request {
+                    provider: String::new(),
+                    metadata_only: true,
+                    claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+                    namespace_key,
+                    claim_output_path: None,
+                    discovery_entry_limit: None,
+                    targets: vec![source],
+                },
+                None,
+                &root.path,
+            ))
+            .expect("read Cursor inventory");
+        assert_eq!(
+            response.targets["cursor-0"].status,
+            super::TargetStatus::Ready
+        );
+    }
+
+    #[test]
     fn ownership_claim_read_preserves_source_order_and_all_bindings() {
         let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
         let root = TestDir::new();
@@ -1822,6 +1962,7 @@ mod tests {
         );
         let namespace_key = (0_u8..32).collect::<Vec<_>>();
         let metadata_request = Request {
+            provider: String::new(),
             metadata_only: true,
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key: namespace_key.clone(),
@@ -1866,6 +2007,7 @@ mod tests {
         source_target.ownership_source_handle = super::source_handle(&namespace_key, ID);
         source_target.source_order_rank = Some(7);
         let claim_request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key,
@@ -1931,6 +2073,7 @@ mod tests {
 
         let updated_metadata = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: true,
                 claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
                 namespace_key: (0_u8..32).collect(),
@@ -1965,6 +2108,7 @@ mod tests {
         let appended_claims = runtime
             .block_on(read_sources_with_spool(
                 Request {
+                    provider: String::new(),
                     metadata_only: false,
                     claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
                     namespace_key: (0_u8..32).collect(),
@@ -2062,6 +2206,7 @@ mod tests {
         source_target.ownership_source_handle = super::source_handle(&namespace_key, ID);
         source_target.source_order_rank = Some(0);
         let request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
             namespace_key,
@@ -2314,6 +2459,7 @@ mod tests {
             .expect("parse counter lock poisoned")
             .clear();
         let request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: None,
             namespace_key: Vec::new(),
@@ -2567,6 +2713,7 @@ mod tests {
             .expect("create test runtime");
 
         let metadata_request = Request {
+            provider: String::new(),
             metadata_only: true,
             claim_stream_version: None,
             namespace_key: Vec::new(),
@@ -2601,6 +2748,7 @@ mod tests {
         );
 
         let report_request = Request {
+            provider: String::new(),
             metadata_only: false,
             claim_stream_version: None,
             namespace_key: Vec::new(),
@@ -2868,6 +3016,7 @@ mod tests {
 
         let bounded = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: false,
                 claim_stream_version: None,
                 namespace_key: Vec::new(),
@@ -2896,6 +3045,7 @@ mod tests {
 
         let complete = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: false,
                 claim_stream_version: None,
                 namespace_key: Vec::new(),
@@ -2962,6 +3112,7 @@ mod tests {
             .expect("create test runtime");
         let response = runtime
             .block_on(read_sources(Request {
+                provider: String::new(),
                 metadata_only: false,
                 claim_stream_version: None,
                 namespace_key: Vec::new(),
@@ -2987,6 +3138,7 @@ mod tests {
 
     fn target(key: &str, transcript_id: &str) -> Target {
         Target {
+            client: String::new(),
             key: key.to_string(),
             transcript_id: transcript_id.to_string(),
             subject_bindings: Vec::new(),
@@ -3133,6 +3285,25 @@ mod tests {
 
     struct TestDir {
         path: PathBuf,
+    }
+
+    #[test]
+    fn live_snapshot_is_stable_across_appends_and_removed_after_use() {
+        let dir = TestDir::new();
+        let scratch = TestDir::new();
+        let path = dir.path.join("rollout.jsonl");
+        fs::write(&path, b"{}\n").unwrap();
+        let before = super::fingerprint(&fs::metadata(&path).unwrap());
+        let snapshot = super::live_snapshot(&path, &scratch.path, before).unwrap();
+        fs::write(&path, b"{}\n{}\n").unwrap();
+        assert_eq!(fs::read(&snapshot.0).unwrap(), b"{}\n");
+        assert!(super::unchanged_prefix(&snapshot, &path).unwrap());
+        fs::write(&path, b"[]\n{}\n").unwrap();
+        assert!(!super::unchanged_prefix(&snapshot, &path).unwrap());
+        drop(snapshot);
+        fs::write(&path, b"").unwrap();
+        assert!(super::live_snapshot(&path, &scratch.path, before).is_err());
+        assert!(!scratch.path.join("rollout.jsonl").exists());
     }
 
     impl TestDir {

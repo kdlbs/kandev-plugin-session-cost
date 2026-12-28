@@ -99,6 +99,54 @@ func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
 	require.WithinDuration(t, time.Now(), p.now(), time.Second)
 }
 
+func TestIndexedRefreshKeepsStaleValuesAndScopesFailures(t *testing.T) {
+	target := testTarget()
+	target.OwnershipSourceHandle = bytesOf(5)
+	p, host := historyPlugin(t, retainedProtocolFixture{list: func(_ context.Context, q pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		return fixtureCurrentTargetPage(q, pluginsdk.UsageCollectionTargetPageV1{SnapshotID: "index", SnapshotUpperBound: 1, Targets: []pluginsdk.UsageCollectionTargetV1{target}}), nil
+	}})
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return now }
+	host.sessions[0].State = "RUNNING"
+	host.sessions[0].AgentDisplayName = "Pi"
+	host.usage.items = canonicalFixture(17)
+	host.usage.items[0].CollectedAt = now.Format(time.RFC3339Nano)
+	release := make(chan struct{})
+	var runs atomic.Int32
+	p.ownershipSourceRun = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		runs.Add(1)
+		select {
+		case <-release:
+			return nil, context.DeadlineExceeded
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	read := func() *sessionCostResponse {
+		result, err := p.responsiveSessionUsage(t.Context(), "ws", "task-1", "session-1", false)
+		require.NoError(t, err)
+		require.True(t, result.Saved)
+		require.Equal(t, int64(17), result.Input)
+		return result
+	}
+	require.Equal(t, reportStateReady, read().ReportState)
+	require.Zero(t, runs.Load())
+	now = now.Add(usageEstimateSuccessTTL)
+	for range 2 {
+		pending := read()
+		require.Equal(t, reportStatePending, pending.ReportState)
+		require.True(t, pending.Stale)
+	}
+	close(release)
+	waitForReport(t, p)
+	require.Equal(t, reportErrorTimeout, read().ReportError)
+	require.Equal(t, int32(1), runs.Load())
+	host.sessions[0].AgentDisplayName = "Copilot"
+	host.usage.items[0].CollectedAt = now.Format(time.RFC3339Nano)
+	require.Equal(t, reportStateReady, read().ReportState)
+	require.Equal(t, int32(1), runs.Load())
+}
+
 func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -203,4 +251,40 @@ func TestResponsiveActionCanonicalReadbackFailureSurvivesReadyReport(t *testing.
 			require.Equal(t, int32(1), parsedReads.Load(), "the selected transcript is parsed once")
 		})
 	}
+}
+
+func TestIndexedMissingSessionShowsEstimateUntilPublication(t *testing.T) {
+	f := newUsageEstimateFixture(t, targetPage, nil)
+	var items []pluginsdk.SessionUsageMeasurement
+	f.host.usage.canonicalFn = func(context.Context, pluginsdk.SessionUsageFilter, pluginsdk.Page) ([]pluginsdk.SessionUsageMeasurement, *pluginsdk.PageInfo, error) {
+		return items, canonicalReadyPage("index.1", ""), nil
+	}
+	scope := ownershipRefreshScope("ws-1", testTarget(), "codex")
+	f.p.recordRefresh(scope, sourceTargetReady, nil)
+	for range 2 {
+		result := f.call(t, false)
+		require.True(t, result.LiveEstimate)
+		require.False(t, result.Saved)
+		require.Equal(t, reportStatePending, result.ReportState)
+		require.InDelta(t, 0.12, result.Cost, 1e-8)
+	}
+	f.p.recordRefresh(scope, sourceTargetReady, context.DeadlineExceeded)
+	failed := f.call(t, false)
+	require.True(t, failed.LiveEstimate)
+	require.Equal(t, reportStateFailed, failed.ReportState)
+	require.False(t, failed.CanonicalPending)
+	f.p.ownershipSourceRun = func(context.Context, string, ...string) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	}
+	retrying := f.call(t, true)
+	require.True(t, retrying.LiveEstimate)
+	require.Equal(t, reportStatePending, retrying.ReportState)
+	require.InDelta(t, failed.Cost, retrying.Cost, 1e-8)
+	waitForReport(t, f.p)
+	items = canonicalFixture(17)
+	saved := f.call(t, false)
+	require.True(t, saved.Saved)
+	require.False(t, saved.LiveEstimate)
+	require.EqualValues(t, 17, saved.Input)
+	require.EqualValues(t, 1, f.readerCalls.Load())
 }

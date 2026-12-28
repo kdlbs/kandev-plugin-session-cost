@@ -257,6 +257,7 @@ function createActionHarness(options = {}) {
   if (options.action) ui.Action = function Action() {};
   const sandbox = {
     window: {
+      addEventListener() {}, removeEventListener() {},
       registerKandevPlugin(_id, nextDefinition) {
         definition = nextDefinition;
       },
@@ -304,8 +305,10 @@ function createActionHarness(options = {}) {
       : {}),
     ...(options.context ? { context: options.context } : {}),
     api: {
+      supportsCostEstimates: Boolean(options.estimates),
       ...(options.invokeAction ? { invokeAction: options.invokeAction } : {}),
       fetch(url) {
+        if (options.estimates && url.startsWith("cost-estimates")) return Promise.resolve({ok:true,json:() => options.estimates});
         let resolve;
         let reject;
         const promise = new Promise((nextResolve, nextReject) => {
@@ -614,6 +617,43 @@ test("per-model token columns align left, center, and right", async () => {
   assert.match(view.text(), /In 200KOut 11\.7KCache 300K/);
 });
 
+test("Cursor costs are approximate, show their sync time, and explain sync problems", async () => {
+  const synced = { synced_at: "2026-12-28T08:00:00Z" };
+  const view = createActionHarness({ action: true });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost: 0.09, cost_is_estimate: true, cursor_sync: synced }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text, "≈$0.09");
+  assert.match(view.text(), /Cursor token cost\. Synced .*2026/);
+  assert.doesNotMatch(view.text(), /Tokscale model cost estimate/);
+
+  const failed = createActionHarness({ action: true });
+  failed.trigger().props.onClick();
+  failed.requests[0].resolve(costResponse({ cursor_sync: { ...synced, problem: "sync_failed" } }));
+  await flushPromises();
+  assert.match(failed.text(), /Couldn't sync Cursor usage/);
+
+  for (const [locale, pattern] of [["en", /tokscale cursor login/], ["pt-pt", /Inicie sessão no Cursor/]]) {
+    const loggedOut = createActionHarness({ action: true, locale });
+    loggedOut.trigger().props.onClick();
+    loggedOut.requests[0].resolve(costResponse({ found: false, cost: 0, turns: 0, input: 0, output: 0, cursor_sync: { problem: "login_required" } }));
+    await flushPromises();
+    assert.match(loggedOut.text(), pattern);
+  }
+});
+
+test("a missing Cursor login is explained instead of a missing transcript", async () => {
+  const empty = { found: false, cost: 0, turns: 0, input: 0, output: 0, report_state: "failed", report_error: "source_missing", compatibility: "source_missing", acp_session_id: "" };
+  for (const [sync, pattern] of [[{ problem: "login_required" }, /tokscale cursor login/], [{}, /No recorded usage/]]) {
+    const view = createActionHarness({ action: true });
+    view.trigger().props.onClick();
+    view.requests[0].resolve(costResponse({ ...empty, cursor_sync: sync }));
+    await flushPromises();
+    assert.match(view.text(), pattern);
+    assert.doesNotMatch(view.text(), /transcript/);
+  }
+});
+
 test("second tap closes without loading and reopening rechecks saved usage", async () => {
   const view = createActionHarness();
 
@@ -763,7 +803,7 @@ test("Refresh error renders in place and re-enables the native button", async ()
 
 test("localized Action keeps unpriced saved usage unavailable without a success tone", async () => {
   const view = createActionHarness({ action: true, locale: "pt-pt" });
-  assert.equal(view.translations().en.importTitle, "Import historical usage");
+  assert.equal(view.translations().en.importTitle, "Import past usage");
   view.trigger().props.onClick();
   view.requests[0].resolve(costResponse({ cost: 0, cost_known: false, cache_write: 12, reasoning: 4, total: 36 }));
   await flushPromises();
@@ -859,9 +899,9 @@ test("pre-import reconciliation status shows collection, gaps, and localized che
     await flushPromises();
 
     for (const label of expected) assert.ok(view.text().includes(label), `${locale} status includes ${label}`);
-    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Import history" : "Importar histórico")));
-    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Reconcile now" : "Reconciliar agora")));
-    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Rebuild history" : "Reconstruir histórico")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Import past usage" : "Importar utilização anterior")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Check for new usage" : "Procurar nova utilização")));
+    assert.ok(findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === (locale === "en" ? "Rebuild usage history" : "Reconstruir histórico de utilização")));
     assert.doesNotMatch(view.text(), /2026-03-11T03:15:00Z|2026-03-11T10:05:00Z/);
   }
 });
@@ -915,14 +955,14 @@ test("reconcile uses the selected workspace and rebuild invokes only after confi
   });
   await flushPromises();
 
-  const reconcile = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Reconcile now");
+  const reconcile = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Check for new usage");
   assert.ok(reconcile);
   reconcile.props.onClick();
   await flushPromises();
   assert.ok(calls.some((call) => call.key === "usage-reconcile-now" && call.input.workspaceId === "ws-2"));
 
-  const importAction = findElement(view.tree(), (node) => node.type === "Button" && ["Import history", "Import again"].includes(renderedText(node)));
-  const rebuildAction = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  const importAction = findElement(view.tree(), (node) => node.type === "Button" && ["Import past usage", "Import again"].includes(renderedText(node)));
+  const rebuildAction = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild usage history");
   assert.equal(importAction.props.disabled, true);
   assert.equal(rebuildAction.props.disabled, true);
 
@@ -930,7 +970,7 @@ test("reconcile uses the selected workspace and rebuild invokes only after confi
   view.advanceTime(2000);
   await flushPromises();
 
-  const openRebuild = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  const openRebuild = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild usage history");
   openRebuild.props.onClick();
   const dialog = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-dialog");
   assert.ok(dialog);
@@ -944,7 +984,7 @@ test("reconcile uses the selected workspace and rebuild invokes only after confi
   await flushPromises();
   assert.equal(calls.filter((call) => call.key === "usage-reconcile-rebuild").length, 0);
 
-  const reopen = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild history");
+  const reopen = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Rebuild usage history");
   reopen.props.onClick();
   const confirm = findElement(view.tree(), (node) => node.props?.["data-testid"] === "rebuild-history-confirm");
   confirm.props.onClick();
@@ -962,7 +1002,7 @@ test("disabled collection gives exact save guidance and disables import", async 
   await flushPromises();
   await flushPromises();
 
-  assert.match(view.text(), /Enable Collect statistics and save changes\./);
+  assert.match(view.text(), /Turn on automatic tracking and save changes to import past usage\./);
   const blocked = findElement(view.tree(), (node) => node.type === "Button" && renderedText(node) === "Import disabled");
   assert.ok(blocked);
   assert.equal(blocked.props.disabled, true);
@@ -1111,7 +1151,7 @@ test("retained categories preserve unknown and exact integers", async () => {
   await flushPromises();
   assert.match(view.text(), /9,223,372,036,854,775,807/);
   assert.match(view.text(), /Unavailable/);
-  assert.match(view.text(), /Cache read0/);
+  assert.doesNotMatch(view.text(), /Cache read0/);
   assert.doesNotMatch(view.text(), /9,223,372,036,854,776,000/);
 });
 
@@ -1300,7 +1340,14 @@ test("canonical projection lag shows the last saved selection and polls for comp
   view.requests[0].resolve(costResponse({ saved: true, projection_status: "preparing", projection_generation: "opaque-complete", pending_projection_generation: "opaque-next", projection_pending: true }));
   await flushPromises();
   assert.match(view.text(), /\$1.00/);
-  assert.match(view.text(), /Saved usage is updating. Showing the last completed selection./);
+  const status = findElement(view.tree(), (node) => node.props?.role === "status");
+  assert.equal(status.props.className, "sr-only");
+  const sweeps = [];
+  findElement(view.tree(), (node) => {
+    if (node.props?.className === "session-cost-sweep") sweeps.push(node);
+    return false;
+  });
+  assert.equal(sweeps.length, 2);
   assert.equal(view.refresh().props.disabled, true);
   view.advanceTime(2000);
   await flushPromises();
@@ -1378,8 +1425,8 @@ test("authorization denial clears earlier saved amounts and stops polling", asyn
 test("missing and unsupported live sources explain safe compatibility guidance", async () => {
   const cases = [
     ["source_missing", /No readable local transcript was found for this session/],
-    ["source_unsupported", /Live estimates are unavailable for this transcript/],
-    ["source_read_failed", /The local transcript could not be read safely/],
+    ["source_unsupported", /Live estimates are unavailable for this source/],
+    ["source_read_failed", /Could not read this session/],
   ];
   for (const [compatibility, expected] of cases) {
     const view = createActionHarness({ action: true, locale: "en" });
@@ -1597,4 +1644,93 @@ test("preparation estimate reasons stay distinct, localized and free of invented
   }));
   await flushPromises();
   assert.match(portuguese.text(), /A verificar elegibilidade/);
+});
+
+test("saved settings revision rechecks collection without remounting", async () => {
+  let enabled = false;
+  const view = createActionHarness({settings:true,locale:"en",slotProps:{savedRevision:0},
+    context:{getWorkspaceIds:()=>["ws"]},
+    invokeAction:()=>Promise.resolve({status:"not_started",collection_setting_known:true,collection_enabled:enabled})});
+  await flushPromises();
+  assert.match(view.text(), /save changes/i);
+  enabled = true; view.rerender({savedRevision:1});
+  await flushPromises();
+  assert.doesNotMatch(view.text(),/Import disabled/);
+  assert.match(view.text(),/Kandev database/);
+  assert.doesNotMatch(view.text(),/save changes/i);
+});
+test("retry uses measured sources and hides misleading dates", async () => {
+ const view=createActionHarness({settings:true,locale:"en",context:{getWorkspaceIds:()=>["ws"]},invokeAction:()=>Promise.resolve({
+ status:"running",phase:"daily",current_day:"2026-06-09",days_done:0,days_total:197,attempt:2,attempt_limit:3,timed_out:true,
+ progress:{stage:"reading",done:90,total:300,updated_at:new Date().toISOString(),chunks:4}})});
+ await flushPromises();
+ assert.match(view.text(),/Attempt 2 of 3/);
+ assert.match(view.text(),/90 of 300/);
+ assert.doesNotMatch(view.text(),/0 of 197|2026-06-09/);
+});
+test("partial session preserves the known estimate in both locations",async()=>{
+ const view=createActionHarness({action:true,locale:"en"});
+ view.trigger().props.onClick();
+ view.requests[0].resolve(costResponse({saved:true,cost_known:false,priced_usd:136.289,unpriced_count:1,includes_estimates:true}));
+ await flushPromises();
+ assert.match(view.text(),/≈\$136.29\+/);
+ assert.equal(view.trigger().props.text,"≈$136.29+");
+});
+
+test("adds personal voice charges once, excluding task-only costs and preserving agent cost per turn", async () => {
+  const item = {pluginId:"kandev-plugin-voice", model:"gpt-live-transcribe", day:"2026-12-27", events:1, unpriced:0, nanoUsd:17000000};
+  const view = createActionHarness({action:true, estimates:[item,{...item, taskOnly:1, nanoUsd:500000000}]});
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost:1, turns:2, cost_per_turn:0.5 }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text,"≈$1.02");
+  assert.match(view.text(), /Voice · gpt-live-transcribe/);
+  assert.match(view.text(), /Task only/);
+  assert.match(view.text(), /\$0.50/);
+  view.rerender({taskId:"t2", activeSessionId:"s2"});
+  assert.doesNotMatch(view.textBeforeEffects(), /gpt-live-transcribe/);
+});
+
+test("unpriced plugin use does not turn a partial estimate into a known total", async () => {
+  const view = createActionHarness({action:true, estimates:[{
+    pluginId:"kandev-plugin-voice", model:"custom-server", day:"2026-12-27", events:1, unpriced:1, nanoUsd:0,
+  }]});
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({turns:4, cost_per_turn:0.25}));
+  await flushPromises();
+  assert.equal(view.trigger().props.text,"≈$1.00+");
+  assert.match(view.text(), /4 turns/);
+  assert.match(view.text(), /\$0\.25 \/ turn/);
+  assert.doesNotMatch(view.text(), /Tokscale model cost estimate/);
+});
+
+test("voice breakdown remains visible before agent usage arrives", async () => {
+  const view = createActionHarness({action:true, estimates:[{
+    pluginId:"kandev-plugin-voice", model:"whisper-1", day:"2026-12-27", events:1, unpriced:0, nanoUsd:500000,
+  }]});
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({found:false}));
+  await flushPromises();
+  assert.match(view.text(), /Voice · whisper-1/);
+  assert.match(view.text(), /0.0005/);
+  assert.equal(view.trigger().props.text,undefined);
+});
+
+test("refresh reloads personal estimates while the session popover stays pinned", async () => {
+  const options = { action: true, estimates: [] };
+  const view = createActionHarness(options);
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({ cost: 1 }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text, "$1.00");
+
+  options.estimates = [{
+    pluginId: "kandev-plugin-voice", model: "whisper-1", day: "2026-12-27",
+    events: 1, unpriced: 0, nanoUsd: 20000000,
+  }];
+  view.refresh().props.onClick();
+  view.requests[1].resolve(costResponse({ cost: 1 }));
+  await flushPromises();
+  assert.equal(view.trigger().props.text, "≈$1.02");
+  assert.match(view.text(), /Voice · whisper-1/);
 });

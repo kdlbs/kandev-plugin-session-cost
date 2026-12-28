@@ -1,5 +1,64 @@
 # Changelog
 
+## [0.17.0] - 2026-12-28
+
+### Changed
+
+- feat: show session cost for Cursor sessions (#34) (bed0bb1)
+
+
+## [0.16.0] - 2026-12-27
+
+### Changed
+
+- feat: show personal plugin estimates in session cost (#33) (0f458fa)
+
+
+## [0.15.0] - 2026-12-27
+
+### Changed
+
+- fix: show live session cost while saved usage is pending (#32) (1833e04)
+- test: isolate session usage reader timeout from host preflight (#31) (a29e2e9)
+
+
+## [0.14.0] - 2026-12-27
+
+### Changed
+
+- fix(packaging): shrink Session Cost binaries and verify full archive installation (#30) (5deb99b)
+
+
+## [0.13.0] - 2026-12-27
+
+### Changed
+
+- feat(costs): index session usage across Tokscale clients (#29) (3b9a4f7)
+
+
+## [0.12.0] - 2026-12-23
+
+### Changed
+
+- Animate both session cost dividers during refresh (#27) (1526db6)
+
+
+## [0.11.1] - 2026-12-22
+
+### Changed
+
+- fix: resume usage imports and explain partial session costs (#26) (8ece94f)
+
+
+## [0.11.0] - 2026-12-22
+
+### Changed
+
+- fix(release): verify Session Cost against Kandev 0.110.0 and SDK 0.10.0 (#25) (b17b532)
+- feat(costs): show live estimates while saved usage prepares (#24) (cd955a7)
+- feat(costs): import Codex history once and reconcile changed sessions (#22) (5a575f8)
+
+
 ## [0.10.0] - 2026-12-16
 
 ### Changed

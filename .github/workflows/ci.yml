@@ -33,8 +33,14 @@ jobs:
         with:
           node-version: 24
 
-      - name: Check formatting, isolated preview SDK, vet and tests
+      - name: Check formatting, SDK, vet and tests
         working-directory: plugin
         env:
           GH_TOKEN: ${{ github.token }}
-        run: make check-format preview-check
+        run: |
+          set -euo pipefail
+          make check-format
+          python3 scripts/stable-sdk.py verify
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          make sdk-check vet test

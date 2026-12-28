@@ -27,3 +27,13 @@ For REQ-SESSION-COST-PREVIEW-002, exclude preview tags from the stable v* trigge
 Kandev skips release comparisons on dev and git-describe builds. A version string cannot prove the ownership API exists. Use a preview-only numeric minimum above current stable 0.109.0, derived by incrementing the current stable patch, to reject existing incompatible releases. This is a lower bound for exclusion, not a promise of support for the next release. Recheck the latest stable at publication and stop if the boundary moved. Document the required source ancestry and test an isolated Host at the pin plus a compatible descendant when available. Published Nightly uses a separate version check and is outside this guarantee.
 
 Use synthetic replayed messages across two transcripts. Verify one credit on import, repeat and restart. Test upgrade from the current stable plugin with preserved settings. Check rejection on stable Host before replacement. Record only revision IDs, digests, public URLs and synthetic observations. No data migration or loader changes. A user can reinstall the previous stable archive without uninstalling and deleting plugin state. Verify this recovery in isolation before recommending it.
+
+## Stable SDK 0.10.0
+
+For AC-SESSION-COST-PREVIEW-002.2, PR and release checks use the published
+SDK v0.10.0. Its record sets the minimum to Kandev 0.110.0. The stable
+SDK and host tags must both resolve to the pinned plugin-pack revision.
+A read-only check rejects mismatched pins, local replacements and stale
+module files before the release builds native readers. The package check
+compares its host minimum with the reviewed manifest. Stable dispatches
+and tags use committed dependencies without upgrading them at release time.

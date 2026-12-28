@@ -41,17 +41,34 @@ the flat form in an earlier Kandev version.
 - Optional statistics collection is disabled by default. When enabled, it
   saves measurements every five minutes (minimum one minute). The settings
   card offers an explicit, resumable historical import using dated buckets.
-- Historical import has two steps. It first reads one lifetime report so
-  all-time totals appear, then reads one report per active source day for the
-  charts. Reports are paced from the previous duration, clamped to 5-60
-  seconds. A checkpoint resumes after a restart, a second workspace waits in a
-  start-order queue, and an ineligible session is counted as skipped instead of
-  stopping the run. The card shows the step, day progress, session counts, and
-  an estimate after three completed days. A failed day keeps its position and
-  offers Resume.
-- Saved canonical usage loads before an explicit refresh. Unknown cost remains
-  unavailable rather than appearing as zero.
-- Refresh is available while details are pinned. Reports run in the background
+- Historical import freezes the authorized session list, inventories sources,
+  and publishes claims for lifetime totals and dated charts. It checkpoints
+  progress for restart and skips ineligible sources. Non-Codex history requires
+  a Host and plugin SDK that expose `UsageCollectionTargetV1.AgentRegistryID`.
+  Older SDK builds retain the legacy Codex import path.
+- With Usage History and statistics collection enabled, the toolbar uses the
+  Host's authorized canonical usage as the session index. It shows the saved
+  amount immediately and queues background collection for a missing entry or
+  an active session whose observation is stale or at least 30 seconds old.
+  Completed sessions keep their saved amount until an explicit refresh.
+  When a session has no saved amount, the tooltip shows a spinner. On
+  subsequent checks, Codex, Claude Code, OpenCode and Copilot can show a
+  live estimate from the authorized transcript while collection runs.
+  For Codex rollouts up to 128 MiB, the live reader can use a temporary
+  copy in the private request directory so new events can arrive during
+  parsing. The reader removes the copy after parsing and the plugin cleans
+  up the directory when the request ends. Larger files use a direct read.
+  If saving fails, the estimate stays visible with a Retry action in the
+  pinned details. Saved usage takes precedence as soon as it is available.
+  Unknown cost remains unavailable rather than appearing as zero.
+- A matching refresh already in progress is shared. The plugin remembers only
+  completion times and error codes for up to 32 refresh scopes, not another
+  copy of the saved amounts. A failed refresh keeps the previous amount and
+  backs off for 10 seconds for that session and client. Explicit refresh
+  bypasses the cooldown. Disabling collection prevents these background writes.
+- Refresh is available while details are pinned. While the previous estimate
+  remains visible, both dividers sweep in sync (a static highlight with reduced
+  motion) and screen readers announce the refresh. Reports run in the background
   and share one subprocess with collection and import. Details poll every two
   seconds, retain previous values on failure, and stop polling after 130 seconds.
   Closing details cancels the browser request; reopening reads saved usage again.
@@ -205,9 +222,36 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-For a local Codex transcript, it uses that transcript only for the composer estimate and refresh through one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
+Live estimates support local Codex, Claude Code, OpenCode, Copilot CLI and Cursor sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
 The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
-Missing, non-Codex, or unsupported transcripts return specific safe availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
+Missing or unsupported transcripts return availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
+
+For collection and import, the plugin maps the launch-time registry ID to a Tokscale client, not a model provider. For example, `copilot-acp` maps to `copilot`, `kilocode-acp` to `kilo`, and `mistral-vibe-acp` to `vibe`. Codex retains its rollout reader. Other clients use a local, offline Tokscale scan filtered to the clients in the inventory batch. Only exact client and external session ID matches are staged as usage claims in the private temporary directory. A matching client name alone does not establish coverage. Trae and standalone Antigravity ACP are not assumed to use IDE records. Cursor is covered as described in [Cursor sessions](#cursor-sessions).
+
+### Cursor sessions
+
+Cursor keeps no local usage transcript. Session Cost reads the cache that
+Tokscale downloads from Cursor's dashboard API, and matches each event's
+`conversationId` with the ACP session ID. Log in once on the Kandev machine:
+
+```bash
+npx tokscale@4.23.0 cursor login
+```
+
+- A hover, focus or click shows the cached cost at once. If the cache is more
+  than 60 seconds old, the plugin runs `<tokscale command> cursor sync` in the
+  background and the open popover updates when it ends. **Refresh** syncs
+  regardless of age.
+- The sync is a network request to Cursor with your Tokscale login. One runs at
+  a time, and a failed sync is not retried for 60 seconds.
+- With statistics collection on, each pass that includes a Cursor session syncs
+  first if the cache is stale. With it off, only your interaction starts a sync.
+- Amounts are marked `≈`. They are Cursor's metered token cost, which can differ
+  from the amount charged to your plan.
+- Only the Cursor account logged in to Tokscale is covered. A request appears
+  after Cursor records it and a later sync downloads it.
+
+This background path can populate costs for clients such as Pi without a dedicated live adapter. The first amount appears after collection and Host publication. With history off there is no persistent index or client-wide scan: only bounded live adapters are available.
 Before a canonical read, Session Cost asks the Host for a current target in the verified workspace.
 It matches the task, session, and any saved subject binding.
 If neither the live source context nor the retained interface and point-query acknowledgement is available, the action returns compatibility guidance.
@@ -362,7 +406,7 @@ Plugins → Install plugin**. You can also install the local package through the
 plugin API:
 
 ```sh
-curl -F package=@kandev-session-cost-0.10.0.tar.gz http://localhost:8080/api/plugins/install
+curl -F package=@kandev-session-cost-0.17.0.tar.gz http://localhost:8080/api/plugins/install
 ```
 
 ## Develop and verify
@@ -406,6 +450,11 @@ make package
 make verify-package-host
 make verify-package
 ```
+
+Release builds omit Go symbols and debug information. `make verify-package`
+checks the 100 MiB URL download limit and installs the complete five-platform
+archive into a temporary directory using the pinned Kandev installer. This
+checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
 
 The source reader is pinned to Tokscale 4.23.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
@@ -456,7 +505,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.10.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.17.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0)
@@ -466,7 +515,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.10.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.17.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=23 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=mobile-chrome --workers=1 --retries=0)
@@ -478,32 +527,18 @@ The stable v0.10.0 package declares v0.109.0 as its minimum Host.
 
 ## CI and releases
 
-### Preview for developers running Kandev main
-
-Use a development build containing [the ownership API](https://github.com/kdlbs/kandev/commit/646780c2ebfc1aee72c57e29e9b9678f1246d198).
-Open the GitHub prerelease and paste the archive link into **Settings → Plugins → Install → URL**.
-Older source builds can skip version checks and lack required methods.
-The preview minimum excludes Stable 0.109.0. It does not certify future releases.
-No SDK or local file server is needed to install the package.
-
-For local builds, sign in with GitHub CLI and run `make preview-check`.
-The SDK comes from the merged commit in `.kandev-preview-ref`. Set
-`KANDEV_PREVIEW_ROOT` to an existing clean checkout at that exact commit to reuse it.
-Keep packaging tooling in a sibling `kandev-pack` checkout at `.kandev-pack-ref`.
-Run `make preview-package-host` for the local platform.
-
-Maintainers run **Build** on plugin main with a version such as `0.11.0-preview.1`.
-Use a fresh sequence number for each publication. The workflow verifies all five platforms,
-uploads the archive and checksum to a draft, then publishes a prerelease.
-Check the public download with `sh scripts/verify-preview-download.sh v0.11.0-preview.1`.
-If publication stops, inspect the draft and its assets before retrying.
-When Kandev Stable advances, review the preview minimum and release guard together.
-
 ### Stable
 
-The published SDK pin in `go.mod` does not yet include ownership support.
-Stable builds remain blocked until the published SDK, checker and Host minimum are updated.
-Stable uses `make sdk-check` and the packaging checkout at `.kandev-pack-ref`.
+Session Cost requires Kandev 0.111.0 or later. Use the published
+Go SDK v0.11.0 and the packaging revision in `.kandev-pack-ref`.
+The previous 0.11.0 preview was for development builds. Its publication
+guard blocks further previews until the next preview cycle is reviewed.
+
+Run `python3 scripts/stable-sdk.py verify` with GitHub CLI authenticated
+to check the SDK, host and packaging pins. The release workflow checks
+these before building native readers. It never rewrites dependency pins.
+For a future SDK upgrade, update the exact module and checker versions,
+the manifest minimum and the packaging commit together in a PR.
 
 For a version already recorded in the manifest and Makefile, push its matching
 tag on the merged commit to publish it. For a new version, run the release
@@ -519,3 +554,13 @@ without those APIs return fixed `upgrade_required` guidance.
 ## License
 
 See [LICENSE](LICENSE).
+
+### Personal plugin estimates
+
+On compatible Kandev hosts the composer also reads your personal plugin estimates.
+Enable **Track my voice usage** in Voice Mode's **Usage and costs** section.
+Session Cost shows the agent subtotal, your charges by model, and a daily UTC breakdown.
+The combined amount is approximate. A plus sign marks incomplete pricing.
+Task-only expenses, such as dictation before task creation, are displayed separately
+and excluded from individual sessions. The agent's per-turn price, token counts,
+transcript measurements and shared Stats stay unchanged.

@@ -159,10 +159,11 @@ func newPendingOwnershipSeal(
 
 func sourceOwnershipTargetIntentHash(target sourceOwnershipTarget) string {
 	encoded, _ := json.Marshal(struct {
+		Client       string                               `json:"client,omitempty"`
 		Admitted     bool                                 `json:"admitted"`
 		ForceReplace bool                                 `json:"force_replace"`
 		Coverage     []pluginsdk.UsageOwnershipDayRangeV1 `json:"coverage,omitempty"`
-	}{Admitted: target.Admitted, ForceReplace: target.ForceReplace, Coverage: target.DailyCoverage})
+	}{Client: target.Client, Admitted: target.Admitted, ForceReplace: target.ForceReplace, Coverage: target.DailyCoverage})
 	return stableUsageID("pending-ownership-intent-v1", string(encoded))
 }
 

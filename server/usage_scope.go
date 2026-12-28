@@ -249,6 +249,11 @@ func (p *plugin) discardHistoricalImportState(ctx context.Context, workspace str
 }
 
 type historicalImportView struct {
+	Progress                     importProgress             `json:"progress"`
+	StartedAt                    string                     `json:"started_at,omitempty"`
+	Attempt                      int                        `json:"attempt,omitempty"`
+	AttemptLimit                 int                        `json:"attempt_limit,omitempty"`
+	TimedOut                     bool                       `json:"timed_out,omitempty"`
 	WorkspaceID                  string                     `json:"workspace_id"`
 	Status                       string                     `json:"status"`
 	Phase                        string                     `json:"phase"`
@@ -298,7 +303,20 @@ func publicImportView(state historicalImportState) historicalImportView {
 	if state.Status == importStatusFailed && state.LastError != "" {
 		view.LastError = historicalImportFailureMessage
 	}
-	if eta, ok := importETASeconds(state); ok {
+	if state.Progress.Stage != "" {
+		view.StartedAt = state.StartedAt
+	}
+	view.Progress = state.Progress
+	view.TimedOut = state.LastError == context.DeadlineExceeded.Error()
+	view.AttemptLimit = maxImportDayAttempts
+	view.Attempt = min(state.ReadAttempts+1, maxImportDayAttempts)
+	if view.Progress.Stage != "" {
+		if state.Status == importStatusRunning && state.ReadAttempts == 0 {
+			view.ETASeconds = view.Progress.ETA
+		}
+		view.Progress.ETA = 0
+		view.CurrentDay = ""
+	} else if eta, ok := importETASeconds(state); ok {
 		view.ETASeconds = eta
 	}
 	return view

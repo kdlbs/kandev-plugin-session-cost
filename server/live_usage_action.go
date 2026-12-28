@@ -33,7 +33,12 @@ func (p *plugin) liveUsageAction(ctx context.Context, verified pluginsdk.Verifie
 		response.ReportState = reportStateReady
 		return sessionCostActionResponse(&response)
 	case source.Status == pluginsdk.LiveUsageSourceEligible && source.TranscriptID != "" && strings.TrimSpace(source.TranscriptID) == source.TranscriptID:
-		return sessionCostActionResponse(p.readLiveToolbarUsage(ctx, verified.WorkspaceID, verified.TaskID, verified.SessionID, source.TranscriptID, refresh, warn, high))
+		// Start the sync before the read: a response marked pending polls again
+		// even if the sync ends while the cached file is being read.
+		cursor := p.cursorSyncForSession(ctx, verified.TaskID, verified.SessionID, refresh)
+		response := p.readLiveToolbarUsage(ctx, verified.WorkspaceID, verified.TaskID, verified.SessionID, source.TranscriptID, refresh, warn, high)
+		applyCursorSync(response, cursor)
+		return sessionCostActionResponse(response)
 	default:
 		p.clearUsageEstimateScope(verified.WorkspaceID, verified.TaskID, verified.SessionID)
 		response := p.canonicalReadFailure(verified.SessionID, warn, high)
@@ -110,7 +115,14 @@ func (p *plugin) readLiveToolbarUsage(ctx context.Context, workspaceID, taskID, 
 		SessionID:         optionalString(session),
 		ExternalSessionID: optionalString(transcript),
 	}
-	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh)
+	provider := "unsupported"
+	if id, name := p.sessionSource(ctx, taskID, session); id != "" {
+		if id != transcript {
+			return failed("session source changed")
+		}
+		provider = name
+	}
+	entries, tokscale, generatedAt, reason := p.readUsageEstimate(ctx, target, transcript, refresh, provider)
 	if reason != "" {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			reason = estimateReasonCanceled
