@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0] - 2026-12-28
+
+### Changed
+
+- feat: fix OpenCode live cost, add Antigravity and Grok, tidy the cost card (#35) (0257e4e)
+
+
 ## [0.18.0] - 2026-12-28
 
 ### Changed
