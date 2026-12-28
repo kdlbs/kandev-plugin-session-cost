@@ -513,7 +513,7 @@ func responseFromSaved(items []pluginsdk.SessionUsageMeasurement, sessionID stri
 			response.ACPSessionID = item.TranscriptID
 		}
 		response.Found = true
-		if item.Coverage != "complete" {
+		if item.Coverage != "complete" || (item.TotalTokens != nil && item.InputTokens == nil && item.OutputTokens == nil) {
 			response.Coverage = "partial"
 		}
 		response.Stale = response.Stale || item.Stale
@@ -734,6 +734,7 @@ type sessionModelEntry struct {
 	// PriceCoverageComplete is emitted by the packaged scoped reader. Older
 	// CLI output omits it, so nil keeps the established presence-based rule.
 	PriceCoverageComplete *bool `json:"priceCoverageComplete,omitempty"`
+	TokenCoverageComplete *bool `json:"tokenCoverageComplete,omitempty"`
 	costValue             *int64
 	Cost                  float64 `json:"cost"`
 

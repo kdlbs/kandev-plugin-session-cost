@@ -42,8 +42,8 @@ var TRANSLATIONS = {
     invalidPublication: "Kandev returned an invalid saved usage response. Reload Session Cost to try again.",
     usageAccessDenied: "Saved usage is no longer accessible.",
     sourceContextUnavailable: "Source usage is unavailable for this retained scope. Saved usage remains authoritative.",
-    sourceMissing: "No readable local Codex transcript was found for this session. Enable Usage history to use saved usage.",
-    sourceUnsupported: "This transcript is not supported for live estimates; Session Cost reads only verified local Codex transcripts. Enable Usage history to use saved usage.",
+    sourceMissing: "No readable local transcript was found for this session. Enable Usage history to use saved usage.",
+    sourceUnsupported: "Live estimates are unavailable for this transcript. Enable Usage history to use saved usage.",
     sourceReadFailed: "The local transcript could not be read safely. Try again.",
     sourceContextPreparing: "Source eligibility is preparing. Saved usage remains authoritative.",
     sourceIneligible: "Cost can't be attributed safely for this session because its transcript may include other work.",
@@ -76,6 +76,7 @@ var TRANSLATIONS = {
     cacheWrite: "Cache write",
     reasoning: "Reasoning",
     total: "Total",
+    partialUsage: "Some usage details are unavailable.",
     unavailable: "Unavailable",
     savedAt: "Saved {{date}}",
     refreshFailed: "Refresh failed: {{error}}",
@@ -109,8 +110,8 @@ var TRANSLATIONS = {
     invalidPublication: "O Kandev devolveu uma resposta inválida de utilização guardada. Volte a carregar o Session Cost para tentar novamente.",
     usageAccessDenied: "A utilização guardada já não está acessível.",
     sourceContextUnavailable: "A utilização da origem não está disponível para este âmbito guardado. A utilização guardada mantém-se como referência.",
-    sourceMissing: "Não foi encontrada uma transcrição local do Codex legível para esta sessão. Ative o Histórico de utilização para usar a utilização guardada.",
-    sourceUnsupported: "Esta transcrição não é suportada para estimativas em direto; o Session Cost lê apenas transcrições locais do Codex verificadas. Ative o Histórico de utilização para usar a utilização guardada.",
+    sourceMissing: "Não foi encontrada uma transcrição local legível para esta sessão. Ative o Histórico de utilização para usar a utilização guardada.",
+    sourceUnsupported: "As estimativas em direto não estão disponíveis para esta transcrição. Ative o Histórico de utilização para usar a utilização guardada.",
     sourceReadFailed: "Não foi possível ler a transcrição local em segurança. Tente novamente.",
     sourceContextPreparing: "A elegibilidade da origem está a ser preparada. A utilização guardada mantém-se como referência.",
     sourceIneligible: "O custo não pode ser atribuído com segurança a esta sessão porque a transcrição pode incluir outro trabalho.",
@@ -143,6 +144,7 @@ var TRANSLATIONS = {
     cacheWrite: "Escrita da cache",
     reasoning: "Raciocínio",
     total: "Total",
+    partialUsage: "Alguns detalhes da utilização não estão disponíveis.",
     unavailable: "Indisponível",
     savedAt: "Guardado em {{date}}",
     refreshFailed: "A atualização falhou: {{error}}",
@@ -355,7 +357,7 @@ function costCard(h, d, t, status) {
       ),
     );
   }
-  if (d.cost_is_estimate && basisKey !== "liveEstimate") {
+  if (costKnown && d.cost_is_estimate && basisKey !== "liveEstimate") {
     rows.push(
       h(
         "div",
@@ -385,7 +387,16 @@ function costCard(h, d, t, status) {
       ),
     );
   }
-  if (d.live_estimate && d.cost_is_estimate) {
+  if (d.coverage === "partial") {
+    rows.push(
+      h(
+        "div",
+        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
+        translate(t, "partialUsage"),
+      ),
+    );
+  }
+  if (costKnown && d.live_estimate && d.cost_is_estimate) {
     rows.push(
       h(
         "div",

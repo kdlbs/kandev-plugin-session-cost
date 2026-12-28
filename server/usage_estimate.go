@@ -436,7 +436,7 @@ func scopedSourceFailureResponse(sessionID, transcript, reason string, warn, hig
 	case estimateReasonNoTranscript:
 		response.ReportError = "source_missing"
 		response.Compatibility = "source_missing"
-		response.Error = "no readable local Codex transcript was found for this session"
+		response.Error = "no readable local transcript was found for this session"
 	case estimateReasonSourceUnavailable:
 		response.ReportError = "source_unsupported"
 		response.Compatibility = "source_unsupported"

@@ -1377,8 +1377,8 @@ test("authorization denial clears earlier saved amounts and stops polling", asyn
 
 test("missing and unsupported live sources explain safe compatibility guidance", async () => {
   const cases = [
-    ["source_missing", /No readable local Codex transcript was found for this session/],
-    ["source_unsupported", /This transcript is not supported for live estimates/],
+    ["source_missing", /No readable local transcript was found for this session/],
+    ["source_unsupported", /Live estimates are unavailable for this transcript/],
     ["source_read_failed", /The local transcript could not be read safely/],
   ];
   for (const [compatibility, expected] of cases) {
@@ -1400,7 +1400,22 @@ test("missing and unsupported live sources explain safe compatibility guidance",
     report_error: "source_missing", compatibility: "source_missing", models: [],
   }));
   await flushPromises();
-  assert.match(portuguese.text(), /Não foi encontrada uma transcrição local do Codex legível/);
+  assert.match(portuguese.text(), /Não foi encontrada uma transcrição local legível/);
+});
+
+test("the cost card displays a partial token total without implying a cost", async () => {
+  const view = createActionHarness({ action: true, locale: "en" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    coverage: "partial", cost_known: false, cost: 0, cost_basis: "unknown",
+    input: null, output: null, cache_read: 200, cache_write: null, reasoning: null, total: 1300,
+    token_amounts: { input: null, output: null, cache_read: "200", cache_write: null, reasoning: null, total: "1300" },
+    models: [],
+  }));
+  await flushPromises();
+  assert.match(view.text(), /Some usage details are unavailable/);
+  assert.match(view.text(), /Total1\.3K/);
+  assert.doesNotMatch(view.text(), /\$0\.00/);
 });
 
 test("unsupported source context shows canonical amounts with explicit scope guidance", async () => {

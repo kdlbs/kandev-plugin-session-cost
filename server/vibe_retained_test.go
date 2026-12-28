@@ -86,13 +86,19 @@ func TestSourceOwnershipMarksVibeStoresInReaderRequests(t *testing.T) {
 	}
 
 	var chunks []sourceOwnershipClaimChunk
+	semantics := make(map[string]string)
 	stream, err := streamCombinedSourceOwnershipClaims(
 		context.Background(), "", runner, targets, []byte("reader"), make([]byte, 32), 8,
 		func(_ context.Context, chunk sourceOwnershipClaimChunk) error {
 			chunks = append(chunks, chunk)
 			return nil
 		},
-		func(_ context.Context, _ []sourceOwnershipManifestEntry) error { return nil },
+		func(_ context.Context, manifest []sourceOwnershipManifestEntry) error {
+			for _, entry := range manifest {
+				semantics[entry.SubjectBinding] = entry.ReaderSemanticsVersion
+			}
+			return nil
+		},
 	)
 	if err != nil {
 		t.Fatalf("stream with one vibe and one codex target: %v", err)
@@ -114,5 +120,39 @@ func TestSourceOwnershipMarksVibeStoresInReaderRequests(t *testing.T) {
 	}
 	if len(chunks) != 2 {
 		t.Fatalf("claim chunks = %d, want 2", len(chunks))
+	}
+	if semantics["binding-vibe"] != vibeOwnershipReaderSemantics ||
+		semantics["binding-codex"] != sourceOwnershipReaderSemantics ||
+		semantics["binding-vibe"] == semantics["binding-codex"] {
+		t.Fatalf("reader semantics did not follow source type: %v", semantics)
+	}
+}
+
+func TestVibeCommittedClaimKeepsUnknownAmountsAbsent(t *testing.T) {
+	reported := sourceOwnershipClaim{
+		Model: "unknown", ModelID: "unknown", ProviderID: "mistral", Client: "mistral-vibe",
+		Undated: true, MessageCount: 1, CostSource: "Unknown",
+		Tokens: sourceOwnershipTokens{CacheRead: 200}, PartialTokenTotal: ptr(int64(1300)),
+	}
+	wire, err := json.Marshal(reported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded sourceOwnershipClaim
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := sourceOwnershipClaimToSDK(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := claim.Tokens
+	if tokens.TotalTokens == nil || *tokens.TotalTokens != 1300 ||
+		tokens.CacheReadTokens == nil || *tokens.CacheReadTokens != 200 {
+		t.Fatalf("committed counters missing from the claim: %+v", tokens)
+	}
+	if tokens.InputTokens != nil || tokens.OutputTokens != nil ||
+		tokens.CacheWriteTokens != nil || tokens.ReasoningTokens != nil || claim.Cost.ExactUSD != nil {
+		t.Fatalf("the claim inferred unsupported usage details: %+v", claim)
 	}
 }

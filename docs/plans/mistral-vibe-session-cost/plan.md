@@ -31,13 +31,12 @@ product contract.
   in the embedded Rust reader.
 - Completion deduplication by shared `action_id` and token normalization
   without double-counting cached, cache-write, or reasoning subsets.
-- Reader-first live estimates for eligible Vibe targets in automatic mode,
-  with explicit operator tokscale commands retaining precedence.
+- Reader-first live estimates for eligible Vibe targets through the authenticated
+  session-usage action.
 - Retained collection through the existing collector, ownership,
-  canonicalization, and import plumbing, with `PARSER_SEMANTICS` and
-  `sourceOwnershipReaderSemantics` updated together.
-- Visible coverage gaps for rotated journals and unknown model or price
-  attribution; cost omitted rather than measured zero.
+  canonicalization, and import plumbing, with separate reader semantics for Vibe.
+- Partial lifetime totals after journal rotation, with unknown cost and token
+  categories shown as unavailable.
 
 ### Out of scope
 
@@ -60,12 +59,10 @@ retained integration (Tasks 02 and 03) require the core contract to be stable.
 
 ## Technical approach
 
-Extend `reader-rs/src/main.rs` with unified-store support, then wire the same
-reader into the live path (automatic mode, eligible Vibe targets) and the
-retained path. Keep the existing tokscale CLI for other clients and fallback
-cases. Update the Rust `PARSER_SEMANTICS` and Go
-`sourceOwnershipReaderSemantics` constants in the same change whenever the
-normalized contract changes.
+Use the embedded reader for eligible live Vibe estimates and retained
+collection. The retained path requires the default command setting. Update
+the Rust `VIBE_PARSER_SEMANTICS` and Go `vibeOwnershipReaderSemantics` constants
+together when claim semantics change. Codex retains its existing claim identity.
 
 ## Work orders
 
@@ -96,11 +93,5 @@ case, and one rotated-journal coverage case.
   prices must remain visible as unknown, never zero.
 - Vibe store evolution can invalidate the parser; unknown versions must fail
   closed as unsupported.
-- Journal rotation deletes old records; retained history must show the gap
-  rather than invent totals.
-
-## Delivery boundary
-
-This change set is the design package only: plugin design doc, this plan, and
-its work orders. Production code, commits, pushes, and PR publication require
-a separate explicit request.
+- Journal rotation removes per-completion records. The saved projection can
+  still provide committed lifetime totals, and the UI marks these as partial.

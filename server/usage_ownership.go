@@ -1088,6 +1088,12 @@ func sourceOwnershipClaimToSDK(claim sourceOwnershipClaim) (pluginsdk.UsageOwner
 	if err != nil {
 		return pluginsdk.UsageOwnershipClaimV1{}, err
 	}
+	if claim.PartialTokenTotal != nil {
+		tokens = &pluginsdk.UsageTokenAmountsV1{
+			CacheReadTokens: ptr(claim.Tokens.CacheRead),
+			TotalTokens:     claim.PartialTokenTotal,
+		}
+	}
 	costSource := ""
 	switch claim.CostSource {
 	case "Unknown":

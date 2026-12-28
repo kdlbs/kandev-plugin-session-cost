@@ -216,6 +216,23 @@ func TestSessionUsageAction_VibeUnpricedModelOmitsCost(t *testing.T) {
 	require.False(t, *d.Models[0].CostKnown)
 }
 
+func TestSessionUsageAction_VibeShowsPartialCommittedUsage(t *testing.T) {
+	setupVibeStore(t, vibeSessionUUID)
+	wire := `{"lifetime":[{"sessionId":"` + vibeSessionUUID + `","model":"unknown","cacheRead":200,"client":"mistral-vibe","provider":"mistral","total":1300,"cost":0,"priceCoverageComplete":false,"tokenCoverageComplete":false}],"daily":[],"targets":{"live":{"status":"ready"}}}`
+	p := newVibeActionPlugin(t, vibeSessionUUID, nil, vibeRunner([]byte(wire), nil, nil, nil, nil))
+
+	_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
+	require.True(t, d.Found)
+	require.False(t, d.CostKnown)
+	require.Equal(t, "partial", d.Coverage)
+	require.EqualValues(t, 1300, d.Total)
+	require.EqualValues(t, 200, d.CacheRead)
+	require.Nil(t, d.TokenAmounts["input"])
+	require.Nil(t, d.TokenAmounts["output"])
+	require.Nil(t, d.TokenAmounts["cache_write"])
+	require.Nil(t, d.TokenAmounts["reasoning"])
+}
+
 func TestSessionUsageAction_VibeUnsupportedStoreIsExplicitlyUnavailable(t *testing.T) {
 	setupVibeStore(t, vibeSessionUUID)
 	p := newVibeActionPlugin(t, vibeSessionUUID, nil,

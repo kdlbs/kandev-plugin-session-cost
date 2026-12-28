@@ -38,10 +38,9 @@ Rejected because the user explicitly required live and retained support.
 
 ### 3. Extend the embedded Rust reader and share it (selected)
 
-Add unified-store scanning and parsing to `reader-rs/src/main.rs`. Use the same
-reader for retained collection and, in automatic mode, for eligible live Vibe
-targets. Keep the existing CLI for other clients and fallback cases. This is the
-smallest approach that satisfies both paths with one normalization contract.
+Add unified-store parsing to the embedded reader. Use that reader for eligible
+scoped live estimates and retained collection. Other targets continue through
+the existing scoped reader.
 
 ## Technical design
 
@@ -49,8 +48,9 @@ smallest approach that satisfies both paths with one normalization contract.
 
 - Scan `$VIBE_HOME/logs/session/unified/<uuid>/` and accept only the declared
   store format. Unknown formats return `unsupported`.
-- Join through the Vibe `meta.json` `session_id`; Kandev core owns verification
-  of the ACP-to-UUID mapping.
+- Check the session ID in `CURRENT` against the requested UUID. Kandev core
+  owns the ACP-to-UUID mapping. Open store files relative to the verified
+  directory and accept only regular files.
 - Resolve model from `generations/<generation>/runtime-state.json`
   `session_metadata.active_model`, falling back to `meta.json`
   `config.active_model`. Missing or conflicting evidence produces unknown model
@@ -74,36 +74,41 @@ reasoning            = reasoning_tokens
 session_total        = input_tokens + output_tokens
 ```
 
-Invalid subset relationships mark coverage invalid. Tests must include nonzero
-cache-write and reasoning values, mirrored action IDs, and two distinct actions
-with identical token counts.
+Missing or malformed required counts, a total that disagrees with input plus
+output, and invalid subset relationships mark coverage incomplete. Only optional
+subset counts default to zero.
 
 ### Live path
 
-An explicit operator tokscale command retains precedence. In automatic mode, an
-eligible Vibe target uses the embedded reader first; other clients and
-unsupported targets use the existing CLI fallback. Reader-sourced monetary
-values carry the existing estimate marker.
+The composer calls the authenticated `session-usage` action. Eligible Vibe
+targets use the embedded reader through the existing scoped estimate path, with
+or without a configured broad Tokscale command. Reader-sourced monetary values
+carry the existing estimate marker. The legacy webhook returns guidance to use
+the action.
 
 ### Retained path
 
 Reuse the existing collector, ownership, canonicalization, and import plumbing.
-Update `PARSER_SEMANTICS` and `sourceOwnershipReaderSemantics` together whenever
-the normalized contract changes. Replays remain idempotent and preserve
-estimated-cost basis and currency.
+The retained reader requires the default command setting. Vibe uses its own
+reader semantics in Rust and Go, which preserves the identities of existing
+Codex claims across a refresh. Journal claims are undated. Replays use the same
+source handle and claim identities.
 
 ### Pricing and unavailable data
 
-Use the existing tokscale pricing service. Missing model or price coverage omits
-cost rather than emitting zero; `Entry.cost` therefore needs optional presence
-semantics. Journal rotation is a hard coverage limit: old records that Vibe has
-deleted cannot be reconstructed, and retained history must show the gap.
+Use the existing Tokscale pricing service for each completion. The reader marks
+missing model or price coverage with `priceCoverageComplete: false`. Go displays
+the cost as unknown.
 
-Live responses report coverage as `complete`, `partial`, `missing`, or
-`unsupported` (unknown store format). A store that exists but whose records are
-incomplete (rotated journal) fails closed with `report_state: failed`,
-`report_error: unavailable`, and coverage `incomplete` — a contract addition
-recorded here; the UI bundle does not project the coverage field.
+Vibe keeps the two newest recovery journals. After rotation, use the projection
+named by the current generation, plus projection updates in its journal. The
+projection provides committed lifetime tokens and cache reads. Per-call model
+attribution, cost, and the rest of the token breakdown are unknown. Both live
+and retained usage mark the result as partial. The collector replaces the source
+with one undated snapshot per binding so repeated reads cannot add the same
+lifetime total twice. A missing or unreadable projection leaves the prior
+retained claims available. The composer shows that some usage details are
+unavailable.
 
 ## Files likely touched
 
@@ -112,8 +117,8 @@ recorded here; the UI bundle does not project the coverage field.
 - `server/testdata/` unified-store fixtures and `server/testdata/README.md`.
 - `docs/plans/mistral-vibe-session-cost/plan.md` and work orders.
 
-No manifest capability, UI, `go.mod`, or tokscale decomposition change is
-expected unless implementation evidence shows a contract gap.
+This uses the existing manifest capabilities and Host API. The composer uses
+the existing coverage field to show partial results.
 
 ## Verification
 

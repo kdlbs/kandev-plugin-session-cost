@@ -22,7 +22,8 @@ const (
 	sourceReaderBatchSize           = 128
 	estimateDiscoveryEntryLimit     = 200_000
 	importSourceReaderBatchSize     = 8
-	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1+vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
+	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
+	vibeOwnershipReaderSemantics    = "vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
 	sourceOwnershipClaimVersion     = 1
 	sourceOwnershipMetadataLimit    = 8_192
 	sourceOwnershipMaxSources       = 1_000_000
@@ -130,6 +131,7 @@ type sourceOwnershipClaim struct {
 	Date                  *string               `json:"date"`
 	Undated               bool                  `json:"undated"`
 	Tokens                sourceOwnershipTokens `json:"tokens"`
+	PartialTokenTotal     *int64                `json:"partialTokenTotal,omitempty"`
 	MessageCount          int64                 `json:"messageCount"`
 	CostContribution      *float64              `json:"costContribution"`
 	CostSource            string                `json:"costSource"`
@@ -152,6 +154,7 @@ type sourceOwnershipClaimJSON struct {
 	Date                  *string               `json:"date"`
 	Undated               bool                  `json:"undated"`
 	Tokens                sourceOwnershipTokens `json:"tokens"`
+	PartialTokenTotal     *int64                `json:"partialTokenTotal,omitempty"`
 	MessageCount          int64                 `json:"messageCount"`
 	CostContribution      *float64              `json:"costContribution"`
 	CostSource            string                `json:"costSource"`
@@ -179,6 +182,7 @@ func (claim sourceOwnershipClaim) MarshalJSON() ([]byte, error) {
 		Date:                  claim.Date,
 		Undated:               claim.Undated,
 		Tokens:                claim.Tokens,
+		PartialTokenTotal:     claim.PartialTokenTotal,
 		MessageCount:          claim.MessageCount,
 		CostContribution:      claim.CostContribution,
 		CostSource:            costSource,
@@ -219,6 +223,7 @@ func (claim *sourceOwnershipClaim) UnmarshalJSON(data []byte) error {
 		Date:                  wire.Date,
 		Undated:               wire.Undated,
 		Tokens:                wire.Tokens,
+		PartialTokenTotal:     wire.PartialTokenTotal,
 		MessageCount:          wire.MessageCount,
 		CostContribution:      wire.CostContribution,
 		CostSource:            costSource,
@@ -645,7 +650,7 @@ func probeVibeSession(ctx context.Context, run runner, readerBinary []byte, tran
 // reader does: $VIBE_HOME when set, otherwise ~/.vibe, plus
 // logs/session/unified.
 func vibeUnifiedRoot() (string, error) {
-	home := strings.TrimSpace(os.Getenv("VIBE_HOME"))
+	home := os.Getenv("VIBE_HOME")
 	if home == "" {
 		userHome, err := os.UserHomeDir()
 		if err != nil {
@@ -1029,7 +1034,7 @@ func streamCombinedSourceOwnershipClaims(
 			if hasPrior {
 				expectedPriorRevision = prior.SourceRevision
 			}
-			semantics := sourceOwnershipReaderSemantics
+			semantics := source.readerSemantics()
 			dailyCoverage := append([]pluginsdk.UsageOwnershipDayRangeV1(nil), source.coverageByBinding[binding]...)
 			if source.canPreserveBinding(binding) {
 				operation = "preserve"
@@ -1294,7 +1299,14 @@ func (source *sourceOwnershipSource) canPreserveBinding(binding string) bool {
 	}
 	return ok && source.metadata.Status == sourceTargetReady && !source.forceReplaceByBinding[binding] &&
 		source.metadata.Fingerprint != "" && source.metadata.Fingerprint == prior.SourceFingerprint &&
-		sourceOwnershipReaderSemantics == prior.ReaderSemanticsVersion
+		source.readerSemantics() == prior.ReaderSemanticsVersion
+}
+
+func (source *sourceOwnershipSource) readerSemantics() string {
+	if source.vibeStore {
+		return vibeOwnershipReaderSemantics
+	}
+	return sourceOwnershipReaderSemantics
 }
 
 func sourceOwnershipBindings(selected map[string]struct{}, ordered []string) []string {
@@ -1605,6 +1617,14 @@ func validateSourceOwnershipClaim(claim sourceOwnershipClaim) error {
 	for _, value := range []int64{claim.Tokens.Input, claim.Tokens.Output, claim.Tokens.CacheRead, claim.Tokens.CacheWrite, claim.Tokens.Reasoning, claim.Tokens.CacheWrite1H} {
 		if value < 0 {
 			return errors.New("source ownership claim contains a negative token amount")
+		}
+	}
+	if claim.PartialTokenTotal != nil {
+		tokens := claim.Tokens
+		if *claim.PartialTokenTotal < tokens.CacheRead ||
+			tokens.Input != 0 || tokens.Output != 0 || tokens.CacheWrite != 0 || tokens.CacheWrite1H != 0 || tokens.Reasoning != 0 ||
+			claim.KeyPresent || !claim.Undated || claim.CostSource != "Unknown" {
+			return errors.New("source ownership claim contains an invalid partial token total")
 		}
 	}
 	if claim.CostSource != "Unknown" && claim.CostSource != "ProviderReported" && claim.CostSource != "Estimated" {

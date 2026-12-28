@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use tokscale_core::pricing::PricingService;
 use tokscale_core::sessions::{CostSource, UnifiedMessage};
 use tokscale_core::{BucketTimezone, ClientId, ScannerSettings, TokenBreakdown};
@@ -24,8 +24,10 @@ const MAX_TARGETS: usize = 128;
 const MAX_MANIFEST_TARGETS: usize = 8_192;
 const MAX_KEYLESS_GROUPS_PER_SOURCE: usize = 1_000_000;
 const CLAIM_STREAM_VERSION: u32 = 1;
-const PARSER_SEMANTICS: &str =
-    "codex-rollout-claims-v1+vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11";
+const CODEX_PARSER_SEMANTICS: &str =
+    "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11";
+const VIBE_PARSER_SEMANTICS: &str =
+    "vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11";
 const SOURCE_HANDLE_DOMAIN: &[u8] = b"kandev.session_cost.source_handle.v1";
 const DEDUP_KEY_DOMAIN: &[u8] = b"kandev.session_cost.dedup_key.v1";
 
@@ -115,11 +117,15 @@ enum TargetStatus {
 struct Entry {
     session_id: String,
     model: String,
-    input: i64,
-    output: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<i64>,
     cache_read: i64,
-    cache_write: i64,
-    reasoning: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<i64>,
     message_count: i64,
     provider: String,
     client: String,
@@ -127,6 +133,8 @@ struct Entry {
     total: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_coverage_complete: Option<bool>,
     // Upstream #24 wire semantics: cost is always emitted and
     // price_coverage_complete marks whether every contributing message had
     // known pricing, so readers report unknown cost rather than a zero.
@@ -152,6 +160,10 @@ struct SourceClaim {
     date: Option<String>,
     undated: bool,
     tokens: TokenBreakdown,
+    // A projection can attest to a total and cache reads without supplying
+    // the disjoint token categories of a completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial_token_total: Option<i64>,
     message_count: i64,
     cost_contribution: Option<f64>,
     cost_source: CostSource,
@@ -329,6 +341,7 @@ fn validate_request(request: &Request) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+#[cfg(test)]
 async fn read_sources(request: Request) -> Result<Response, Box<dyn std::error::Error>> {
     read_sources_with_spool(request, None).await
 }
@@ -412,34 +425,23 @@ async fn read_sources_with_spool(
         });
     }
 
-    let (scan_roots, canonical_roots) = codex_roots(&settings)?;
-    let (candidates, scan_failed, truncated, _) = discover_candidates(
-        scan_roots.as_slice(),
-        &canonical_roots,
-        &ids,
-        request.discovery_entry_limit,
-    );
+    let (candidates, scan_failed, truncated, _) = if ids.is_empty() {
+        Default::default()
+    } else {
+        let (scan_roots, canonical_roots) = codex_roots(&settings)?;
+        discover_candidates(
+            &scan_roots,
+            &canonical_roots,
+            &ids,
+            request.discovery_entry_limit,
+        )
+    };
     if truncated {
         // An incomplete directory walk cannot prove uniqueness or absence.
-        // Discard every partial match and publish no aggregate or claims.
-        for result in targets.values_mut() {
-            result.status = TargetStatus::Unsupported;
-            result.fingerprint = None;
-            result.ownership_source_handle = None;
-            result.source_order_rank = None;
-            result.source_order_key = None;
+        // Discovery discards all Codex matches. Vibe resolves a separate store.
+        for keys in ids.values() {
+            set_target_status(&mut targets, keys, TargetStatus::Unsupported);
         }
-        if let Some(mut spool) = claim_spool {
-            spool.flush()?;
-        }
-        return Ok(Response {
-            lifetime: Vec::new(),
-            daily: Vec::new(),
-            targets,
-            claim_stream_version: claim_stream.then_some(CLAIM_STREAM_VERSION),
-            claim_count: claim_stream.then_some(0),
-            claim_bytes: claim_stream.then_some(0),
-        });
     }
     let mut source_rank_by_id = source_ranks(&candidates);
     if claim_stream && !metadata_only {
@@ -482,6 +484,7 @@ async fn read_sources_with_spool(
 
     let mut lifetime = HashMap::<GroupKey, Aggregate>::new();
     let mut daily = HashMap::<GroupKey, Aggregate>::new();
+    let mut partial_lifetime = Vec::new();
     let mut claim_count = 0u64;
     let mut claim_bytes = 0u64;
     let mut claim_spool = claim_spool.map(io::BufWriter::new);
@@ -705,7 +708,7 @@ async fn read_sources_with_spool(
             &mut claim_bytes,
         )?;
     } else {
-        read_vibe_stores(
+        partial_lifetime = read_vibe_stores(
             &vibe_ids,
             &mut targets,
             pricing.as_deref(),
@@ -730,12 +733,13 @@ async fn read_sources_with_spool(
     if let Some(mut spool) = claim_spool {
         spool.flush()?;
     }
+    let mut lifetime = finish(lifetime);
+    if !partial_lifetime.is_empty() {
+        lifetime.append(&mut partial_lifetime);
+        sort_entries(&mut lifetime);
+    }
     Ok(Response {
-        lifetime: if claim_stream {
-            Vec::new()
-        } else {
-            finish(lifetime)
-        },
+        lifetime,
         daily: if claim_stream {
             Vec::new()
         } else {
@@ -748,58 +752,22 @@ async fn read_sources_with_spool(
     })
 }
 
-/// Resolves the unified-store directory for one Vibe session: `VIBE_HOME`
-/// when set, otherwise `~/.vibe`.
-fn vibe_store_dir(id: &str) -> Option<PathBuf> {
+fn read_vibe_target(
+    id: &str,
+    metadata_only: bool,
+) -> Result<(String, Option<vibe::VibeParseOutcome>), TargetStatus> {
     let home = std::env::var_os("VIBE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| tokscale_core::paths::home_dir().map(|home| home.join(".vibe")))?;
-    Some(
-        home.join("logs")
-            .join("session")
-            .join("unified")
-            .join(id),
-    )
-}
-
-/// Content fingerprint of a Vibe store: a SHA-256 over the sorted
-/// (relative path, length, mtime) of every file. Appends, journal rotation,
-/// and model-state changes all move it, and it is stable across the
-/// inventory and claim reads of one collection pass.
-fn vibe_store_fingerprint(dir: &Path) -> Option<String> {
-    let mut entries = Vec::new();
-    for entry in WalkDir::new(dir).follow_links(false).into_iter() {
-        let entry = entry.ok()?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let metadata = entry.metadata().ok()?;
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
-        let relative = entry
-            .path()
-            .strip_prefix(dir)
-            .ok()?
-            .to_string_lossy()
-            .to_string();
-        entries.push((relative, metadata.len(), modified));
-    }
-    entries.sort();
-    let mut hasher = Sha256::new();
-    for (relative, len, modified) in entries {
-        hasher.update(relative.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(len.to_string().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(modified.to_string().as_bytes());
-        hasher.update(b"\n");
-    }
-    Some(format!("sha256:{:x}", hasher.finalize()))
+        .or_else(|| tokscale_core::paths::home_dir().map(|home| home.join(".vibe")))
+        .ok_or(TargetStatus::ReadFailed)?;
+    vibe::VibeStore::open(&home, id)
+        .and_then(|store| store.read(metadata_only))
+        .map_err(|status| match status {
+            vibe::VibeStoreStatus::Missing => TargetStatus::Missing,
+            vibe::VibeStoreStatus::Unsupported => TargetStatus::Unsupported,
+            vibe::VibeStoreStatus::ReadFailed => TargetStatus::ReadFailed,
+        })
 }
 
 /// Deterministic source order key for a Vibe store. Vibe roots sort after
@@ -823,52 +791,48 @@ fn read_vibe_stores(
     metadata_only: bool,
     claim_stream: bool,
     lifetime: &mut HashMap<GroupKey, Aggregate>,
-) {
+) -> Vec<Entry> {
+    let mut partial = Vec::new();
     for (id, keys) in vibe_ids {
-        let Some(dir) = vibe_store_dir(id) else {
-            set_target_status(targets, keys, TargetStatus::ReadFailed);
-            continue;
-        };
-        match vibe::vibe_store_status(&dir) {
-            vibe::VibeStoreStatus::Missing => {}
-            vibe::VibeStoreStatus::Unsupported => {
-                set_target_status(targets, keys, TargetStatus::Unsupported);
+        let (fingerprint, outcome) = match read_vibe_target(id, metadata_only) {
+            Ok(result) => result,
+            Err(status) => {
+                set_target_status(targets, keys, status);
+                continue;
             }
-            vibe::VibeStoreStatus::Ready => {
-                if metadata_only {
-                    set_target_status(targets, keys, TargetStatus::Ready);
-                    set_target_fingerprint(targets, keys, vibe_store_fingerprint(&dir));
-                    if claim_stream {
-                        set_target_order_key(targets, keys, vibe_source_order_key(id));
-                    }
-                    continue;
-                }
-                let outcome = vibe::parse_vibe_store(&dir);
-                if outcome.status != vibe::VibeStoreStatus::Ready {
-                    set_target_status(targets, keys, TargetStatus::Unsupported);
-                    continue;
-                }
-                if outcome.incomplete_records > 0 {
-                    // Records with usage but no stable action identity, or
-                    // with invalid subset relationships, were skipped: the
-                    // remaining totals would undercount, so fail closed
-                    // rather than present partial usage as complete.
-                    set_target_status(targets, keys, TargetStatus::ReadFailed);
-                    continue;
-                }
-                for message in vibe_messages(id, &outcome, pricing) {
-                    // Upstream #24 wire semantics: a message whose cost source
-                    // is still Unknown (unpriced or unattributed model) marks
-                    // the aggregate's price coverage incomplete, so the entry
-                    // serializes with priceCoverageComplete=false and the cost
-                    // stays unknown rather than becoming a measured zero.
-                    let price_coverage_complete = message.cost_source != CostSource::Unknown;
-                    add_message(lifetime, &message, None, price_coverage_complete);
-                }
-                set_target_status(targets, keys, TargetStatus::Ready);
+        };
+        if let Some(outcome) = outcome {
+            if let Some(usage) = outcome.committed_usage {
+                partial.push(Entry {
+                    session_id: id.clone(),
+                    model: "unknown".into(),
+                    input: None,
+                    output: None,
+                    cache_read: usage.cache_read,
+                    cache_write: None,
+                    reasoning: None,
+                    message_count: 0,
+                    provider: "mistral".into(),
+                    client: "mistral-vibe".into(),
+                    total: Some(usage.total),
+                    date: None,
+                    token_coverage_complete: Some(false),
+                    cost: 0.0,
+                    price_coverage_complete: false,
+                });
+            }
+            for completion in &outcome.completions {
+                let (message, coverage) = vibe_completion_message(id, completion, pricing);
+                add_message(lifetime, &message, None, coverage);
             }
         }
+        set_target_status(targets, keys, TargetStatus::Ready);
+        set_target_fingerprint(targets, keys, Some(fingerprint));
+        if claim_stream {
+            set_target_order_key(targets, keys, vibe_source_order_key(id));
+        }
     }
+    partial
 }
 
 /// Emits ownership claims for Vibe unified-store targets. Each deduplicated
@@ -890,74 +854,84 @@ fn read_vibe_claims(
     claim_bytes: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (id, keys) in vibe_ids {
-        let Some(dir) = vibe_store_dir(id) else {
-            set_target_status(targets, keys, TargetStatus::ReadFailed);
-            continue;
-        };
-        match vibe::vibe_store_status(&dir) {
-            vibe::VibeStoreStatus::Missing => {}
-            vibe::VibeStoreStatus::Unsupported => {
-                set_target_status(targets, keys, TargetStatus::Unsupported);
+        let (fingerprint, outcome) = match read_vibe_target(id, false) {
+            Ok((fingerprint, Some(outcome))) => (fingerprint, outcome),
+            Ok(_) => return Err("Vibe claim reader omitted its usage".into()),
+            Err(status) => {
+                set_target_status(targets, keys, status);
+                continue;
             }
-            vibe::VibeStoreStatus::Ready => {
-                let outcome = vibe::parse_vibe_store(&dir);
-                if outcome.status != vibe::VibeStoreStatus::Ready {
-                    set_target_status(targets, keys, TargetStatus::Unsupported);
-                    continue;
+        };
+        let rank = *source_rank_by_id
+            .get(id)
+            .ok_or("source claim rank disappeared")?;
+        let handle = source_handle_by_id
+            .get(id)
+            .ok_or("source claim handle disappeared")?;
+        let mut binding_contexts = Vec::new();
+        for key in keys {
+            let target = target_by_key
+                .get(key)
+                .ok_or("source claim target disappeared")?;
+            for subject_binding in &target.subject_bindings {
+                if subject_binding.is_empty() {
+                    return Err("source claim target is missing its Host binding".into());
                 }
-                if outcome.incomplete_records > 0 {
-                    set_target_status(targets, keys, TargetStatus::ReadFailed);
-                    continue;
-                }
-                let rank = *source_rank_by_id
-                    .get(id)
-                    .ok_or("source claim rank disappeared")?;
-                let handle = source_handle_by_id
-                    .get(id)
-                    .ok_or("source claim handle disappeared")?
-                    .clone();
-                let mut binding_contexts = Vec::new();
-                for key in keys {
-                    let Some(target) = target_by_key.get(key) else {
-                        return Err("source claim target disappeared".into());
-                    };
-                    for subject_binding in &target.subject_bindings {
-                        if subject_binding.is_empty() {
-                            return Err("source claim target is missing its Host binding".into());
-                        }
-                        binding_contexts.push(subject_binding.clone());
-                    }
-                }
-                binding_contexts.sort();
-                binding_contexts.dedup();
-                for subject_binding in binding_contexts {
-                    for (ordinal, completion) in outcome.completions.iter().enumerate() {
-                        let (message, coverage) = vibe_completion_message(id, completion, pricing);
-                        let claim = source_claim(
-                            &message,
-                            namespace_key,
-                            &subject_binding,
-                            &handle,
-                            rank,
-                            u64::try_from(ordinal)
-                                .map_err(|_| "source ordinal exceeds its integer range")?,
-                            coverage,
-                            None,
-                        );
-                        write_claim(
-                            claim_spool
-                                .as_deref_mut()
-                                .ok_or("source claim spool is missing")?,
-                            &claim,
-                            claim_count,
-                            claim_bytes,
-                        )?;
-                    }
-                }
-                set_target_status(targets, keys, TargetStatus::Ready);
-                set_target_fingerprint(targets, keys, vibe_store_fingerprint(&dir));
+                binding_contexts.push(subject_binding.as_str());
             }
         }
+        binding_contexts.sort_unstable();
+        binding_contexts.dedup();
+        for subject_binding in binding_contexts {
+            let spool = claim_spool
+                .as_deref_mut()
+                .ok_or("source claim spool is missing")?;
+            if let Some(usage) = outcome.committed_usage {
+                let mut message = UnifiedMessage::new(
+                    "mistral-vibe",
+                    "unknown",
+                    "mistral",
+                    id,
+                    0,
+                    TokenBreakdown {
+                        cache_read: usage.cache_read,
+                        ..Default::default()
+                    },
+                    0.0,
+                );
+                message.message_count = 1;
+                message.date = "".into();
+                let mut claim = source_claim(
+                    &message,
+                    namespace_key,
+                    subject_binding,
+                    handle,
+                    rank,
+                    0,
+                    false,
+                    None,
+                );
+                claim.partial_token_total = Some(usage.total);
+                write_claim(spool, &claim, claim_count, claim_bytes)?;
+            }
+            for (ordinal, completion) in outcome.completions.iter().enumerate() {
+                let (message, coverage) = vibe_completion_message(id, completion, pricing);
+                let claim = source_claim(
+                    &message,
+                    namespace_key,
+                    subject_binding,
+                    handle,
+                    rank,
+                    u64::try_from(ordinal)
+                        .map_err(|_| "source ordinal exceeds its integer range")?,
+                    coverage,
+                    None,
+                );
+                write_claim(spool, &claim, claim_count, claim_bytes)?;
+            }
+        }
+        set_target_status(targets, keys, TargetStatus::Ready);
+        set_target_fingerprint(targets, keys, Some(fingerprint));
     }
     Ok(())
 }
@@ -971,8 +945,8 @@ fn vibe_completion_message(
     completion: &vibe::VibeCompletion,
     pricing: Option<&PricingService>,
 ) -> (UnifiedMessage, bool) {
-    // parse_vibe_store validated the subset relationships already.
-    let tokens = vibe::normalize_vibe_usage(&completion.usage).unwrap_or_default();
+    // The Vibe parser has already validated the subset relationships.
+    let tokens = vibe::normalize_vibe_usage(&completion.usage).expect("validated Vibe usage");
     let model = completion
         .model
         .clone()
@@ -1001,49 +975,6 @@ fn vibe_completion_message(
         }
     }
     (message, coverage)
-}
-
-/// Groups a store's deduplicated completions by resolved model into one
-/// message per model. Completions without model evidence (or with conflicting
-/// evidence) group under "unknown" and stay unpriced.
-fn vibe_messages(
-    id: &str,
-    outcome: &vibe::VibeParseOutcome,
-    pricing: Option<&PricingService>,
-) -> Vec<UnifiedMessage> {
-    let mut groups = BTreeMap::<String, (TokenBreakdown, i64)>::new();
-    for completion in &outcome.completions {
-        let Ok(tokens) = vibe::normalize_vibe_usage(&completion.usage) else {
-            // parse_vibe_store already validated the subset relationships.
-            continue;
-        };
-        let model = completion.model.clone().unwrap_or_else(|| "unknown".to_string());
-        let group = groups.entry(model).or_default();
-        group.0.input += tokens.input;
-        group.0.output += tokens.output;
-        group.0.cache_read += tokens.cache_read;
-        group.0.cache_write += tokens.cache_write;
-        group.0.reasoning += tokens.reasoning;
-        group.1 += 1;
-    }
-    groups
-        .into_iter()
-        .map(|(model, (tokens, count))| {
-            let mut message =
-                UnifiedMessage::new("mistral-vibe", &model, "mistral", id, 0, tokens, 0.0);
-            message.message_count = i32::try_from(count).unwrap_or(i32::MAX);
-            if model != "unknown" {
-                if let Some(pricing) = pricing {
-                    let estimate = pricing.estimate_message(&message);
-                    if estimate.coverage {
-                        message.cost = estimate.cost;
-                        message.cost_source = CostSource::Estimated;
-                    }
-                }
-            }
-            message
-        })
-        .collect()
 }
 
 fn set_target_status(
@@ -1167,10 +1098,10 @@ fn source_handle(namespace_key: &[u8], normalized_transcript_id: &str) -> Vec<u8
     )
 }
 
-fn dedup_key_digest(namespace_key: &[u8], dedup_key: &[u8]) -> Vec<u8> {
+fn dedup_key_digest(namespace_key: &[u8], reader_semantics: &str, dedup_key: &[u8]) -> Vec<u8> {
     framed_hmac(
         namespace_key,
-        &[DEDUP_KEY_DOMAIN, PARSER_SEMANTICS.as_bytes(), dedup_key],
+        &[DEDUP_KEY_DOMAIN, reader_semantics.as_bytes(), dedup_key],
     )
 }
 
@@ -1184,10 +1115,15 @@ fn source_claim(
     price_coverage_complete: bool,
     timezone: Option<String>,
 ) -> SourceClaim {
+    let reader_semantics = if message.client == "mistral-vibe" {
+        VIBE_PARSER_SEMANTICS
+    } else {
+        CODEX_PARSER_SEMANTICS
+    };
     let key_digest = message
         .dedup_key
         .as_deref()
-        .map(|key| dedup_key_digest(namespace_key, key.as_bytes()));
+        .map(|key| dedup_key_digest(namespace_key, reader_semantics, key.as_bytes()));
     source_claim_with_digest(
         message,
         subject_binding,
@@ -1242,6 +1178,7 @@ fn source_claim_with_digest(
             cache_write_1h: message.tokens.cache_write_1h,
             reasoning: message.tokens.reasoning,
         },
+        partial_token_total: None,
         message_count: i64::from(message.message_count),
         cost_contribution,
         cost_source: message.cost_source,
@@ -1723,16 +1660,17 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
             Entry {
                 session_id: key.session_id,
                 model: key.model,
-                input: value.input,
-                output: value.output,
+                input: Some(value.input),
+                output: Some(value.output),
                 cache_read: value.cache_read,
-                cache_write: value.cache_write,
-                reasoning: value.reasoning,
+                cache_write: Some(value.cache_write),
+                reasoning: Some(value.reasoning),
                 message_count: value.message_count,
                 provider: providers.join(", "),
                 client: value.first_client,
                 total,
                 date: key.date,
+                token_coverage_complete: None,
                 cost: if value.price_incomplete {
                     0.0
                 } else {
@@ -1742,6 +1680,11 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
             }
         })
         .collect();
+    sort_entries(&mut entries);
+    entries
+}
+
+fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
         (&a.session_id, &a.model, &a.date, &a.provider).cmp(&(
             &b.session_id,
@@ -1750,7 +1693,6 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
             &b.provider,
         ))
     });
-    entries
 }
 
 fn valid_day(value: &str) -> bool {
@@ -1814,12 +1756,20 @@ mod tests {
             "d9fda0aa46ff692159914b821a2dc895750813315fdd1fc27c19570310fda366"
         );
         assert_eq!(
-            hex(&super::dedup_key_digest(&namespace_key, b"dedup-key\0\xff")),
-            "1ff1562affbc838ad44f1a6482d43c5cdf844af9ffc33de4d1dffe1a7db71488"
+            hex(&super::dedup_key_digest(
+                &namespace_key,
+                super::CODEX_PARSER_SEMANTICS,
+                b"dedup-key\0\xff"
+            )),
+            "f64edea832ee5f19ff0c98fe3dd7a8249479ceba2df594d599a3727e5e01a989"
         );
         assert_eq!(
-            hex(&super::dedup_key_digest(&namespace_key, b"")),
-            "75a6fb926c1b1d7d33800cd5035acae4dc97269ca4e05ef730182e6f4b14139e"
+            hex(&super::dedup_key_digest(
+                &namespace_key,
+                super::CODEX_PARSER_SEMANTICS,
+                b""
+            )),
+            "012b0d0c3cfd45fc88ec08096e01d1e86ff8a2388cd7fae2d3c393e678fc7927"
         );
     }
 
@@ -2166,6 +2116,7 @@ mod tests {
                 cache_write_1h: 0,
                 reasoning: 0,
             },
+            partial_token_total: None,
             message_count: 1,
             cost_contribution: Some(cost),
             cost_source: super::CostSource::Estimated,
@@ -2248,7 +2199,7 @@ mod tests {
         );
         let rows = finish(aggregates);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].input, i64::MAX);
+        assert_eq!(rows[0].input, Some(i64::MAX));
         assert_eq!(rows[0].total, None);
     }
 
@@ -2450,9 +2401,9 @@ mod tests {
         assert!(
             actual.lifetime.iter().any(|entry| {
                 entry.session_id.ends_with(&format!("-{fork_id}"))
-                    && entry.input == 200
+                    && entry.input == Some(200)
                     && entry.cache_read == 50
-                    && entry.output == 20
+                    && entry.output == Some(20)
                     && entry.total == Some(270)
             }),
             "forked rollout contributes only its own usage delta and normalized total"
@@ -2680,8 +2631,8 @@ mod tests {
         );
         assert!(report.lifetime.iter().any(|entry| {
             entry.session_id.ends_with(&format!("-{large_id}"))
-                && entry.input == 7
-                && entry.output == 1
+                && entry.input == Some(7)
+                && entry.output == Some(1)
         }));
         assert!(report.lifetime.iter().all(|entry| {
             !entry.session_id.ends_with(&format!("-{oversized_id}"))
@@ -3149,11 +3100,11 @@ mod tests {
                 entry_snapshot(
                     entry.session_id,
                     entry.model,
-                    entry.input,
-                    entry.output,
+                    entry.input.expect("complete source input"),
+                    entry.output.expect("complete source output"),
                     entry.cache_read,
-                    entry.cache_write,
-                    entry.reasoning,
+                    entry.cache_write.expect("complete source cache writes"),
+                    entry.reasoning.expect("complete source reasoning"),
                     entry.message_count,
                     entry.provider,
                     entry.client,
@@ -3295,11 +3246,8 @@ mod tests {
             None => serde_json::json!({"session_id": id, "config": {}}),
         };
         fs::write(dir.join("meta.json"), meta.to_string()).expect("write meta.json");
-        fs::write(
-            dir.join("journal").join("0000000000000001.jsonl"),
-            journal,
-        )
-        .expect("write journal");
+        fs::write(dir.join("journal").join("0000000000000001.jsonl"), journal)
+            .expect("write journal");
         // A store with published history (snapshot_sequence > 0) also carries
         // its generations directory; the reader fails closed without it.
         let generation = dir.join("generations").join("0000000000000001");
@@ -3393,11 +3341,11 @@ mod tests {
         assert_eq!(entry.client, "mistral-vibe");
         assert_eq!(entry.provider, "mistral");
         assert_eq!(entry.model, model);
-        assert_eq!(entry.input, 700, "uncached input = 1000 - 200 - 100");
+        assert_eq!(entry.input, Some(700), "uncached input = 1000 - 200 - 100");
         assert_eq!(entry.cache_read, 200);
-        assert_eq!(entry.cache_write, 100);
-        assert_eq!(entry.output, 250, "non-reasoning output = 300 - 50");
-        assert_eq!(entry.reasoning, 50);
+        assert_eq!(entry.cache_write, Some(100));
+        assert_eq!(entry.output, Some(250), "non-reasoning output = 300 - 50");
+        assert_eq!(entry.reasoning, Some(50));
         assert_eq!(entry.message_count, 1);
         assert_eq!(entry.total, Some(1300));
         assert!(
@@ -3450,7 +3398,7 @@ mod tests {
     }
 
     #[test]
-    fn vibe_messages_price_covered_models_and_leave_others_unpriced() {
+    fn vibe_completions_price_covered_models_and_leave_others_unpriced() {
         let root = TestDir::new();
         let pricing_path = root.path.join("custom-pricing.json");
         fs::write(
@@ -3473,7 +3421,7 @@ mod tests {
             }
         };
         let outcome = super::vibe::VibeParseOutcome {
-            status: super::vibe::VibeStoreStatus::Ready,
+            committed_usage: None,
             completions: vec![
                 completion(
                     "action-aaa",
@@ -3506,7 +3454,13 @@ mod tests {
             incomplete_records: 0,
         };
 
-        let messages = super::vibe_messages("session-id", &outcome, Some(&pricing));
+        let messages: Vec<_> = outcome
+            .completions
+            .iter()
+            .map(|completion| {
+                super::vibe_completion_message("session-id", completion, Some(&pricing)).0
+            })
+            .collect();
 
         assert_eq!(messages.len(), 3, "one message per resolved model");
         let priced = messages
@@ -3661,8 +3615,8 @@ mod tests {
         );
         assert_eq!(response.lifetime.len(), 1);
         let entry = &response.lifetime[0];
-        assert_eq!(entry.input, 100);
-        assert_eq!(entry.output, 10);
+        assert_eq!(entry.input, Some(100));
+        assert_eq!(entry.output, Some(10));
         assert_eq!(entry.cost, 0.0, "unpriced models must not invent a cost");
         assert!(
             !entry.price_coverage_complete,
@@ -3707,7 +3661,7 @@ mod tests {
         assert_eq!(response.lifetime.len(), 1);
         let entry = &response.lifetime[0];
         assert_eq!(entry.model, "unknown");
-        assert_eq!(entry.input, 100);
+        assert_eq!(entry.input, Some(100));
         assert_eq!(
             entry.cost, 0.0,
             "unknown model attribution must remain unpriced"
@@ -3718,7 +3672,13 @@ mod tests {
         );
     }
 
-    fn vibe_claim_request(id: &str, namespace_key: &[u8], spool_path: &Path, rank: Option<u64>, handle: Option<Vec<u8>>) -> Request {
+    fn vibe_claim_request(
+        id: &str,
+        namespace_key: &[u8],
+        spool_path: &Path,
+        rank: Option<u64>,
+        handle: Option<Vec<u8>>,
+    ) -> Request {
         let mut target = serde_json::json!({
             "key": "source-0",
             "transcriptId": id,
@@ -3740,7 +3700,10 @@ mod tests {
         .expect("decode vibe claim request")
     }
 
-    fn read_claims(request: Request, spool_path: &Path) -> Result<super::Response, Box<dyn std::error::Error>> {
+    fn read_claims(
+        request: Request,
+        spool_path: &Path,
+    ) -> Result<super::Response, Box<dyn std::error::Error>> {
         let spool = open_claim_spool(spool_path).expect("create protected claim spool");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3842,7 +3805,13 @@ mod tests {
         let namespace_key = (0_u8..32).collect::<Vec<_>>();
         let handle = super::source_handle(&namespace_key, id);
         let spool_path = root.path.join("claims.ndjson");
-        let request = vibe_claim_request(id, &namespace_key, &spool_path, Some(7), Some(handle.clone()));
+        let request = vibe_claim_request(
+            id,
+            &namespace_key,
+            &spool_path,
+            Some(7),
+            Some(handle.clone()),
+        );
 
         let claims = read_claims(request, &spool_path).expect("read vibe claims");
 
@@ -3891,7 +3860,13 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = ["action-aaa", "action-bbb"]
             .iter()
-            .map(|action| super::dedup_key_digest(&namespace_key, action.as_bytes()))
+            .map(|action| {
+                super::dedup_key_digest(
+                    &namespace_key,
+                    super::VIBE_PARSER_SEMANTICS,
+                    action.as_bytes(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             digests, expected,
@@ -4018,5 +3993,183 @@ mod tests {
             spool_rows(&spool_path).is_empty(),
             "the spool stays empty for an unreadable source"
         );
+    }
+
+    fn vibe_projection_snapshot(
+        id: &str,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "format": "harness.public-session-state/v1",
+            "session": {
+                "id": id,
+                "token_usage": {
+                    "input_tokens": input, "output_tokens": output,
+                    "total_tokens": input + output, "cached_input_tokens": cache_read,
+                }
+            }
+        })
+    }
+
+    fn publish_vibe_generation(store: &Path, id: &str, sequence: u64, snapshot: serde_json::Value) {
+        use sha2::{Digest, Sha256};
+        let generation = format!("{sequence:016}");
+        let dir = store.join("generations").join(&generation);
+        let journal = format!("journal/{:016}.jsonl", sequence + 1);
+        fs::create_dir_all(&dir).expect("create generation");
+        fs::create_dir_all(store.join("journal")).expect("create journal");
+        fs::write(store.join(&journal), b"").expect("open next journal segment");
+        let projection = serde_json::to_vec(&serde_json::json!({
+            "projection_state_version": 1, "session_id": id,
+            "snapshot_sequence": sequence, "snapshot": snapshot,
+        }))
+        .expect("encode projection");
+        fs::write(dir.join("projection-state.json"), &projection).expect("write projection");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "generation": generation, "session_id": id, "snapshot_sequence": sequence,
+            "recovery_journal_segment": {"path": journal, "first_sequence": sequence + 1},
+            "projection_state": {
+                "path": "projection-state.json",
+                "sha256": format!("{:x}", Sha256::digest(&projection))
+            }
+        }))
+        .expect("encode manifest");
+        fs::write(dir.join("manifest.json"), &manifest).expect("write manifest");
+        fs::write(
+            store.join("CURRENT"),
+            serde_json::json!({
+                "store_format": super::vibe::VIBE_STORE_FORMAT, "store_format_minor": 10,
+                "session_id": id, "generation": generation, "snapshot_sequence": sequence,
+                "manifest_sha256": format!("{:x}", Sha256::digest(&manifest))
+            })
+            .to_string(),
+        )
+        .expect("publish generation");
+    }
+
+    #[test]
+    fn vibe_rotation_keeps_live_and_retained_committed_totals_current() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let _env = vibe_env(&root);
+        let store = root.path.join("vibe-home/logs/session/unified").join(ID);
+        publish_vibe_generation(&store, ID, 0, vibe_projection_snapshot(ID, 0, 0, 0));
+        fs::write(
+            store.join("journal/0000000000000001.jsonl"),
+            vibe_action_result(
+                1,
+                "first",
+                serde_json::json!({
+                    "input_tokens": 400, "output_tokens": 100, "total_tokens": 500,
+                }),
+            ),
+        )
+        .expect("write first turn");
+        publish_vibe_generation(&store, ID, 2, vibe_projection_snapshot(ID, 400, 100, 0));
+        let first = run_vibe_request(ID);
+        assert_eq!(first.lifetime[0].total, Some(500));
+        assert_eq!(first.lifetime[0].input, Some(400));
+
+        fs::write(
+            store.join("journal/0000000000000003.jsonl"),
+            vibe_action_result(
+                3,
+                "second",
+                serde_json::json!({
+                    "input_tokens": 600, "output_tokens": 200, "total_tokens": 800,
+                    "cached_input_tokens": 200,
+                }),
+            ),
+        )
+        .expect("write second turn");
+        publish_vibe_generation(&store, ID, 4, vibe_projection_snapshot(ID, 1000, 300, 200));
+        fs::remove_dir_all(store.join("generations/0000000000000000"))
+            .expect("prune initial generation");
+        fs::remove_file(store.join("journal/0000000000000001.jsonl"))
+            .expect("rotate initial journal");
+        let settled = run_vibe_request(ID);
+        assert_eq!(settled.targets["live"].status, super::TargetStatus::Ready);
+        assert_eq!(settled.lifetime.len(), 1);
+        assert_eq!(settled.lifetime[0].total, Some(1300));
+        assert_eq!(settled.lifetime[0].cache_read, 200);
+        assert_eq!(settled.lifetime[0].input, None);
+        assert_eq!(settled.lifetime[0].token_coverage_complete, Some(false));
+        assert!(!settled.lifetime[0].price_coverage_complete);
+
+        fs::write(
+            store.join("journal/0000000000000005.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "projection_delta", "sequence": 5,
+                    "payload": {"delta": [{
+                        "op": "set_envelope", "state": vibe_projection_snapshot(ID, 1200, 400, 250),
+                    }]}
+                })
+            ),
+        )
+        .expect("update the current projection");
+        let live = run_vibe_request(ID);
+        assert_eq!(live.lifetime[0].total, Some(1600));
+
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        let spool_path = root.path.join("rotated.ndjson");
+        let request = vibe_claim_request(ID, &namespace_key, &spool_path, Some(0), None);
+        let retained = read_claims(request, &spool_path).expect("read retained total");
+        assert_eq!(
+            retained.targets["source-0"].status,
+            super::TargetStatus::Ready
+        );
+        assert_eq!(
+            retained.claim_count,
+            Some(2),
+            "one snapshot for each binding"
+        );
+        for claim in spool_rows(&spool_path) {
+            assert_eq!(claim.partial_token_total, Some(1600));
+            assert_eq!(claim.tokens.cache_read, 250);
+            assert!(!claim.key_present);
+            assert!(claim.undated);
+            assert!(claim.cost_contribution.is_none());
+        }
+    }
+
+    #[test]
+    fn vibe_only_request_keeps_its_own_discovery_budget() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let mut env = vibe_env(&root);
+        let codex = root.path.join("codex");
+        let sessions = codex.join("sessions");
+        fs::create_dir_all(&sessions).expect("create Codex root");
+        write_rollout(&sessions, ID, "10-00-00", "");
+        env.set("CODEX_HOME", codex.as_os_str());
+        write_vibe_store(
+            &root.path.join("vibe-home"),
+            ID,
+            super::vibe::VIBE_STORE_FORMAT,
+            &vibe_action_result(
+                1,
+                "first",
+                serde_json::json!({
+                    "input_tokens": 9, "output_tokens": 1, "total_tokens": 10,
+                }),
+            ),
+            None,
+        );
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "discoveryEntryLimit": 1,
+            "targets": [{"key": "live", "transcriptId": ID, "vibeStore": true}]
+        }))
+        .expect("decode Vibe request");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create runtime");
+        let result = runtime.block_on(read_sources(request)).expect("read Vibe");
+        assert_eq!(result.targets["live"].status, super::TargetStatus::Ready);
+        assert_eq!(result.lifetime[0].total, Some(10));
     }
 }

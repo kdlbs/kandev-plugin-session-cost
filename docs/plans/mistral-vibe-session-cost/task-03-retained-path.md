@@ -22,9 +22,9 @@ system_design:
 
 Wire Vibe unified-session reading into retained history through the existing
 collector, ownership, canonicalization, and import plumbing. Update the Rust
-`PARSER_SEMANTICS` and Go `sourceOwnershipReaderSemantics` constants together
-whenever the normalized contract changes. Replays stay idempotent; rotated or
-unreadable records produce a visible coverage gap, never invented totals.
+`VIBE_PARSER_SEMANTICS` and Go `vibeOwnershipReaderSemantics` constants together
+when the normalized Vibe contract changes. Repeated reads keep the same claim
+identities and partial coverage remains visible.
 
 ## In scope
 
@@ -67,7 +67,7 @@ make build && make package-host && make verify-package-host
 ## Files likely touched
 
 - `server/plugin.go`, `server/source_reader.go`, and focused Go tests.
-- Rust `PARSER_SEMANTICS` and Go `sourceOwnershipReaderSemantics`.
+- Rust `VIBE_PARSER_SEMANTICS` and Go `vibeOwnershipReaderSemantics`.
 - `server/testdata/` unified-store fixtures and `server/testdata/README.md`.
 
 ## Dependencies
@@ -107,22 +107,19 @@ those targets from the store instead of scanning codex roots.
 Retained claims: each deduplicated completion becomes one claim per subject
 binding, keyed by its `action_id` (the dedup digest HMACs the action id under
 the reader semantics, so replays dedup and corrections never double-count).
-Journal records carry no wall-clock timestamp, so every Vibe claim is
-undated — no day bucket is invented. Stores with incomplete records fail
-closed as read_failed with zero claims; rotation surfaces as a fingerprint
-change (SHA-256 over the store's file inventory) driving the existing
-replace/correction machinery. Cross-workspace reads stay behind the existing
-Host binding, handle, and snapshot checks, which the new requests reuse
-unchanged.
+Journal records carry no wall-clock timestamp. Every Vibe claim is undated.
+After rotation, the reader uses the current projection to emit one undated
+snapshot per binding. It reports committed lifetime tokens and cache reads.
+Cost and the other token categories stay unknown. This snapshot replaces the
+previous source revision. If the projection is unreadable, the collector
+preserves prior claims. All reads and writes use the existing Host binding,
+handle, and snapshot checks.
 
-`PARSER_SEMANTICS` and `sourceOwnershipReaderSemantics` were bumped together
-to `codex-rollout-claims-v1+vibe-unified-claims-v1/...` in this change.
-Operational note: because the dedup digest HMACs the semantics value, the
-first collection after deploying this version re-reads (operation "replace")
-every prior source once, including codex sources; subsequent replays are
-idempotent. The Rust framing-vector test was updated to the new digests.
+Vibe claims use `vibe-unified-claims-v1/...`. Codex claims retain
+`codex-rollout-claims-v1/...` and their existing digests, including when a
+refresh mixes newly read sources and preserved claims.
 
-Verification: 5 new Rust claim tests (metadata fingerprint/order-key/handle,
+Initial verification: 5 new Rust claim tests (metadata fingerprint/order-key/handle,
 undated keyed claims per binding with action-id digests, rank requirement,
 foreign-handle rejection, incomplete-records fail-closed) plus the full suite
 at 36 passed across repeated runs; 1 new Go test marking vibe targets in both
