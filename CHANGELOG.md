@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0] - 2026-12-28
+
+### Changed
+
+- feat: show session cost for Cursor sessions (#34) (bed0bb1)
+
+
 ## [0.16.0] - 2026-12-27
 
 ### Changed
