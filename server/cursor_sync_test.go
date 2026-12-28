@@ -187,6 +187,76 @@ func TestCursorClosedPluginStartsNoSync(t *testing.T) {
 	require.Zero(t, f.syncs.Load())
 }
 
+func TestCursorSlowFailureBacksOffFromItsEnd(t *testing.T) {
+	cursorCache(t, true, 10*time.Minute)
+	release := make(chan struct{})
+	f := newCursorFixture(t, release, nil)
+	start := time.Now()
+	var elapsed atomic.Int64
+	f.p.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	f.live(t, false)
+	elapsed.Store(int64(90 * time.Second))
+	close(release)
+	f.waitSync(t)
+
+	response := f.live(t, false)
+	require.False(t, response.CursorSync.Syncing)
+	require.Equal(t, cursorProblemSyncFailed, response.CursorSync.Problem)
+	require.Equal(t, int32(1), f.syncs.Load())
+}
+
+func TestCursorFailedRefreshOfAFreshCacheIsReported(t *testing.T) {
+	usage := cursorCache(t, true, time.Second)
+	f := newCursorFixture(t, nil, nil)
+	f.live(t, true)
+	f.waitSync(t)
+	require.Equal(t, cursorProblemSyncFailed, f.live(t, false).CursorSync.Problem)
+
+	// A later write, such as a manual sync, clears the problem.
+	writeCursorUsage(t, usage, time.Now())
+	require.Empty(t, f.live(t, false).CursorSync.Problem)
+}
+
+func TestCursorSavedUsageIsReadAgainAfterASync(t *testing.T) {
+	usage := cursorCache(t, true, 2*time.Minute)
+	release := make(chan struct{})
+	p, _ := historyPlugin(t, retainedProtocolFixture{list: targetPage})
+	p.run = func(context.Context, string, ...string) ([]byte, error) {
+		<-release
+		writeCursorUsage(t, usage, time.Now())
+		return nil, nil
+	}
+	p.ownershipSourceRun = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	done := pluginsdk.Session{ID: "session-1", TaskID: "task-1", State: "COMPLETED"}
+	saved := &sessionCostResponse{Found: true, Saved: true, ReportState: reportStateReady}
+	savedAt := time.Now().Add(-time.Hour)
+	read := func() *sessionCostResponse {
+		copy := *saved
+		return p.indexedSessionUsage("ws-1", done, testTarget(), cursorClient, &copy, savedAt, false, 1, 10)
+	}
+	require.Equal(t, reportStateReady, read().ReportState)
+
+	_, finished := p.startCursorSync(map[string]any{}, false)
+	require.NotNil(t, finished)
+	require.Equal(t, reportStatePending, read().ReportState, "a saved amount waits for the running sync")
+	scope := ownershipRefreshScope("ws-1", testTarget(), cursorClient)
+	require.False(t, p.ownershipCoordinator().hasScope(scope), "the cache is not read while it is being synced")
+
+	close(release)
+	<-finished
+	require.Equal(t, reportStatePending, read().ReportState)
+	require.True(t, p.ownershipCoordinator().hasScope(scope), "a sync makes the older saved amount outdated")
+}
+
+func TestCursorSavedAmountCarriesNoSyncTime(t *testing.T) {
+	response := &sessionCostResponse{Found: true, Saved: true, ReportState: reportStateReady}
+	applyCursorSync(response, &cursorSyncInfo{SyncedAt: "2026-12-28T08:00:00Z"})
+	require.Empty(t, response.CursorSync.SyncedAt)
+}
+
 func missingSourceRunner(t *testing.T) runner {
 	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		body, err := os.ReadFile(args[0])

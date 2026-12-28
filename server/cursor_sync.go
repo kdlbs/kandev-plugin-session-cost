@@ -32,12 +32,24 @@ type cursorSyncInfo struct {
 
 // cursorSync allows one sync at a time. The zero value is ready to use.
 type cursorSync struct {
-	mu          sync.Mutex
-	done        chan struct{}
-	cancel      context.CancelFunc
+	mu     sync.Mutex
+	done   chan struct{}
+	cancel context.CancelFunc
+	// lastAttempt is when the latest sync started or ended.
 	lastAttempt time.Time
-	failed      bool
-	closed      bool
+	// succeededAt is when a sync last rewrote the cache.
+	succeededAt time.Time
+	// failedFrom is the cache time a failed sync left in place.
+	failed     bool
+	failedFrom time.Time
+	closed     bool
+}
+
+// state reports whether a sync is running and when one last succeeded.
+func (c *cursorSync) state() (bool, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done != nil, c.succeededAt
 }
 
 func (c *cursorSync) running() bool {
@@ -105,7 +117,7 @@ func (p *plugin) startCursorSync(cfg map[string]any, force bool) (cursorSyncInfo
 		go p.runCursorSync(ctx, cancel, cmd, usage, syncedAt)
 	}
 	info.Syncing = c.done != nil
-	if !info.Syncing && c.failed && now.Sub(syncedAt) >= cursorSyncFreshness {
+	if !info.Syncing && c.failed && syncedAt.Equal(c.failedFrom) {
 		info.Problem = cursorProblemSyncFailed
 	}
 	return info, c.done
@@ -126,7 +138,12 @@ func (p *plugin) runCursorSync(ctx context.Context, cancel context.CancelFunc, c
 	c := &p.cursor
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.failed = failed
+	// The retry cooldown counts from the end of a slow attempt.
+	c.lastAttempt = p.now()
+	c.failed, c.failedFrom = failed, before
+	if !failed {
+		c.succeededAt = c.lastAttempt
+	}
 	close(c.done)
 	c.done, c.cancel = nil, nil
 }
@@ -147,7 +164,12 @@ func applyCursorSync(response *sessionCostResponse, info *cursorSyncInfo) {
 	if info == nil {
 		return
 	}
-	response.CursorSync = info
+	copied := *info
+	// A saved amount is dated by its own save time, not by the cache.
+	if response.Saved {
+		copied.SyncedAt = ""
+	}
+	response.CursorSync = &copied
 	response.CostIsEstimate = response.Found
 	if info.Syncing && response.ReportState == reportStateReady {
 		response.ReportState = reportStatePending

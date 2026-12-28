@@ -642,6 +642,18 @@ test("Cursor costs are approximate, show their sync time, and explain sync probl
   }
 });
 
+test("a missing Cursor login is explained instead of a missing transcript", async () => {
+  const empty = { found: false, cost: 0, turns: 0, input: 0, output: 0, report_state: "failed", report_error: "source_missing", compatibility: "source_missing", acp_session_id: "" };
+  for (const [sync, pattern] of [[{ problem: "login_required" }, /tokscale cursor login/], [{}, /No recorded usage/]]) {
+    const view = createActionHarness({ action: true });
+    view.trigger().props.onClick();
+    view.requests[0].resolve(costResponse({ ...empty, cursor_sync: sync }));
+    await flushPromises();
+    assert.match(view.text(), pattern);
+    assert.doesNotMatch(view.text(), /transcript/);
+  }
+});
+
 test("second tap closes without loading and reopening rechecks saved usage", async () => {
   const view = createActionHarness();
 

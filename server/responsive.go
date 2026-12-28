@@ -278,7 +278,18 @@ func (p *plugin) indexedSessionUsage(workspace string, session pluginsdk.Session
 	if p.ownershipCoordinator().hasScope(scope) {
 		return pending()
 	}
-	if !refresh {
+	outdated := false
+	if client == cursorClient {
+		syncing, syncedAt := p.cursor.state()
+		// Reading now would publish the cache from before this sync. A later
+		// poll queues the read.
+		if syncing {
+			return pending()
+		}
+		last, ok := p.recentRefresh(scope)
+		outdated = savedAt.Before(syncedAt) && (!ok || last.at.Before(syncedAt))
+	}
+	if !refresh && !outdated {
 		if last, ok := p.recentRefresh(scope); ok {
 			if last.code != "" && !savedAt.After(last.at) {
 				failed := p.canonicalReadFailure(session.ID, warn, high)

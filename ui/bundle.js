@@ -677,6 +677,14 @@ function tooltipBody(h, ui, state, t, locale) {
     }
   }
   var preparing = d && d.canonical_pending && !d.estimate_reason && !d.compatibility && d.report_state !== "failed";
+  // Cursor has no local transcript, so a missing source means no synced usage.
+  if (!state.error && d && d.cursor_sync && !d.found && (d.report_state !== "failed" || d.compatibility === "source_missing")) {
+    var loggedOut = cursorProblemKey(d) === "cursorLoginRequired";
+    if (loggedOut || !(state.loading || state.pending)) {
+      return stateShell(h, header, translate(t, cursorProblemKey(d) || "noRecordedUsage"));
+    }
+    if (d.compatibility === "source_missing") status = null;
+  }
   if ((state.loading || state.pending) && !hasCost && !state.error && (!status || preparing)) {
     return stateShell(
       h,
