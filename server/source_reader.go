@@ -19,9 +19,12 @@ import (
 )
 
 const (
-	sourceReaderBatchSize           = 128
-	estimateDiscoveryEntryLimit     = 200_000
-	importSourceReaderBatchSize     = 8
+	sourceReaderBatchSize       = 128
+	estimateDiscoveryEntryLimit = 200_000
+	importSourceReaderBatchSize = 8
+	// These identify how claims were parsed, and the Host uses them in claim
+	// identity. Change them only when parsed output changes, not on every
+	// Tokscale upgrade.
 	sourceOwnershipReaderSemantics  = "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
 	vibeOwnershipReaderSemantics    = "vibe-unified-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11"
 	sourceOwnershipClaimVersion     = 1

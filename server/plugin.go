@@ -154,17 +154,19 @@ type sessionCostResponse struct {
 	Turns int64 `json:"turns"`
 	// CostPerTurn is the average spend per turn (Cost / Turns), 0 when there
 	// are no turns yet. Precomputed here so the UI stays a dumb renderer.
-	CostPerTurn  float64        `json:"cost_per_turn"`
-	CostKnown    bool           `json:"cost_known"`
-	TokenAmounts tokenDisplay   `json:"token_amounts,omitempty"`
-	Currency     string         `json:"currency,omitempty"`
-	CostBasis    string         `json:"cost_basis,omitempty"`
-	Models       []sessionModel `json:"models"`
-	Saved        bool           `json:"saved"`
-	Stale        bool           `json:"stale"`
-	Coverage     string         `json:"coverage"`
-	LastRefresh  string         `json:"last_refresh,omitempty"`
-	Error        string         `json:"error,omitempty"`
+	CostPerTurn float64 `json:"cost_per_turn"`
+	CostKnown   bool    `json:"cost_known"`
+	// PriceUnverified is set when any model's cost is approximate.
+	PriceUnverified bool           `json:"price_unverified,omitempty"`
+	TokenAmounts    tokenDisplay   `json:"token_amounts,omitempty"`
+	Currency        string         `json:"currency,omitempty"`
+	CostBasis       string         `json:"cost_basis,omitempty"`
+	Models          []sessionModel `json:"models"`
+	Saved           bool           `json:"saved"`
+	Stale           bool           `json:"stale"`
+	Coverage        string         `json:"coverage"`
+	LastRefresh     string         `json:"last_refresh,omitempty"`
+	Error           string         `json:"error,omitempty"`
 	// WarnThreshold / HighThreshold are the operator-configured USD cutoffs the
 	// UI uses to colour the amount (green < warn <= amber < high <= red).
 	WarnThreshold float64 `json:"warn_threshold"`
@@ -205,6 +207,9 @@ type sessionModel struct {
 	Reasoning    int64        `json:"reasoning"`
 	Provider     string       `json:"provider,omitempty"`
 	Cost         float64      `json:"cost"`
+	// PriceUnverified marks a cost priced from a listing that is not the
+	// model maker's, so the UI can call it approximate.
+	PriceUnverified bool `json:"price_unverified,omitempty"`
 }
 
 func (_ *plugin) HandleWebhook(_ context.Context, req *pluginsdk.WebhookRequest) (*pluginsdk.WebhookResponse, error) {
@@ -754,6 +759,7 @@ type sessionModelEntry struct {
 	PriceCoverageComplete *bool `json:"priceCoverageComplete,omitempty"`
 	TokenCoverageComplete *bool `json:"tokenCoverageComplete,omitempty"`
 	costValue             *int64
+	PriceUnverified       bool     `json:"priceUnverified,omitempty"`
 	PricedUSD             *float64 `json:"pricedUsd,omitempty"`
 	pricedAmount          *int64
 	Cost                  float64 `json:"cost"`

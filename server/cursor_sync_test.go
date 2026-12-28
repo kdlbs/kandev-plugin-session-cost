@@ -19,7 +19,7 @@ import (
 func TestCursorACPMapsToTheCursorTokscaleClient(t *testing.T) {
 	require.Equal(t, "cursor", estimateProvider("cursor-acp"))
 	require.Equal(t, "cursor", estimateProvider("Cursor"))
-	require.Equal(t, "unsupported", estimateProvider("antigravity-acp"))
+	require.Equal(t, "unsupported", estimateProvider("trae-acp"))
 	require.Equal(t, "unsupported", estimateProvider("trae-acp"))
 }
 

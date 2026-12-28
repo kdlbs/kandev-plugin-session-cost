@@ -421,7 +421,7 @@ test("new hosts render one localized Action without plugin shell styles", async 
   assert.equal(view.trigger().props.tone, "warning");
   assert.match(view.text(), /1 turno/);
   assert.match(view.text(), /\$1\.25 \/ turno/);
-  assert.doesNotMatch(view.text(), /Tokscale model cost estimate|Estimativa do Tokscale para o custo do modelo/);
+  assert.doesNotMatch(view.text(), /Tokscale estimate|Estimativa do Tokscale/);
   assert.match(view.text(), /Entrada10/);
   assert.equal(view.refresh().props["aria-label"], "Atualizar");
   assert.equal(view.refresh().props.id, "session-cost-refresh");
@@ -505,7 +505,7 @@ test("Devin estimates are labeled in details and approximate both toolbar trigge
 
   assert.equal(action.trigger().props.text, "≈$0.02");
   assert.equal(action.trigger().props.label, "Session cost");
-  assert.match(action.text(), /Tokscale model cost estimate/);
+  assert.match(action.text(), /Tokscale estimate/);
   assert.match(action.text(), /\$0\.02/);
   assert.match(action.text(), /\$0\.0087 \/ turn/);
   assert.match(action.text(), /1\.8K/);
@@ -520,13 +520,13 @@ test("Devin estimates are labeled in details and approximate both toolbar trigge
   await flushPromises();
   assert.equal(fallback.trigger().type, "Button");
   assert.match(renderedText(fallback.trigger()), /≈\$0\.02/);
-  assert.match(fallback.text(), /Tokscale model cost estimate/);
+  assert.match(fallback.text(), /Tokscale estimate/);
 
   const portuguese = createActionHarness({ action: true, locale: "pt-pt" });
   portuguese.trigger().props.onClick();
   portuguese.requests[0].resolve(estimated);
   await flushPromises();
-  assert.match(portuguese.text(), /Estimativa do Tokscale para o custo do modelo/);
+  assert.match(portuguese.text(), /Estimativa do Tokscale/);
 });
 
 test("new Action forwards the existing disclosure handlers and closes outside or on Escape", () => {
@@ -625,7 +625,7 @@ test("Cursor costs are approximate, show their sync time, and explain sync probl
   await flushPromises();
   assert.equal(view.trigger().props.text, "≈$0.09");
   assert.match(view.text(), /Cursor token cost\. Synced .*2026/);
-  assert.doesNotMatch(view.text(), /Tokscale model cost estimate/);
+  assert.doesNotMatch(view.text(), /Tokscale estimate/);
 
   const failed = createActionHarness({ action: true });
   failed.trigger().props.onClick();
@@ -679,7 +679,14 @@ test("pinned Refresh forces one request and stays open while disabled", async ()
 
   assert.ok(view.refresh());
   assert.equal(view.refresh().props.type, "button");
-  assert.match(view.refresh().props.className, /min-h-11/);
+  assert.equal(view.refresh().props.size, "icon-xs");
+  assert.equal(view.refresh().props["aria-label"], "Refresh");
+  assert.doesNotMatch(view.refresh().props.className, /(^| )(min-h-11|w-full)( |$)/);
+  assert.match(view.refresh().props.className, /pointer:coarse\)\]:h-11/);
+  // The action sits in the header, right after the title.
+  const header = findElement(view.tooltipContent(), (node) =>
+    node.children?.some((child) => child?.props?.id === "session-cost-refresh"));
+  assert.deepEqual(header.children.map((child) => child.type).slice(1), ["span", "Button"]);
 
   view.refresh().props.onClick();
 
@@ -1355,7 +1362,7 @@ test("canonical projection lag shows the last saved selection and polls for comp
   view.requests[1].resolve(costResponse({ saved: true, cost: 2, projection_status: "ready", projection_generation: "opaque-next", projection_pending: false }));
   await flushPromises();
   assert.match(view.text(), /\$2.00/);
-  assert.doesNotMatch(view.text(), /Saved usage is updating/);
+  assert.doesNotMatch(view.text(), /Updating…/);
   assert.equal(view.refresh().props.disabled, false);
   view.advanceTime(4000);
   assert.equal(view.requests.length, 2);
@@ -1414,7 +1421,7 @@ test("authorization denial clears earlier saved amounts and stops polling", asyn
     view.requests[1].reject(error);
     await flushPromises();
     assert.match(view.text(), /Saved usage is no longer accessible/);
-    assert.doesNotMatch(view.text(), /\$1.00|Showing the previous result|Saved usage is updating/);
+    assert.doesNotMatch(view.text(), /\$1.00|Showing the previous result|Saved usage is updating|Updating…/);
     assert.equal(view.trigger().props.text, undefined);
     view.advanceTime(4000);
     assert.equal(view.requests.length, 2);
@@ -1460,7 +1467,7 @@ test("the cost card displays a partial token total without implying a cost", asy
     models: [],
   }));
   await flushPromises();
-  assert.match(view.text(), /Some usage details are unavailable/);
+  assert.match(view.text(), /Partial usage/);
   assert.match(view.text(), /Total1\.3K/);
   assert.doesNotMatch(view.text(), /\$0\.00/);
 });
@@ -1577,7 +1584,7 @@ test("live estimate labels its basis, amount and saved preparation status in ord
   const text = view.text();
   const basis = text.indexOf("Live estimate");
   const amount = text.indexOf("$0.12");
-  const status = text.indexOf("Saved usage is preparing.");
+  const status = text.indexOf("Saving…");
   assert.ok(basis >= 0, "basis label is visible");
   assert.ok(amount > basis, "amount follows the basis label");
   assert.ok(status > amount, "preparation status follows the amount");
@@ -1701,7 +1708,7 @@ test("unpriced plugin use does not turn a partial estimate into a known total", 
   assert.equal(view.trigger().props.text,"≈$1.00+");
   assert.match(view.text(), /4 turns/);
   assert.match(view.text(), /\$0\.25 \/ turn/);
-  assert.doesNotMatch(view.text(), /Tokscale model cost estimate/);
+  assert.doesNotMatch(view.text(), /Tokscale estimate/);
 });
 
 test("voice breakdown remains visible before agent usage arrives", async () => {
@@ -1733,4 +1740,45 @@ test("refresh reloads personal estimates while the session popover stays pinned"
   await flushPromises();
   assert.equal(view.trigger().props.text, "≈$1.02");
   assert.match(view.text(), /Voice · whisper-1/);
+});
+
+test("live and unverified price notes sit in a small footer below the models", async () => {
+  const view = createActionHarness();
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    live_estimate: true,
+    price_unverified: true,
+    models: [{ model: "gemini-4-helium", cost: 1, input: 10, output: 5, cache_read: 0, price_unverified: true }],
+  }));
+  await flushPromises();
+
+  const text = view.text();
+  assert.ok(text.lastIndexOf("Live estimate · Unverified price") > text.indexOf("gemini-4-helium"));
+  assert.match(text, /≈\$1\.00/);
+});
+
+test("an unavailable amount explains that the model has no price", async () => {
+  const one = createActionHarness();
+  one.trigger().props.onClick();
+  one.requests[0].resolve(costResponse({
+    saved: true, cost: 0, cost_known: false,
+    models: [{ model: "mystery-1", cost: 0, cost_known: false, input: 10, output: 5, cache_read: 0 }],
+  }));
+  await flushPromises();
+  assert.match(one.text(), /No price for this model/);
+
+  const two = createActionHarness();
+  two.trigger().props.onClick();
+  two.requests[0].resolve(costResponse({
+    saved: true, cost: 0, cost_known: false,
+    models: ["mystery-1", "mystery-2"].map((model) => ({ model, cost: 0, cost_known: false, input: 10, output: 5, cache_read: 0 })),
+  }));
+  await flushPromises();
+  assert.match(two.text(), /No price for 2 models/);
+
+  const priced = createActionHarness();
+  priced.trigger().props.onClick();
+  priced.requests[0].resolve(costResponse({ saved: true }));
+  await flushPromises();
+  assert.doesNotMatch(priced.text(), /No price for/);
 });

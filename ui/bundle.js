@@ -27,6 +27,15 @@ var TRANSLATIONS = {
     canonicalPending: "Saved usage is updating. Showing the last completed selection.",
     canonicalPreparing: "Saved usage is preparing.",
     liveEstimate: "Live estimate",
+    unverifiedPrice: "Unverified price",
+    savingShort: "Saving…",
+    updatingShort: "Updating…",
+    saveFailedShort: "Save failed",
+    refreshFailedShort: "Refresh failed · Previous result",
+    timedOutShort: "Timed out · Previous result",
+    noModelPrice: "No price for this model",
+    noModelPrices_one: "No price for {{count}} model",
+    noModelPrices_other: "No price for {{count}} models",
     lastSaved: "Last saved",
     savedLabel: "Saved",
     amountUnavailable: "Amount unavailable",
@@ -60,7 +69,8 @@ var TRANSLATIONS = {
     pollingTimeout: "Cost calculation is taking too long. Refresh to try again.",
     pollingTimeoutPrevious: "Cost calculation is taking too long. Showing the previous result. Refresh to try again.",
     requestTimeout: "The session cost request took too long. Try again.",
-    unpriced: "Unpriced records · {{number}}",
+    unpriced_one: "{{count}} unpriced record",
+    unpriced_other: "{{count}} unpriced records",
     actionLabel: "Session cost",
     calculatingCost: "Calculating cost…",
     loadCostError: "Couldn't load cost: {{error}}",
@@ -72,7 +82,7 @@ var TRANSLATIONS = {
     noRecordedUsage: "No recorded usage for this session yet.",
     turnCount_one: "{{count}} turn",
     turnCount_other: "{{count}} turns",
-    tokscaleEstimate: "Tokscale model cost estimate",
+    tokscaleEstimate: "Tokscale estimate",
     cursorCost: "Cursor token cost.",
     cursorSyncedAt: "Cursor token cost. Synced {{date}}.",
     cursorLoginRequired: "Run tokscale cursor login to sync Cursor costs.",
@@ -84,7 +94,7 @@ var TRANSLATIONS = {
     cacheWrite: "Cache write",
     reasoning: "Reasoning",
     total: "Total",
-    partialUsage: "Some usage details are unavailable.",
+    partialUsage: "Partial usage",
     unavailable: "Unavailable",
     staleAt: "Last saved {{date}}. Recent usage may be missing.",
     savedAt: "Saved {{date}}",
@@ -104,6 +114,15 @@ var TRANSLATIONS = {
     canonicalPending: "A utilização guardada está a ser atualizada. A mostrar a última seleção concluída.",
     canonicalPreparing: "A utilização guardada está a ser preparada.",
     liveEstimate: "Estimativa em direto",
+    unverifiedPrice: "Preço não verificado",
+    savingShort: "A guardar…",
+    updatingShort: "A atualizar…",
+    saveFailedShort: "Falha ao guardar",
+    refreshFailedShort: "Atualização falhou · Resultado anterior",
+    timedOutShort: "Tempo esgotado · Resultado anterior",
+    noModelPrice: "Sem preço para este modelo",
+    noModelPrices_one: "Sem preço para {{count}} modelo",
+    noModelPrices_other: "Sem preço para {{count}} modelos",
     lastSaved: "Último valor guardado",
     savedLabel: "Guardado",
     amountUnavailable: "Valor indisponível",
@@ -137,7 +156,8 @@ var TRANSLATIONS = {
     pollingTimeout: "O cálculo do custo está a demorar demasiado. Atualize para tentar novamente.",
     pollingTimeoutPrevious: "O cálculo do custo está a demorar demasiado. A mostrar o resultado anterior. Atualize para tentar novamente.",
     requestTimeout: "O pedido do custo da sessão demorou demasiado. Tente novamente.",
-    unpriced: "Registos sem preço · {{number}}",
+    unpriced_one: "{{count}} registo sem preço",
+    unpriced_other: "{{count}} registos sem preço",
     actionLabel: "Custo da sessão",
     calculatingCost: "A calcular o custo…",
     loadCostError: "Não foi possível carregar o custo: {{error}}",
@@ -149,7 +169,7 @@ var TRANSLATIONS = {
     noRecordedUsage: "Ainda não há utilização registada para esta sessão.",
     turnCount_one: "{{count}} turno",
     turnCount_other: "{{count}} turnos",
-    tokscaleEstimate: "Estimativa do Tokscale para o custo do modelo",
+    tokscaleEstimate: "Estimativa do Tokscale",
     cursorCost: "Custo dos tokens no Cursor.",
     cursorSyncedAt: "Custo dos tokens no Cursor. Sincronizado em {{date}}.",
     cursorLoginRequired: "Inicie sessão no Cursor com tokscale cursor login para sincronizar os custos.",
@@ -161,7 +181,7 @@ var TRANSLATIONS = {
     cacheWrite: "Escrita da cache",
     reasoning: "Raciocínio",
     total: "Total",
-    partialUsage: "Alguns detalhes da utilização não estão disponíveis.",
+    partialUsage: "Utilização parcial",
     unavailable: "Indisponível",
     staleAt: "Última gravação em {{date}}. Pode faltar utilização recente.",
     savedAt: "Guardado em {{date}}",
@@ -229,7 +249,7 @@ function costText(data, value, maxFrac, t) {
   var partial = partialPrice(data);
   if (!maxFrac && data.includes_estimates && displayPrice(data) < 0.01) maxFrac = 5;
   if (!partial && data.cost_known === false) return translate(t, "unavailable");
-  var estimate = data.cost_is_estimate || data.includes_estimates || data.cost_basis === "estimated";
+  var estimate = data.cost_is_estimate || data.includes_estimates || data.cost_basis === "estimated" || data.price_unverified;
   return (estimate ? "≈" : "") + fmtUSD(partial ? data.priced_usd : value, maxFrac) + (partial ? "+" : "");
 }
 
@@ -285,7 +305,28 @@ function coinsIcon(h, size, color) {
 }
 
 // ---- popover pieces -------------------------------------------------------
-function headerRow(h, t) {
+function refreshIcon(h, spinning) {
+  return h(
+    "svg",
+    {
+      xmlns: "http://www.w3.org/2000/svg",
+      width: 12,
+      height: 12,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: 2,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      className: spinning ? "animate-spin" : undefined,
+      "aria-hidden": "true",
+    },
+    h("path", { d: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" }),
+    h("path", { d: "M21 3v5h-5" }),
+  );
+}
+
+function headerRow(h, t, action) {
   return h(
     "div",
     {
@@ -302,6 +343,7 @@ function headerRow(h, t) {
     },
     coinsIcon(h, 13, COLOR.accent),
     h("span", null, translate(t, "actionLabel")),
+    action || null,
   );
 }
 
@@ -391,65 +433,83 @@ function cursorProblemKey(d) {
   return problem === "sync_failed" ? "cursorSyncFailed" : null;
 }
 
-function cursorNote(h, d, t, locale) {
-  var synced = d.cursor_sync.synced_at;
-  var problem = cursorProblemKey(d);
-  var style = { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 };
+// Long statuses that have a footer-sized form. The full sentence stays available
+// as a hover title; statuses with real guidance are shown in full.
+var SHORT_STATUS = {
+  canonicalPreparing: "savingShort",
+  canonicalPending: "updatingShort",
+  estimateSaveFailed: "saveFailedShort",
+  updateFailed: "refreshFailedShort",
+  pollingTimeoutPrevious: "timedOutShort",
+};
+
+function shortStatus(t, status) {
+  var key = Object.keys(SHORT_STATUS).find(function (k) { return translate(t, k) === status; });
+  return key ? translate(t, SHORT_STATUS[key]) : null;
+}
+
+// noPriceNote explains an unavailable amount: a model has no listed price, or
+// its listing lacks a rate for some of the recorded tokens.
+function noPriceNote(d, t) {
+  if (d.cost_known !== false || partialPrice(d)) return null;
+  var unpriced = (d.models || []).filter(function (m) { return m.cost_known === false; }).length;
+  return unpriced > 1
+    ? translate(t, "noModelPrices", { count: unpriced })
+    : translate(t, "noModelPrice");
+}
+
+// cardFooter gathers every note about the amount into one small row at the
+// bottom of the card.
+function cardFooter(h, d, t, status, locale, basisKey, extra) {
+  var short = status ? shortStatus(t, status) : null;
+  var notes = [];
+  function note(text, props) {
+    if (!text) return;
+    if (notes.length) notes.push(" · ");
+    notes.push(h("span", props || null, text));
+  }
+  if (basisKey === "liveEstimate" || basisKey === "lastSaved") note(translate(t, basisKey));
+  if (short) note(short, { role: "status", "aria-live": "polite", title: status });
+  note(noPriceNote(d, t));
+  if (d.price_unverified) note(translate(t, "unverifiedPrice"));
+  if (d.coverage === "partial") note(translate(t, "partialUsage"));
+  if (partialPrice(d)) note(translate(t, "unpriced", { count: d.unpriced_count }));
+  if (d.cursor_sync) {
+    var synced = d.cursor_sync.synced_at;
+    var problem = cursorProblemKey(d);
+    note(synced ? translate(t, "cursorSyncedAt", { values: { date: formatImportTimestamp(synced, locale) } }) : translate(t, "cursorCost"));
+    if (problem) note(translate(t, problem));
+  } else if (d.cost_known !== false && d.cost_is_estimate && !d.live_estimate) {
+    note(translate(t, "tokscaleEstimate"));
+  }
+  (extra || []).forEach(function (item) {
+    note(item.text, item.error ? { style: { color: COLOR.red } } : null);
+  });
+  var guidance = status && !short
+    ? h("div", { role: "status", "aria-live": "polite" }, status)
+    : null;
+  if (!guidance && !notes.length) return null;
   return h(
     "div",
-    { style: style },
-    h("div", null, synced ? translate(t, "cursorSyncedAt", { values: { date: formatImportTimestamp(synced, locale) } }) : translate(t, "cursorCost")),
-    problem ? h("div", null, translate(t, problem)) : null,
+    { "data-cost-footer": true, style: { fontSize: "10px", opacity: 0.65, lineHeight: 1.35, textAlign: "right", overflowWrap: "anywhere" } },
+    guidance,
+    notes.length ? h("div", null, notes) : null,
   );
 }
 
-function costCard(h, d, t, status, refreshing, locale) {
+function costCard(h, d, t, status, refreshing, locale, action, extra) {
   var costKnown = d.cost_known !== false;
   var color = costKnown || partialPrice(d) ? tierColor(displayPrice(d), d.warn_threshold, d.high_threshold) : undefined;
   var basisKey = costBasisKey(d);
   var basis = basisKey ? translate(t, basisKey) : "";
   var rows = [h("div", { style: { display: "flex", alignItems: "center", gap: "8px", justifyContent: "space-between", flexWrap: "wrap" } },
-    headerRow(h, t),
+    headerRow(h, t, action),
     h("span", { title: basis, "data-cost-basis": basisKey, style: { fontSize: "16px", fontWeight: 700, color: color, fontVariantNumeric: "tabular-nums" } },
       basis ? h("span", {className:"sr-only"}, basis) : null,
       costText(d,d.cost,undefined,t)))];
-  if (partialPrice(d)) rows.push(h("span", {style: {fontSize:"11px", opacity:0.8}}, translate(t,"unpriced",{values:{number:d.unpriced_count}})));
-  if (d.live_estimate) rows.push(h("span", {style:{fontSize:"11px"}}, basis));
   if (refreshing) {
     rows.push(h("style", null, refreshStyles));
     rows.push(h("div", { role: "status", className: "sr-only" }, translate(t, "updatingCost")));
-  } else if (status) {
-    rows.push(
-      h(
-        "div",
-        {
-          role: "status",
-          "aria-live": "polite",
-          style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35, overflowWrap: "anywhere" },
-        },
-        status,
-      ),
-    );
-  }
-  if (d.coverage === "partial") {
-    rows.push(
-      h(
-        "div",
-        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
-        translate(t, "partialUsage"),
-      ),
-    );
-  }
-  if (d.cursor_sync) {
-    rows.push(cursorNote(h, d, t, locale));
-  } else if (costKnown && d.cost_is_estimate) {
-    rows.push(
-      h(
-        "div",
-        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
-        translate(t, "tokscaleEstimate"),
-      ),
-    );
   }
 
   // Cost / turn — the headline secondary metric, computed server-side.
@@ -562,9 +622,7 @@ function costCard(h, d, t, status, refreshing, locale) {
     );
   }
 
-  if (basisKey === "lastSaved" && d.saved) {
-    rows.push(h("div", { style: { fontSize: "10px", opacity: 0.65, textAlign: "right" } }, basis));
-  }
+  rows.push(cardFooter(h, d, t, refreshing ? null : status, locale, basisKey, extra));
 
   return h(
     "div",
@@ -574,15 +632,10 @@ function costCard(h, d, t, status, refreshing, locale) {
 }
 
 // tooltipBody renders the popover contents for the current fetch state.
-function savedTooltipBody(h, ui, state, t, locale) {
-  var header = headerRow(h, t);
+function savedTooltipBody(h, ui, state, t, locale, action) {
+  var header = headerRow(h, t, action);
   if (state.loading && state.data) {
-    return h(
-      "div",
-      { style: { display: "flex", flexDirection: "column", gap: "6px" } },
-      costCard(h, state.data, t, null, false, locale),
-      h("div", { style: { fontSize: "11px", opacity: 0.7 } }, translate(t, "refreshingCost")),
-    );
+    return costCard(h, state.data, t, null, false, locale, action, [{ text: translate(t, "refreshingCost") }]);
   }
   if (state.loading) {
     return stateShell(
@@ -597,16 +650,8 @@ function savedTooltipBody(h, ui, state, t, locale) {
     );
   }
   if (state.error && state.data) {
-    return h(
-      "div",
-      { style: { display: "flex", flexDirection: "column", gap: "6px" } },
-      costCard(h, state.data, t, null, false, locale),
-      h(
-        "div",
-        { style: { fontSize: "11px", color: COLOR.red } },
-        translate(t, state.data.found ? "refreshFailed" : "loadCostError", { values: { error: state.error } }),
-      ),
-    );
+    var failure = translate(t, state.data.found ? "refreshFailed" : "loadCostError", { values: { error: state.error } });
+    return costCard(h, state.data, t, null, false, locale, action, [{ text: failure, error: true }]);
   }
   if (state.error) return stateShell(h, header, translate(t, "loadCostError", { values: { error: state.error } }));
   var d = state.data;
@@ -616,20 +661,16 @@ function savedTooltipBody(h, ui, state, t, locale) {
   }
   if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
   if (!d.found) return stateShell(h, header, translate(t, "noRecordedUsage"));
-  return h(
-    "div",
-    { style: { display: "flex", flexDirection: "column", gap: "6px" } },
-    costCard(h, d, t, null, false, locale),
-    d.last_refresh
-      ? h("div", { style: { fontSize: "10px", opacity: 0.65 } }, translate(t, d.stale ? "staleAt" : "savedAt", { values: { date: formatImportTimestamp(d.last_refresh, locale) } }))
-      : null,
-    d.error ? h("div", { style: { fontSize: "11px", color: COLOR.red } }, translate(t, "refreshFailed", { values: { error: d.error } })) : null,
-  );
+  var extra = [];
+  if (d.last_refresh) {
+    extra.push({ text: translate(t, d.stale ? "staleAt" : "savedAt", { values: { date: formatImportTimestamp(d.last_refresh, locale) } }) });
+  }
+  if (d.error) extra.push({ text: translate(t, "refreshFailed", { values: { error: d.error } }), error: true });
+  return costCard(h, d, t, null, false, locale, action, extra);
 }
 
-
-function tooltipBody(h, ui, state, t, locale) {
-  var header = headerRow(h, t);
+function tooltipBody(h, ui, state, t, locale, action) {
+  var header = headerRow(h, t, action);
   var d = state.data;
   var hasCost = d && d.found && !(d.tokscale && d.tokscale.installed === false);
   var status = null;
@@ -711,16 +752,16 @@ function tooltipBody(h, ui, state, t, locale) {
   if (state.error && !d) return stateShell(h, header, status);
   if (!d) return stateShell(h, header, translate(t, "openToLoadCost"));
   if (hasCost && !d.live_estimate && (state.loading || (state.pending && (d.stale || d.projection_pending)))) {
-    return costCard(h, d, t, null, true, locale);
+    return costCard(h, d, t, null, true, locale, action);
   }
-  if (status && hasCost) return costCard(h, d, t, status, false, locale);
+  if (status && hasCost) return costCard(h, d, t, status, false, locale, action);
   if (status && !d.found) return stateShell(h, header, status);
   if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
   if (d.tokscale && d.tokscale.installed === false) {
     return stateShell(h, header, translate(t, "tokscaleUnavailable"));
   }
   if (!d.found) return stateShell(h, header, translate(t, cursorProblemKey(d) || "noRecordedUsage"));
-  return savedTooltipBody(h, ui, state, t, locale);
+  return savedTooltipBody(h, ui, state, t, locale, action);
 }
 // inlineCost is the small coloured amount shown next to the icon once loaded,
 // so the chat bar "says the cost" without needing to open the popover.
@@ -1302,6 +1343,37 @@ function makeSessionCostAction(host) {
             inlineCost(h, loaded),
           );
 
+    var refreshAction = null;
+    if (visiblePinned) {
+      var failed =
+        Boolean(visibleState.error) ||
+        Boolean(visibleState.data && visibleState.data.report_state === "failed");
+      var busy = visibleState.loading || visibleState.pending;
+      var refreshLabel = translate(t, busy ? "refreshingCost" : failed ? "retry" : "refresh");
+      refreshAction = h(
+        Button,
+        {
+          id: "session-cost-refresh",
+          type: "button",
+          variant: "ghost",
+          size: "icon-xs",
+          className: "cursor-pointer text-muted-foreground hover:text-foreground " +
+            "[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11" +
+            (ctx.presentation === "mobile" ? " min-h-11 min-w-11" : ""),
+          // Keep the header's height when the touch target grows.
+          style: { marginTop: "-4px", marginBottom: "-4px" },
+          title: refreshLabel,
+          "aria-label": refreshLabel,
+          disabled: busy,
+          onClick: function () {
+            estimateRevision[1](function (value) { return value + 1; });
+            load(true);
+          },
+        },
+        refreshIcon(h, busy),
+      );
+    }
+
     // No session yet (e.g. a quick chat before its first message): nothing to cost.
     // Kept after every hook call so hook order stays stable when a session appears.
     if (!activeSession) return null;
@@ -1349,38 +1421,8 @@ function makeSessionCostAction(host) {
                 : {},
             ),
           },
-          tooltipBody(h, ui, visibleState, t, translation && translation.locale),
+          tooltipBody(h, ui, visibleState, t, translation && translation.locale, refreshAction),
           estimateRows(h, estimates, agent, t),
-          visiblePinned
-            ? (function () {
-                var failed =
-                  Boolean(visibleState.error) ||
-                  Boolean(visibleState.data && visibleState.data.report_state === "failed");
-                var busy = visibleState.loading || visibleState.pending;
-                var label = busy
-                  ? translate(t, "refreshingCost")
-                  : failed
-                    ? translate(t, "retry")
-                    : translate(t, "refresh");
-                return h(
-                  Button,
-                  {
-                    id: "session-cost-refresh",
-                    type: "button",
-                    variant: "ghost",
-                    size: "sm",
-                    className: "min-h-11 w-full cursor-pointer",
-                    "aria-label": label,
-                    disabled: busy,
-                    onClick: function () {
-                      estimateRevision[1](function (value) { return value + 1; });
-                      load(true);
-                    },
-                  },
-                  label,
-                );
-              })()
-            : null,
         ),
       ),
     );

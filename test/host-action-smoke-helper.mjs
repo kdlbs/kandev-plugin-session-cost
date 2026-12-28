@@ -765,7 +765,7 @@ export async function runSessionCostHostSmoke({
     await expect.poll(() => requests.length, { timeout: 10_000 }).toBeGreaterThan(failedRefreshRequest);
     expect(requests.at(-1).refresh).toBe(true);
     await expect(
-      tooltip.getByText("Couldn't refresh cost. Showing the previous result. Try again.", { exact: true }).first(),
+      tooltip.getByText("Refresh failed · Previous result", { exact: true }).first(),
     ).toBeVisible();
     await expect(action).toContainText("$0.75");
     await expect(testPage.locator("#session-cost-refresh").first()).toBeEnabled();

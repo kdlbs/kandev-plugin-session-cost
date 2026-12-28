@@ -2,7 +2,7 @@ mod history;
 mod scoped;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
@@ -148,6 +148,9 @@ struct Entry {
     price_coverage_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     priced_usd: Option<f64>,
+    // The cost uses a listing that is not the model maker's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    price_unverified: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -243,6 +246,7 @@ struct Aggregate {
     cost: f64,
     price_incomplete: bool,
     has_priced_usage: bool,
+    price_unverified: bool,
     token_overflowed: bool,
 }
 
@@ -393,7 +397,43 @@ fn live_snapshot(path: &Path, scratch: &Path, expected: Fingerprint) -> io::Resu
     if bytes != expected.len || (after != expected && after.len <= expected.len) {
         return Err(io::Error::other("rollout changed during snapshot"));
     }
+    drop_partial_record(&snapshot.0)?;
     Ok(snapshot)
+}
+
+// A running agent may be midway through writing its last record. Only an
+// unterminated record can be in progress; a malformed complete line is corrupt.
+fn is_partial_record(record: &[u8]) -> bool {
+    !record.ends_with(b"\n") && serde_json::from_slice::<serde::de::IgnoredAny>(record).is_err()
+}
+
+fn drop_partial_record(path: &Path) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut end = file.metadata()?.len();
+    let mut block = vec![0; 64 * 1024];
+    let mut start = 0;
+    while end > 0 {
+        let size = end.min(block.len() as u64) as usize;
+        end -= size as u64;
+        file.seek(SeekFrom::Start(end))?;
+        file.read_exact(&mut block[..size])?;
+        if let Some(newline) = block[..size].iter().rposition(|byte| *byte == b'\n') {
+            start = end + newline as u64 + 1;
+            break;
+        }
+    }
+    let len = file.metadata()?.len();
+    // Leave an oversized tail for validation to reject.
+    if len - start > MAX_JSONL_RECORD_BYTES as u64 {
+        return Ok(());
+    }
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(start))?;
+    file.read_to_end(&mut tail)?;
+    if !tail.is_empty() && is_partial_record(&tail) {
+        file.set_len(start)?;
+    }
+    Ok(())
 }
 
 // A live snapshot may lag behind new events, but never accept a rewritten
@@ -907,6 +947,7 @@ fn read_vibe_stores(
                     cost: 0.0,
                     price_coverage_complete: false,
                     priced_usd: None,
+                    price_unverified: false,
                 });
             }
             for completion in &outcome.completions {
@@ -1650,12 +1691,33 @@ fn metadata_fingerprint(metadata: &fs::Metadata) -> Option<String> {
     Some(format!("{}:{modified}", metadata.len()))
 }
 
-fn add_message(
-    aggregates: &mut HashMap<GroupKey, Aggregate>,
+// Prices a message from its tokens unless the agent reported a cost. Returns
+// whether the cost is usable and whether it rests on an unverified listing.
+fn price_message(pricing: &PricingService, message: &mut UnifiedMessage) -> (bool, bool) {
+    if message.cost_source == CostSource::ProviderReported {
+        return (true, false);
+    }
+    let estimate = pricing.estimate_message(message);
+    message.cost = estimate.cost;
+    if estimate.coverage {
+        return (true, false);
+    }
+    // Tokscale withholds coverage from listings it cannot tie to the model's
+    // maker. Show those, but never one that lacks a rate for tokens used.
+    let explanation = pricing.explain_message(message);
+    let unverified = estimate.selected.is_some()
+        && explanation.uncovered_buckets.is_empty()
+        && serde_json::to_value(explanation.submission_safety_gap)
+            .is_ok_and(|gap| gap == "unverified_provider_identity");
+    (unverified, unverified)
+}
+
+fn add_message<'a>(
+    aggregates: &'a mut HashMap<GroupKey, Aggregate>,
     message: &UnifiedMessage,
     date: Option<String>,
     price_coverage_complete: bool,
-) {
+) -> &'a mut Aggregate {
     let key = GroupKey {
         session_id: message.session_id.to_string(),
         model: tokscale_core::model_name_for_grouping(
@@ -1704,6 +1766,7 @@ fn add_message(
     } else {
         entry.price_incomplete = true;
     }
+    entry
 }
 
 fn add_token_category(total: &mut i64, amount: i64, overflowed: &mut bool) {
@@ -1767,6 +1830,7 @@ fn finish(aggregates: HashMap<GroupKey, Aggregate>) -> Vec<Entry> {
                 price_coverage_complete: !value.price_incomplete,
                 priced_usd: (value.price_incomplete && value.has_priced_usage)
                     .then_some(value.cost),
+                price_unverified: value.price_unverified && !value.price_incomplete,
             }
         })
         .collect();
@@ -3288,6 +3352,23 @@ mod tests {
         path: PathBuf,
     }
 
+    #[test]
+    fn live_snapshot_drops_a_half_written_last_record() {
+        let root = TestDir::new();
+        let path = root.path.join("rollout.jsonl");
+        let scratch = TestDir::new();
+        for (tail, kept) in [("{\"b\":", ""), ("{\"b\":2}", "{\"b\":2}")] {
+            fs::write(&path, format!("{{\"a\":1}}\n{tail}")).expect("write rollout");
+            let before = super::fingerprint(&fs::metadata(&path).expect("stat rollout"));
+            let snapshot =
+                super::live_snapshot(&path, &scratch.path, before).expect("snapshot rollout");
+            assert_eq!(
+                fs::read_to_string(&snapshot.0).expect("read snapshot"),
+                format!("{{\"a\":1}}\n{kept}")
+            );
+            assert!(super::unchanged_prefix(&snapshot, &path).expect("compare prefix"));
+        }
+    }
     #[test]
     fn live_snapshot_is_stable_across_appends_and_removed_after_use() {
         let dir = TestDir::new();

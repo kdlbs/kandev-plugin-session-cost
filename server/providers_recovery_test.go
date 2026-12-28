@@ -6,7 +6,7 @@ import (
 )
 
 func TestProviderEstimate(t *testing.T) {
-	for label, want := range map[string]string{"claude-acp": "claude", "codex-app-server": "codex", "opencode-acp": "opencode", "": "unsupported", "Claude Code": "claude", "OpenCode": "opencode", "Codex": "codex", "unknown": "unsupported", "not claude": "unsupported"} {
+	for label, want := range map[string]string{"claude-acp": "claude", "codex-app-server": "codex", "opencode-acp": "opencode", "antigravity-acp": "antigravity-cli", "antigravity-cli": "antigravity-cli", "Antigravity": "antigravity-cli", "grok-acp": "grok", "": "unsupported", "Claude Code": "claude", "OpenCode": "opencode", "Codex": "codex", "unknown": "unsupported", "not claude": "unsupported"} {
 		require.Equal(t, want, estimateProvider(label))
 	}
 }

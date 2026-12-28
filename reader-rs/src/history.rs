@@ -84,7 +84,7 @@ pub(super) async fn read(
     let mut grouped = HashMap::<&str, Vec<Vec<u8>>>::new();
     let mut bytes = 0;
     for mut m in messages {
-        let Some(target) = wanted.get(&(m.client.as_str(), m.session_id.as_str())) else {
+        let Some(&target) = wanted.get(&(m.client.as_str(), m.session_id.as_str())) else {
             continue;
         };
         let claims = grouped.entry(&target.key).or_default();
@@ -92,14 +92,10 @@ pub(super) async fn read(
             .ownership_source_handle
             .as_deref()
             .ok_or("missing source handle")?;
-        let covered = if m.cost_source == CostSource::ProviderReported {
-            true
-        } else {
-            let estimate = pricing.estimate_message(&m);
-            m.cost = estimate.cost;
+        let (covered, _) = price_message(&pricing, &mut m);
+        if m.cost_source != CostSource::ProviderReported {
             m.cost_source = CostSource::Estimated;
-            estimate.coverage
-        };
+        }
         if m.timestamp > 0 {
             m.date = timezone.day_key(m.timestamp).into();
         }
