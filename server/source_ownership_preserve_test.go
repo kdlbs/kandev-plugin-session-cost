@@ -19,7 +19,7 @@ func TestUnchangedOwnershipSourcePreservesClaimsWithoutPayloadRead(t *testing.T)
 	prior := sourceOwnershipPriorSource{
 		SourceOrderRank:        0,
 		SourceFingerprint:      "fixture-fingerprint",
-		ReaderSemanticsVersion: sourceOwnershipReaderSemantics,
+		ReaderSemanticsVersion: "codex-rollout-claims-v1/tokscale-core-4.23.0+5569a0397b52c6c445e346814747a772fc3c0a11",
 		SourceRevision:         4,
 	}
 	target := sourceOwnershipTarget{

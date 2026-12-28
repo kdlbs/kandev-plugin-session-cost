@@ -758,6 +758,12 @@ func responseForEntries(sessionID, acpID string, entries []sessionModelEntry, wa
 		if !sessionMatches(entry.SessionID, acpID) {
 			continue
 		}
+		if !response.Found {
+			response.Coverage = "complete"
+		}
+		if entry.TokenCoverageComplete != nil && !*entry.TokenCoverageComplete {
+			response.Coverage = "partial"
+		}
 		response.Found = true
 		response.sourceEntries = append(response.sourceEntries, entry)
 		response.Cost += entry.Cost
@@ -780,9 +786,6 @@ func responseForEntries(sessionID, acpID string, entries []sessionModelEntry, wa
 		})
 	}
 	sourceDisplay(&response)
-	if response.Found {
-		response.Coverage = "complete"
-	}
 	if response.CostKnown && response.Turns > 0 {
 		response.CostPerTurn = response.Cost / float64(response.Turns)
 	}

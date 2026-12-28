@@ -84,6 +84,7 @@ var TRANSLATIONS = {
     cacheWrite: "Cache write",
     reasoning: "Reasoning",
     total: "Total",
+    partialUsage: "Some usage details are unavailable.",
     unavailable: "Unavailable",
     staleAt: "Last saved {{date}}. Recent usage may be missing.",
     savedAt: "Saved {{date}}",
@@ -160,6 +161,7 @@ var TRANSLATIONS = {
     cacheWrite: "Escrita da cache",
     reasoning: "Raciocínio",
     total: "Total",
+    partialUsage: "Alguns detalhes da utilização não estão disponíveis.",
     unavailable: "Indisponível",
     staleAt: "Última gravação em {{date}}. Pode faltar utilização recente.",
     savedAt: "Guardado em {{date}}",
@@ -429,9 +431,18 @@ function costCard(h, d, t, status, refreshing, locale) {
       ),
     );
   }
+  if (d.coverage === "partial") {
+    rows.push(
+      h(
+        "div",
+        { style: { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 } },
+        translate(t, "partialUsage"),
+      ),
+    );
+  }
   if (d.cursor_sync) {
     rows.push(cursorNote(h, d, t, locale));
-  } else if (d.cost_is_estimate) {
+  } else if (costKnown && d.cost_is_estimate) {
     rows.push(
       h(
         "div",
