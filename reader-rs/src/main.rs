@@ -906,6 +906,7 @@ fn read_vibe_stores(
                     token_coverage_complete: Some(false),
                     cost: 0.0,
                     price_coverage_complete: false,
+                    priced_usd: None,
                 });
             }
             for completion in &outcome.completions {

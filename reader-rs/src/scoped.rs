@@ -306,7 +306,7 @@ mod tests {
         fs::write(&file, format!("{row}\n{row}\n")).unwrap();
         let result = claude(&root, id, 100, &pricing).unwrap();
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].input, 10);
+        assert_eq!(result[0].input, Some(10));
         fs::create_dir(root.join("b")).unwrap();
         fs::copy(&file, root.join("b").join(format!("{id}.jsonl"))).unwrap();
         assert!(claude(&root, id, 100, &pricing).is_err());
@@ -348,7 +348,7 @@ mod tests {
         let rows = cursor(&root, id, &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message_count, 2);
-        assert_eq!(rows[0].input, 20);
+        assert_eq!(rows[0].input, Some(20));
         assert_eq!(rows[0].client, "cursor");
         assert!((rows[0].cost - 0.75).abs() < 1e-9);
         assert!(rows[0].price_coverage_complete);
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(rows[0].cost, 0.25);
         db.execute_batch(r#"INSERT INTO message VALUES ('ses_ok','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":5,"output":2}}');"#).unwrap();
         let mixed = opencode(&path, "ses_ok").unwrap();
-        assert_eq!(mixed[0].input, 15);
+        assert_eq!(mixed[0].input, Some(15));
         assert!(!mixed[0].price_coverage_complete);
         assert_eq!(mixed[0].priced_usd, Some(0.25));
         assert!(opencode(&path, "ses_other").unwrap().is_empty());
