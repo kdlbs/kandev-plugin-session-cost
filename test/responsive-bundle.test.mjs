@@ -547,7 +547,7 @@ test("pinned Refresh forces one request and stays open while disabled", async ()
 
   assert.ok(view.refresh());
   assert.equal(view.refresh().props.type, "button");
-  assert.match(view.refresh().props.className, /min-h-11/);
+  assert.match(view.refresh().props.className, /pointer:coarse\)\]:h-11/);
 
   view.refresh().props.onClick();
 
@@ -800,7 +800,7 @@ test("server refresh failure keeps the last cost and offers a retry", async () =
   );
   await flushPromises();
 
-  assert.match(view.text(), /Couldn't refresh cost\. Showing the previous result/);
+  assert.match(view.text(), /Refresh failed · Previous result/);
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, false);
   assert.doesNotMatch(view.text(), /timeout/);
@@ -962,7 +962,7 @@ test("request timeout aborts the fetch and preserves a previous result", async (
   view.advanceTimers(10000);
 
   assert.equal(refreshRequest.signal.aborted, true);
-  assert.match(view.text(), /Couldn't refresh cost\. Showing the previous result/);
+  assert.match(view.text(), /Refresh failed · Previous result/);
   assert.match(view.text(), /\$0\.58/);
   assert.equal(view.refresh().props.disabled, false);
 });
@@ -1007,7 +1007,7 @@ test("mobile preparation keeps one scrolling body and the retry action reachable
   assert.match(view.busyRegion().props.style.maxHeight, /520px/);
   assert.equal(view.refresh().props.type, "button");
   assert.match(view.text(), /Live estimate/);
-  assert.match(view.text(), /Saved usage is preparing\./);
+  assert.match(view.text(), /Saving…/);
   let pointerStopped = false;
   view.busyRegion().props.onPointerDown({
     stopPropagation() {
@@ -1048,7 +1048,7 @@ test("poll timeout prioritizes retry feedback over obsolete pending estimate cop
   });
   view.requests[0].resolve(pendingEstimate());
   await flushPromises();
-  assert.match(view.text(), /Saved usage is preparing\./);
+  assert.match(view.text(), /Saving…/);
 
   for (let poll = 0; poll < 24; poll += 1) {
     view.advanceTimers(2000);
@@ -1064,17 +1064,17 @@ test("poll timeout prioritizes retry feedback over obsolete pending estimate cop
   view.advanceTimers(8000);
 
   assert.equal(inFlightPoll.signal.aborted, true);
-  assert.match(view.text(), /Cost calculation is taking too long/);
-  assert.doesNotMatch(view.text(), /Saved usage is preparing\./);
+  assert.match(view.text(), /Timed out · Previous result/);
+  assert.doesNotMatch(view.text(), /Saving…|Saved usage is preparing/);
   assert.equal(view.refresh().props.disabled, false);
-  assert.match(view.text(), /Retry/);
+  assert.equal(view.refresh().props["aria-label"], "Retry");
   assert.equal(view.pendingTimers(), 0);
 
   // A late response from the aborted poll cannot replace the timeout state.
   inFlightPoll.resolve(costResponse({ cost: 99, cost_per_turn: 99, turns: 1 }));
   await flushPromises();
   assert.doesNotMatch(view.text(), /\$99\.00/);
-  assert.match(view.text(), /Cost calculation is taking too long/);
+  assert.match(view.text(), /Timed out · Previous result/);
 
   const beforeRetry = view.requests.length;
   view.refresh().props.onClick();
@@ -1101,10 +1101,10 @@ test("canonical outage is distinct from preparation and offers a matching Retry 
     }));
     await flushPromises();
     assert.match(view.text(), message);
-    assert.doesNotMatch(view.text(), /Saved usage is preparing|Saved usage is updating|Calculating cost/);
+    assert.doesNotMatch(view.text(), /Saved usage is preparing|Saved usage is updating|Updating…|Calculating cost/);
     assert.equal(view.refresh().props.disabled, false);
     assert.equal(view.refresh().props["aria-label"], locale === "en" ? "Retry" : "Tentar novamente");
-    assert.equal(renderedText(view.refresh()), view.refresh().props["aria-label"]);
+    assert.equal(view.refresh().props.title, view.refresh().props["aria-label"]);
     assert.equal(view.pendingTimers(), 0);
     view.refresh().props.onClick();
     assert.equal(view.requests.length, 2);
@@ -1124,7 +1124,7 @@ test("canonical outage is distinct from preparation and offers a matching Retry 
   }));
   await flushPromises();
   assert.match(timeout.text(), /Saved usage request timed out\. Try again\./);
-  assert.doesNotMatch(timeout.text(), /Saved usage is preparing|Saved usage is updating/);
+  assert.doesNotMatch(timeout.text(), /Saved usage is preparing|Saved usage is updating|Updating…/);
   assert.equal(timeout.refresh().props.disabled, false);
   assert.equal(timeout.refresh().props["aria-label"], "Retry");
   assert.equal(timeout.pendingTimers(), 0);
@@ -1147,7 +1147,7 @@ test("canonical outage clears estimates but retains only an authorized completed
   }));
   await flushPromises();
   assert.match(estimate.text(), /Saved usage is temporarily unavailable\. Try again\./);
-  assert.doesNotMatch(estimate.text(), /Live estimate|\$0\.12|Saved usage is preparing/);
+  assert.doesNotMatch(estimate.text(), /Live estimate|\$0\.12|Saved usage is preparing|Saving…/);
   assert.equal(estimate.refresh().props.disabled, false);
   assert.equal(estimate.refresh().props["aria-label"], "Retry");
 
@@ -1162,8 +1162,8 @@ test("canonical outage clears estimates but retains only an authorized completed
   }));
   await flushPromises();
   assert.match(saved.text(), /\$0\.15/);
-  assert.match(saved.text(), /Couldn't refresh cost\. Showing the previous result\. Try again\./);
-  assert.doesNotMatch(saved.text(), /Saved usage is requesting|Saved usage is preparing/);
+  assert.match(saved.text(), /Refresh failed · Previous result/);
+  assert.doesNotMatch(saved.text(), /Saved usage is requesting|Saved usage is preparing|Saving…/);
   assert.equal(saved.refresh().props.disabled, false);
   assert.equal(saved.refresh().props["aria-label"], "Retry");
 });
@@ -1179,7 +1179,7 @@ test("failed publication keeps the live amount and offers retry until a saved am
   }));
   await flushPromises();
   assert.match(view.text(), /\$0\.12/);
-  assert.match(view.text(), /Couldn't save usage/);
+  assert.match(view.text(), /Save failed/);
   assert.equal(view.refresh().props["aria-label"], "Retry");
   assert.equal(view.pendingTimers(), 0);
   view.refresh().props.onClick();
@@ -1188,10 +1188,10 @@ test("failed publication keeps the live amount and offers retry until a saved am
   }));
   await flushPromises();
   assert.match(view.text(), /\$0\.12/);
-  assert.match(view.text(), /Refreshing/);
+  assert.match(view.refresh().props["aria-label"], /Refreshing/);
   view.advanceTimers(2000);
   view.requests[3].resolve(costResponse({ saved: true, cost: 0.15, report_state: "ready" }));
   await flushPromises();
   assert.match(view.text(), /\$0\.15/);
-  assert.doesNotMatch(view.text(), /Live estimate|Couldn't save usage/);
+  assert.doesNotMatch(view.text(), /Live estimate|Save failed/);
 });

@@ -780,8 +780,10 @@ func responseForEntries(sessionID, acpID string, entries []sessionModelEntry, wa
 		response.Total += total
 		response.CostKnown = response.CostKnown && presence.cost
 		response.presence[usagePresenceKey(entry.Model, entry.Provider)] = presence
+		response.PriceUnverified = response.PriceUnverified || entry.PriceUnverified
 		response.Models = append(response.Models, sessionModel{
-			Model: entry.Model, Input: entry.Input, Output: entry.Output, CacheRead: entry.CacheRead,
+			PriceUnverified: entry.PriceUnverified,
+			Model:           entry.Model, Input: entry.Input, Output: entry.Output, CacheRead: entry.CacheRead,
 			CacheWrite: entry.CacheWrite, Reasoning: entry.Reasoning, Provider: entry.Provider, Cost: entry.Cost,
 		})
 	}

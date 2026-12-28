@@ -93,6 +93,7 @@ func preparingUsageBase(saved *sessionCostResponse) *sessionCostResponse {
 	base.Saved = false
 	base.Found = false
 	base.CostKnown = false
+	base.PriceUnverified = false
 	base.Cost = 0
 	base.CostPerTurn = 0
 	base.Input = 0
@@ -536,8 +537,11 @@ func estimateProvider(name string) string {
 	case "cursor", "cursor-acp":
 		// Cursor's usage events carry the ACP session ID as conversationId.
 		return cursorClient
-	case "antigravity-acp", "trae-acp":
-		// The corresponding IDE clients do not establish ACP session identity.
+	case "antigravity-acp", "antigravity-cli", "antigravity":
+		// Antigravity names each conversation database after the ACP session ID.
+		return "antigravity-cli"
+	case "trae-acp":
+		// The corresponding IDE client does not establish ACP session identity.
 		return "unsupported"
 	default:
 		if client, ok := strings.CutSuffix(id, "-acp"); ok && client != "" {

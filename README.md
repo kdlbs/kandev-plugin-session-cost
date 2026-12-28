@@ -181,7 +181,7 @@ estimates still work with standalone Tokscale.
 
 Tokscale can read SQLite histories, including the Devin `sessions.db` layout.
 Devin can also use the file-store layout at `sessions/<id>/meta.json` and
-`sessions/<id>/log.jsonl`. The pinned Tokscale 4.23.0 fallback reads the SQLite
+`sessions/<id>/log.jsonl`. The pinned Tokscale 4.28.0 fallback reads the SQLite
 layout but does not yet read isolated file-store sessions; support is tracked
 in [Tokscale PR #1651](https://github.com/junhoyeo/tokscale/pull/1651). A newer
 Tokscale release must be checked against both layouts before updating the
@@ -222,7 +222,7 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-Live estimates support local Codex, Claude Code, OpenCode, Copilot CLI and Cursor sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan.
+Live estimates support local Codex, Claude Code, OpenCode, Copilot CLI, Cursor, Antigravity CLI and Grok sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan. Claude Code estimates include the session's subagent transcripts. OpenCode reads only the session's rows, from both the `message` and `session_message` tables, and prices replies recorded at zero cost from their token counts. When every rate is known but the only listing is not the model maker's, live and saved costs use it; the live tooltip marks the amount approximate. Antigravity reads `antigravity-cli/conversations/<session>.db`, and Grok reads `agent-host/sessions/<session>/usage.json`; other storage layouts for those agents are not read live.
 The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
 Missing or unsupported transcripts return availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
 
@@ -235,7 +235,7 @@ Tokscale downloads from Cursor's dashboard API, and matches each event's
 `conversationId` with the ACP session ID. Log in once on the Kandev machine:
 
 ```bash
-npx tokscale@4.23.0 cursor login
+npx tokscale@4.28.0 cursor login
 ```
 
 - A hover, focus or click shows the cached cost at once. If the cache is more
@@ -390,7 +390,7 @@ do not establish retained-usage support or a minimum Kandev version. See the
 Open **Settings → Plugins → Session Cost**.
 
 - `command` sets the tokscale command or path. Empty uses `tokscale` from PATH,
-  then the pinned `npx -y tokscale@4.23.0` fallback.
+  then the pinned `npx -y tokscale@4.28.0` fallback.
 - `warn_threshold` is the USD amount at which the displayed total turns amber.
   Its default is 1.
 - `high_threshold` is the USD amount at which the displayed total turns red.
@@ -456,7 +456,7 @@ checks the 100 MiB URL download limit and installs the complete five-platform
 archive into a temporary directory using the pinned Kandev installer. This
 checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
 
-The source reader is pinned to Tokscale 4.23.0 and Rust 1.88.0. `make build`
+The source reader is pinned to Tokscale 4.28.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
 Go binary. Full packaging needs five native Rust artifacts under
 `.build/readers/`, named `source-reader-<platform>.bin`; the build and release
