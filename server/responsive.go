@@ -11,6 +11,7 @@ import (
 
 // Close cancels all process-owned work before the signal handler exits.
 func (p *plugin) Close() {
+	p.cursor.close()
 	p.usageCleanupMu.Lock()
 	p.usageCleanupClosed = true
 	if p.usageCleanupCancel != nil {
@@ -166,7 +167,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 			// publishing in the background while showing a scoped estimate.
 			if canEstimate && !indexed.Found && (indexed.ReportState == reportStatePending || indexed.ReportError == reportErrorFailed || indexed.ReportError == reportErrorTimeout) {
 				switch provider {
-				case "codex", "claude", "opencode", "copilot":
+				case "codex", "claude", "opencode", "copilot", cursorClient:
 					estimate, err := p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, indexed, false, refresh, warn, high)
 					if err != nil {
 						return nil, err

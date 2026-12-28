@@ -73,6 +73,10 @@ var TRANSLATIONS = {
     turnCount_one: "{{count}} turn",
     turnCount_other: "{{count}} turns",
     tokscaleEstimate: "Tokscale model cost estimate",
+    cursorCost: "Cursor token cost.",
+    cursorSyncedAt: "Cursor token cost. Synced {{date}}.",
+    cursorLoginRequired: "Run tokscale cursor login to sync Cursor costs.",
+    cursorSyncFailed: "Couldn't sync Cursor usage. Recent usage may be missing.",
     costPerTurn: "{{amount}} / turn",
     input: "Input",
     output: "Output",
@@ -145,6 +149,10 @@ var TRANSLATIONS = {
     turnCount_one: "{{count}} turno",
     turnCount_other: "{{count}} turnos",
     tokscaleEstimate: "Estimativa do Tokscale para o custo do modelo",
+    cursorCost: "Custo dos tokens no Cursor.",
+    cursorSyncedAt: "Custo dos tokens no Cursor. Sincronizado em {{date}}.",
+    cursorLoginRequired: "Inicie sessão no Cursor com tokscale cursor login para sincronizar os custos.",
+    cursorSyncFailed: "Não foi possível sincronizar o Cursor. Pode faltar utilização recente.",
     costPerTurn: "{{amount}} / turno",
     input: "Entrada",
     output: "Saída",
@@ -375,7 +383,25 @@ function costBasisKey(d) {
   return null;
 }
 
-function costCard(h, d, t, status, refreshing) {
+function cursorProblemKey(d) {
+  var problem = d && d.cursor_sync && d.cursor_sync.problem;
+  if (problem === "login_required") return "cursorLoginRequired";
+  return problem === "sync_failed" ? "cursorSyncFailed" : null;
+}
+
+function cursorNote(h, d, t, locale) {
+  var synced = d.cursor_sync.synced_at;
+  var problem = cursorProblemKey(d);
+  var style = { fontSize: "11px", opacity: 0.75, lineHeight: 1.35 };
+  return h(
+    "div",
+    { style: style },
+    h("div", null, synced ? translate(t, "cursorSyncedAt", { values: { date: formatImportTimestamp(synced, locale) } }) : translate(t, "cursorCost")),
+    problem ? h("div", null, translate(t, problem)) : null,
+  );
+}
+
+function costCard(h, d, t, status, refreshing, locale) {
   var costKnown = d.cost_known !== false;
   var color = costKnown || partialPrice(d) ? tierColor(displayPrice(d), d.warn_threshold, d.high_threshold) : undefined;
   var basisKey = costBasisKey(d);
@@ -403,7 +429,9 @@ function costCard(h, d, t, status, refreshing) {
       ),
     );
   }
-  if (d.cost_is_estimate) {
+  if (d.cursor_sync) {
+    rows.push(cursorNote(h, d, t, locale));
+  } else if (d.cost_is_estimate) {
     rows.push(
       h(
         "div",
@@ -541,7 +569,7 @@ function savedTooltipBody(h, ui, state, t, locale) {
     return h(
       "div",
       { style: { display: "flex", flexDirection: "column", gap: "6px" } },
-      costCard(h, state.data, t),
+      costCard(h, state.data, t, null, false, locale),
       h("div", { style: { fontSize: "11px", opacity: 0.7 } }, translate(t, "refreshingCost")),
     );
   }
@@ -561,7 +589,7 @@ function savedTooltipBody(h, ui, state, t, locale) {
     return h(
       "div",
       { style: { display: "flex", flexDirection: "column", gap: "6px" } },
-      costCard(h, state.data, t),
+      costCard(h, state.data, t, null, false, locale),
       h(
         "div",
         { style: { fontSize: "11px", color: COLOR.red } },
@@ -580,7 +608,7 @@ function savedTooltipBody(h, ui, state, t, locale) {
   return h(
     "div",
     { style: { display: "flex", flexDirection: "column", gap: "6px" } },
-    costCard(h, d, t),
+    costCard(h, d, t, null, false, locale),
     d.last_refresh
       ? h("div", { style: { fontSize: "10px", opacity: 0.65 } }, translate(t, d.stale ? "staleAt" : "savedAt", { values: { date: formatImportTimestamp(d.last_refresh, locale) } }))
       : null,
@@ -664,15 +692,15 @@ function tooltipBody(h, ui, state, t, locale) {
   if (state.error && !d) return stateShell(h, header, status);
   if (!d) return stateShell(h, header, translate(t, "openToLoadCost"));
   if (hasCost && !d.live_estimate && (state.loading || (state.pending && (d.stale || d.projection_pending)))) {
-    return costCard(h, d, t, null, true);
+    return costCard(h, d, t, null, true, locale);
   }
-  if (status && hasCost) return costCard(h, d, t, status);
+  if (status && hasCost) return costCard(h, d, t, status, false, locale);
   if (status && !d.found) return stateShell(h, header, status);
   if (!d.acp_session_id && !(d.saved && d.found)) return stateShell(h, header, translate(t, "noAgentTranscript"));
   if (d.tokscale && d.tokscale.installed === false) {
     return stateShell(h, header, translate(t, "tokscaleUnavailable"));
   }
-  if (!d.found) return stateShell(h, header, translate(t, "noRecordedUsage"));
+  if (!d.found) return stateShell(h, header, translate(t, cursorProblemKey(d) || "noRecordedUsage"));
   return savedTooltipBody(h, ui, state, t, locale);
 }
 // inlineCost is the small coloured amount shown next to the icon once loaded,

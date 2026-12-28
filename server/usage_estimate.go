@@ -512,7 +512,10 @@ func estimateProvider(name string) string {
 		return "vibe"
 	case "amp", "droid", "gemini", "goose", "grok", "hermes", "kimi", "kiro", "muse", "omp", "pi", "qoder", "qwen", "zcode":
 		return id
-	case "antigravity-acp", "cursor-acp", "trae-acp":
+	case "cursor", "cursor-acp":
+		// Cursor's usage events carry the ACP session ID as conversationId.
+		return cursorClient
+	case "antigravity-acp", "trae-acp":
 		// The corresponding IDE clients do not establish ACP session identity.
 		return "unsupported"
 	default:
@@ -595,6 +598,10 @@ func (p *plugin) readUsageEstimate(ctx context.Context, target pluginsdk.UsageCo
 		}
 		return entries, InstallStatus{Installed: true}, p.now(), ""
 	case sourceTargetMissing:
+		// Cursor has no transcript to miss; its usage is not synced yet.
+		if provider == cursorClient {
+			return nil, InstallStatus{Installed: true}, p.now(), ""
+		}
 		return nil, InstallStatus{}, time.Time{}, estimateReasonNoTranscript
 	case sourceTargetUnsupported:
 		return nil, InstallStatus{}, time.Time{}, estimateReasonSourceUnavailable
