@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0] - 2026-12-28
+
+### Changed
+
+- feat: Mistral Vibe session cost attribution (live + retained) (#23) (eb47545)
+
+
 ## [0.17.0] - 2026-12-28
 
 ### Changed
