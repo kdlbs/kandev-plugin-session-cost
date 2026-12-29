@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0] - 2026-12-29
+
+### Changed
+
+- feat: collect only active sessions and mark unsaved estimates (#36) (0dec3a8)
+
+
 ## [0.19.0] - 2026-12-28
 
 ### Changed
