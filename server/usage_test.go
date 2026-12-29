@@ -422,7 +422,7 @@ func TestPersistSessionUsageIsIdempotentAcrossMultipleModels(t *testing.T) {
 func TestCollectionSettingsDefaultAndMinimum(t *testing.T) {
 	p := newPlugin()
 	p.SetHost(&fakeHost{config: map[string]any{}})
-	require.False(t, p.collectionEnabled(context.Background()))
+	require.True(t, p.collectionEnabled(context.Background()))
 	require.Equal(t, 5*time.Minute, p.collectionInterval(context.Background()))
 
 	p.SetHost(&fakeHost{config: map[string]any{configKeyInterval: float64(0)}})

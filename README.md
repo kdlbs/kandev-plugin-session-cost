@@ -38,7 +38,7 @@ the flat form in an earlier Kandev version.
   output, cache reads, cache writes, and reasoning. They also show each model
   and its cost. Click or tap the action again, click outside, or press Escape
   to close the details.
-- Optional statistics collection is disabled by default. When enabled, it
+- Statistics collection is enabled by default. When enabled, it
   saves measurements every five minutes (minimum one minute). The settings
   card offers an explicit, resumable historical import using dated buckets.
 - Historical import freezes the authorized session list, inventories sources,
@@ -346,7 +346,7 @@ Receipt state retains binding/item identities, revision, digest, and acceptance 
 Generic Host state has no captured-organization erase contract. It must not hold another accounting copy.
 Unsupported RPCs or schema versions show upgrade guidance. Saved values require an authorized Host read.
 Invalid queries show an explicit error. Authorization denial clears displayed saved values.
-Collection remains disabled by default. Manual calculation still works while collection is disabled.
+Collection is enabled by default. Manual calculation still works while collection is disabled.
 Historical import status exposes only a narrow view after the Host revalidates its captured-scope snapshot.
 Revoked snapshots discard former-scope diagnostics and prevent an old run from restoring the checkpoint.
 Target and accepted-receipt reuse also require current scope validation.
@@ -392,7 +392,7 @@ Open **Settings → Plugins → Session Cost**.
   Its default is 1.
 - `high_threshold` is the USD amount at which the displayed total turns red.
   Its default is 10.
-- `collect_statistics` enables collection. Its default is false.
+- `collect_statistics` enables collection. Its default is true.
 - `collection_interval_minutes` sets the interval. Its default is 5 and its
   minimum is 1. Historical import requires collection to be enabled.
 

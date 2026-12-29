@@ -93,7 +93,7 @@ config_schema:
       type: boolean
       title: "Automatically track usage"
       description: "Save new token counts and costs in the Kandev database for Stats. Import past usage separately."
-      default: false
+      default: true
     collection_interval_minutes:
       type: integer
       minimum: 1
