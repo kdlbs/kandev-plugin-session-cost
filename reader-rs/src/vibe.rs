@@ -1050,10 +1050,8 @@ mod tests {
             ]),
         )];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 1, "only the valid record counts");
@@ -1195,10 +1193,8 @@ mod tests {
             ),
         ];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 1);
@@ -1225,7 +1221,10 @@ mod tests {
             ],
         );
         let outcome = parse_vibe_store(&dir);
-        assert_eq!(outcome.completions[0].model.as_deref(), Some("session-model"));
+        assert_eq!(
+            outcome.completions[0].model.as_deref(),
+            Some("session-model")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1242,10 +1241,8 @@ mod tests {
         // Two generations claim overlapping segments with different models.
         files.extend(generation_files(1, 1, "model-one"));
         files.extend(generation_files(2, 1, "model-two"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 1);
@@ -1292,10 +1289,8 @@ mod tests {
             journal_line(&[record]),
         )];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert!(outcome.completions.is_empty());
@@ -1363,13 +1358,15 @@ mod tests {
             ]),
         )];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
-        assert_eq!(outcome.completions.len(), 1, "only the LLM completion counts");
+        assert_eq!(
+            outcome.completions.len(),
+            1,
+            "only the LLM completion counts"
+        );
         assert_eq!(
             outcome.incomplete_records, 0,
             "normal tool/hook/filesystem records are not coverage gaps"
@@ -1391,10 +1388,8 @@ mod tests {
             )]),
         )];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert!(outcome.completions.is_empty());
@@ -1439,10 +1434,8 @@ mod tests {
             ),
         ];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store(VIBE_STORE_FORMAT, &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(outcome.completions.len(), 2);
@@ -1458,10 +1451,8 @@ mod tests {
         // expected on disk; its absence must fail closed instead of reading
         // as a zero-usage store.
         let files = generation_files(1, 1, "gen-model");
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store_full(VIBE_STORE_FORMAT, Some(1), Some(10), &refs);
         let outcome = parse_vibe_store(&dir);
         assert!(outcome.completions.is_empty());
@@ -1481,10 +1472,8 @@ mod tests {
         let mut files: Vec<(String, String)> =
             vec![("journal".to_string(), "not a directory".to_string())];
         files.extend(generation_files(1, 1, "gen-model"));
-        let refs: Vec<(&str, String)> = files
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.clone()))
-            .collect();
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
         let dir = write_store_full(VIBE_STORE_FORMAT, Some(1), Some(10), &refs);
         let outcome = parse_vibe_store(&dir);
         assert_eq!(

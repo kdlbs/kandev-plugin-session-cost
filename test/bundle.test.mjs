@@ -1593,6 +1593,17 @@ test("live estimate labels its basis, amount and saved preparation status in ord
   assert.equal(view.refresh().props.disabled, true);
 });
 
+test("live cost makes unsaved usage visible", async () => {
+  const view = createActionHarness({ action: true, locale: "en" });
+  view.trigger().props.onClick();
+  view.requests[0].resolve(costResponse({
+    found: true, saved: false, live_estimate: true, report_state: "ready",
+    cost: 0.12, cost_per_turn: 0.12, turns: 1, input: 10, output: 5, cache_read: 0, models: [],
+  }));
+  await flushPromises();
+  assert.match(view.text(), /Live estimate.*Not saved/);
+});
+
 test("authorized saved usage wins over a mixed live estimate response", async () => {
   const view = createActionHarness({ action: true, locale: "en" });
   view.trigger().props.onClick();
@@ -1753,7 +1764,7 @@ test("live and unverified price notes sit in a small footer below the models", a
   await flushPromises();
 
   const text = view.text();
-  assert.ok(text.lastIndexOf("Live estimate · Unverified price") > text.indexOf("gemini-4-helium"));
+  assert.ok(text.lastIndexOf("Not saved · Unverified price") > text.indexOf("gemini-4-helium"));
   assert.match(text, /≈\$1\.00/);
 });
 

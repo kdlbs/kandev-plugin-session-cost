@@ -16,7 +16,16 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestResponsiveActionHoverPollsAndPersistsOverSavedUsage(t *testing.T) {
+	exerciseResponsiveActionPersistence(t, false)
+}
+
 func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
+	exerciseResponsiveActionPersistence(t, true)
+}
+
+func exerciseResponsiveActionPersistence(t *testing.T, refresh bool) {
+	t.Helper()
 	usage := &usageRecordingReader{items: []pluginsdk.SessionUsageMeasurement{{
 		WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1", TranscriptID: "00000000-0000-7000-8000-000000000001",
 		SourceRecordID: "toolbar-record", UsageIdentity: "lifetime:00000000-0000-7000-8000-000000000001", Model: "model-a",
@@ -39,6 +48,7 @@ func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
 	identity := "digest:" + hex.EncodeToString(keyDigest[:])
 	usage.items[0].ID = stableUsageID("ownership-claim-fixture-v1", fixtureMembershipKey(handle, "retained-core-binding"), identity)
 	host.usage = usage
+	host.sessions[0].State = "RUNNING"
 	release := make(chan struct{})
 	var calls atomic.Int64
 	var parsedReads atomic.Int32
@@ -70,7 +80,9 @@ func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}
-	request := &pluginsdk.PluginActionRequest{ActionKey: actionKeySessionUsage, Context: pluginsdk.VerifiedActionContext{WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1"}, Body: []byte(`{"refresh":true}`)}
+	body, err := json.Marshal(map[string]bool{"refresh": refresh})
+	require.NoError(t, err)
+	request := &pluginsdk.PluginActionRequest{ActionKey: actionKeySessionUsage, Context: pluginsdk.VerifiedActionContext{WorkspaceID: "ws-1", TaskID: "task-1", SessionID: "session-1"}, Body: body}
 	first, err := p.HandleAction(context.Background(), request)
 	require.NoError(t, err)
 	pending := decode(t, first.Body)
@@ -97,6 +109,13 @@ func TestResponsiveActionRefreshPollsAndPersistsOverSavedUsage(t *testing.T) {
 	require.NoError(t, json.Unmarshal(ready.Body, &payload))
 	require.NotEmpty(t, payload["last_refresh"])
 	require.WithinDuration(t, time.Now(), p.now(), time.Second)
+
+	for range 3 {
+		repeated, err := p.HandleAction(t.Context(), request)
+		require.NoError(t, err)
+		require.Equal(t, result.Cost, decode(t, repeated.Body).Cost)
+	}
+	require.Equal(t, int32(1), writes.Load(), "unchanged hovers do not append another publication")
 }
 
 func TestIndexedRefreshKeepsStaleValuesAndScopesFailures(t *testing.T) {

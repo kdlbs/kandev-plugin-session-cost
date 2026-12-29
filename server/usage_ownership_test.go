@@ -1099,7 +1099,7 @@ func TestOwnershipWriteReadsActiveTargetAcrossPagesAndPreservesClosedPriorSource
 		reportPriorityInteractive, time.Minute, []byte("reader"), run)
 	require.NoError(t, err)
 	require.Len(t, history.calls, 2, "the active target can be admitted from a later Host page")
-	require.ElementsMatch(t, []string{priorID, activeID}, metadataIDs, "never-covered closed targets are omitted from reader inventory")
+	require.Equal(t, []string{activeID}, metadataIDs, "an active write inventories only its own transcript")
 	require.Equal(t, []string{activeID}, payloadIDs, "only the explicitly admitted changed target payload is opened")
 	require.Len(t, api.pages, 1)
 	require.Len(t, api.pages[0].Sources, 2, "the committed roster contains the prior source and the active addition")

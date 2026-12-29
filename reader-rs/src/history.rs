@@ -3,8 +3,10 @@ use sha2::Digest;
 
 type Error = Box<dyn std::error::Error>;
 
-// Only the ownership protocol may scan whole clients. Interactive requests
-// always use the bounded readers, even if an agent has no live adapter.
+const DISCOVERY_LIMIT: usize = 200_000;
+
+// Only the ownership protocol may scan whole clients, and only for an explicit
+// import or a client that has no session-scoped reader.
 pub(super) async fn read(
     mut request: Request,
     spool: Option<File>,
@@ -31,14 +33,32 @@ pub(super) async fn read(
         );
     }
     let key = request.namespace_key.clone();
+    let bounded = request.bounded;
     let mut response = read_sources_with_spool(request, spool).await?;
     let mut clients = std::collections::BTreeSet::new();
     let mut wanted = HashMap::new();
+    let mut messages = Vec::new();
     for target in &others {
         let handle = handle_for(target, &key)?;
         let supported = ClientId::from_str(&target.client).is_some();
-        if supported {
-            clients.insert(target.client.clone());
+        let mut status = if supported {
+            TargetStatus::Missing
+        } else {
+            TargetStatus::Unsupported
+        };
+        let scoped = (bounded && supported)
+            .then(|| scoped::messages(&target.client, &target.transcript_id, DISCOVERY_LIMIT))
+            .flatten();
+        let scan = scoped.is_none();
+        match scoped {
+            Some(Ok(mut found)) => messages.append(&mut found),
+            Some(Err(_)) => status = TargetStatus::ReadFailed,
+            None => {}
+        }
+        if matches!(status, TargetStatus::Missing) {
+            if scan {
+                clients.insert(target.client.clone());
+            }
             wanted.insert(
                 (target.client.as_str(), target.transcript_id.as_str()),
                 target,
@@ -47,11 +67,7 @@ pub(super) async fn read(
         response.targets.insert(
             target.key.clone(),
             TargetResult {
-                status: if supported {
-                    TargetStatus::Missing
-                } else {
-                    TargetStatus::Unsupported
-                },
+                status,
                 fingerprint: None,
                 ownership_source_handle: Some(handle),
                 source_order_rank: None,
@@ -59,7 +75,7 @@ pub(super) async fn read(
             },
         );
     }
-    if clients.is_empty() {
+    if wanted.is_empty() {
         return Ok(response);
     }
     let settings = scanner_settings(&load_config());
@@ -68,19 +84,23 @@ pub(super) async fn read(
     let pricing = PricingService::get_or_init()
         .await
         .map_err(io::Error::other)?;
-    let messages = tokscale_core::parse_local_unified_messages_with_pricing_uncached(
-        tokscale_core::LocalParseOptions {
-            home_dir: None,
-            use_env_roots: true,
-            clients: Some(clients.into_iter().collect()),
-            since: None,
-            until: None,
-            year: None,
-            scanner_settings: settings,
-        },
-        None,
-    )
-    .await?;
+    if !clients.is_empty() {
+        messages.extend(
+            tokscale_core::parse_local_unified_messages_with_pricing_uncached(
+                tokscale_core::LocalParseOptions {
+                    home_dir: None,
+                    use_env_roots: true,
+                    clients: Some(clients.into_iter().collect()),
+                    since: None,
+                    until: None,
+                    year: None,
+                    scanner_settings: settings,
+                },
+                None,
+            )
+            .await?,
+        );
+    }
     let mut grouped = HashMap::<&str, Vec<Vec<u8>>>::new();
     let mut bytes = 0;
     for mut m in messages {

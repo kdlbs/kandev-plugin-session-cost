@@ -51,6 +51,9 @@ struct Request {
     claim_output_path: Option<PathBuf>,
     #[serde(default)]
     discovery_entry_limit: Option<usize>,
+    // Reads only the requested sessions of clients with a session-scoped reader.
+    #[serde(default)]
+    bounded: bool,
     targets: Vec<Target>,
 }
 
@@ -1928,6 +1931,72 @@ mod tests {
     }
 
     #[test]
+    fn bounded_inventory_matches_the_client_scan_without_other_sessions() {
+        let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
+        let root = TestDir::new();
+        let home = root.path.join("home");
+        let project = home.join(".claude").join("projects").join("repo");
+        fs::create_dir_all(&project).expect("create Claude project");
+        let mut env = TestEnvironment::new();
+        env.set("HOME", home.as_os_str());
+        env.set("USERPROFILE", home.as_os_str());
+        env.set("CLAUDE_CONFIG_DIR", home.join(".claude").as_os_str());
+        env.set("TOKSCALE_CONFIG_DIR", root.path.join("config").as_os_str());
+        env.set(
+            "TOKSCALE_PRICING_CACHE_ONLY",
+            OsString::from("true").as_os_str(),
+        );
+        let write = |session: &str, message: &str| {
+            let row = serde_json::json!({"type":"assistant","sessionId":session,"timestamp":"2026-12-01T10:00:00Z","requestId":message,"message":{"role":"assistant","id":message,"type":"message","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}});
+            fs::write(project.join(format!("{session}.jsonl")), format!("{row}\n"))
+                .expect("write Claude session");
+        };
+        let other = "00000000-0000-7000-8000-000000000002";
+        write(ID, "first");
+        write(other, "second");
+        let namespace_key = (0_u8..32).collect::<Vec<_>>();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test runtime");
+        let inventory = |scratch: &str, id: &str, bounded: bool| {
+            let scratch = root.path.join(scratch);
+            fs::create_dir_all(&scratch).expect("create scratch");
+            let mut source = target("claude-0", id);
+            source.client = "claude".into();
+            source.ownership_source_handle = super::source_handle(&namespace_key, id);
+            let response = runtime
+                .block_on(super::history::read(
+                    Request {
+                        provider: String::new(),
+                        metadata_only: true,
+                        claim_stream_version: Some(super::CLAIM_STREAM_VERSION),
+                        namespace_key: namespace_key.clone(),
+                        claim_output_path: None,
+                        discovery_entry_limit: None,
+                        bounded,
+                        targets: vec![source],
+                    },
+                    None,
+                    &scratch,
+                ))
+                .expect("read Claude inventory");
+            let result = &response.targets["claude-0"];
+            (result.status, result.fingerprint.clone())
+        };
+        let bounded = inventory("bounded", ID, true);
+        assert_eq!(bounded.0, super::TargetStatus::Ready);
+        assert_eq!(bounded, inventory("scan", ID, false));
+        // A bounded read never opens another session, so its damage is invisible.
+        fs::write(project.join(format!("{other}.jsonl")), "not json\n").expect("damage");
+        assert_eq!(bounded, inventory("again", ID, true));
+        assert_eq!(
+            inventory("damaged", other, true).0,
+            super::TargetStatus::ReadFailed
+        );
+    }
+
+    #[test]
     fn ownership_claims_cover_cursor_usage_cache() {
         let _env_lock = ENV_LOCK.lock().expect("environment lock poisoned");
         let root = TestDir::new();
@@ -1966,6 +2035,7 @@ mod tests {
                     namespace_key,
                     claim_output_path: None,
                     discovery_entry_limit: None,
+                    bounded: false,
                     targets: vec![source],
                 },
                 None,
@@ -2033,6 +2103,7 @@ mod tests {
             namespace_key: namespace_key.clone(),
             claim_output_path: None,
             discovery_entry_limit: None,
+            bounded: false,
             targets: vec![target("source-0", ID)],
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2078,6 +2149,7 @@ mod tests {
             namespace_key,
             claim_output_path: Some(spool_path.clone()),
             discovery_entry_limit: None,
+            bounded: false,
             targets: vec![source_target],
         };
         let claims = runtime
@@ -2144,6 +2216,7 @@ mod tests {
                 namespace_key: (0_u8..32).collect(),
                 claim_output_path: None,
                 discovery_entry_limit: None,
+                bounded: false,
                 targets: vec![target("source-0", ID)],
             }))
             .expect("refresh metadata for appended transcript");
@@ -2179,6 +2252,7 @@ mod tests {
                     namespace_key: (0_u8..32).collect(),
                     claim_output_path: Some(appended_spool_path.clone()),
                     discovery_entry_limit: None,
+                    bounded: false,
                     targets: vec![appended_target],
                 },
                 Some(appended_spool),
@@ -2277,6 +2351,7 @@ mod tests {
             namespace_key,
             claim_output_path: Some(spool_path.clone()),
             discovery_entry_limit: None,
+            bounded: false,
             targets: vec![source_target],
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2530,6 +2605,7 @@ mod tests {
             namespace_key: Vec::new(),
             claim_output_path: None,
             discovery_entry_limit: None,
+            bounded: false,
             targets: vec![
                 target("openai-target", openai_id),
                 target("openai-alias", openai_id),
@@ -2784,6 +2860,7 @@ mod tests {
             namespace_key: Vec::new(),
             claim_output_path: None,
             discovery_entry_limit: None,
+            bounded: false,
             targets: vec![
                 target("large-target", large_id),
                 target("oversized-target", oversized_id),
@@ -2819,6 +2896,7 @@ mod tests {
             namespace_key: Vec::new(),
             claim_output_path: None,
             discovery_entry_limit: None,
+            bounded: false,
             targets: vec![
                 target("large-target", large_id),
                 target("oversized-target", oversized_id),
@@ -3087,6 +3165,7 @@ mod tests {
                 namespace_key: Vec::new(),
                 claim_output_path: None,
                 discovery_entry_limit: Some(5),
+                bounded: false,
                 targets: vec![target("source-0", ID)],
             }))
             .expect("read truncated duplicate source");
@@ -3116,6 +3195,7 @@ mod tests {
                 namespace_key: Vec::new(),
                 claim_output_path: None,
                 discovery_entry_limit: None,
+                bounded: false,
                 targets: vec![target("source-0", ID)],
             }))
             .expect("read complete duplicate source");
@@ -3183,6 +3263,7 @@ mod tests {
                 namespace_key: Vec::new(),
                 claim_output_path: None,
                 discovery_entry_limit: None,
+                bounded: false,
                 targets: vec![target("source-0", ID)],
             }))
             .expect("read unpriced source");
@@ -3584,10 +3665,7 @@ mod tests {
 
         let response = run_vibe_request(id);
 
-        assert_eq!(
-            response.targets["live"].status,
-            super::TargetStatus::Ready
-        );
+        assert_eq!(response.targets["live"].status, super::TargetStatus::Ready);
         assert_eq!(response.lifetime.len(), 1);
         let entry = &response.lifetime[0];
         assert_eq!(entry.session_id, id);
@@ -3636,8 +3714,7 @@ mod tests {
             .expect("pricing service");
         let estimate = pricing.estimate_context(&context, &tokens);
         assert_eq!(
-            entry.price_coverage_complete,
-            estimate.coverage,
+            entry.price_coverage_complete, estimate.coverage,
             "price coverage is reported exactly when pricing covers the usage"
         );
         if estimate.coverage {
@@ -3862,10 +3939,7 @@ mod tests {
 
         let response = run_vibe_request(id);
 
-        assert_eq!(
-            response.targets["live"].status,
-            super::TargetStatus::Ready
-        );
+        assert_eq!(response.targets["live"].status, super::TargetStatus::Ready);
         assert_eq!(response.lifetime.len(), 1);
         let entry = &response.lifetime[0];
         assert_eq!(entry.input, Some(100));
@@ -3907,10 +3981,7 @@ mod tests {
 
         let response = run_vibe_request(id);
 
-        assert_eq!(
-            response.targets["live"].status,
-            super::TargetStatus::Ready
-        );
+        assert_eq!(response.targets["live"].status, super::TargetStatus::Ready);
         assert_eq!(response.lifetime.len(), 1);
         let entry = &response.lifetime[0];
         assert_eq!(entry.model, "unknown");
