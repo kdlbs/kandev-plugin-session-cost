@@ -339,6 +339,7 @@ func TestUsageHistoryProjectionConcurrentOlderReadCannotReplaceNewerCompletion(t
 }
 
 func TestHistoricalTrustedRangesPreserveUnknownAndCoverageEnd(t *testing.T) {
+	useTokscaleUnpinnedBucketForTest(t)
 	t.Setenv("TZ", "Europe/Lisbon")
 	for _, tt := range []struct {
 		name   string

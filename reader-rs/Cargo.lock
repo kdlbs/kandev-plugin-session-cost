@@ -1722,8 +1722,8 @@ dependencies = [
 
 [[package]]
 name = "tokscale-core"
-version = "4.28.0"
-source = "git+https://github.com/junhoyeo/tokscale?rev=6bd07fbe64160d8e41d8448c0c4fac69f144dd89#6bd07fbe64160d8e41d8448c0c4fac69f144dd89"
+version = "4.29.0"
+source = "git+https://github.com/junhoyeo/tokscale?rev=d064ed4edef8e305ada9086ffc8725a115051971#d064ed4edef8e305ada9086ffc8725a115051971"
 dependencies = [
  "bincode",
  "chrono",
@@ -1734,6 +1734,7 @@ dependencies = [
  "iana-time-zone",
  "leveldb-core",
  "libc",
+ "memchr",
  "once_cell",
  "rayon",
  "reqwest",

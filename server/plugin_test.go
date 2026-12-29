@@ -400,7 +400,7 @@ func rejectingBroadRunner(t *testing.T) runner {
 }
 
 func TestSessionUsageActionDevinEstimate(t *testing.T) {
-	report, err := os.ReadFile("testdata/tokscale-devin-4.23.0-sqlite.json")
+	report, err := os.ReadFile("testdata/tokscale-devin-4.29.0.json")
 	require.NoError(t, err)
 	const sessionID = "devin-session"
 	const transcriptID = "99c4d7b0-934a-4d47-83e4-1bb8a6d42dc1"

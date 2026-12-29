@@ -48,9 +48,10 @@
   "totalOutput": 520,
   "totalCacheRead": 620,
   "totalCacheWrite": 0,
+  "totalReasoning": 0,
   "totalMessages": 2,
   "totalCost": 0.017315,
-  "processingTimeMs": 67,
+  "processingTimeMs": 1293,
   "undatedTokens": {
     "input": 0,
     "output": 0,

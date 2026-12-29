@@ -13,7 +13,7 @@ hmac = "0.12.1"
 sha2 = "0.10.9"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 walkdir = "2.5"
-tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "6bd07fbe64160d8e41d8448c0c4fac69f144dd89" }
+tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "d064ed4edef8e305ada9086ffc8725a115051971" }
 
 rusqlite = "0.32.1"
 
