@@ -2,46 +2,77 @@ use super::*;
 use rusqlite::{Connection, OpenFlags};
 type Error = Box<dyn std::error::Error>;
 
-pub(super) fn read(request: &Request, pricing: &PricingService) -> Result<Response, Error> {
-    let t = &request.targets[0];
-    let home = tokscale_core::paths::home_dir().ok_or("no home")?;
-    let id = t.transcript_id.as_str();
-    let entries = match request.provider.as_str() {
-        "copilot" => copilot(
-            &provider_root("COPILOT_HOME", home.join(".copilot")),
-            id,
-            pricing,
-        ),
+// Loads one session without opening other sessions of the client. `None` means
+// that the client has no session-scoped reader.
+pub(super) fn messages(
+    client: &str,
+    id: &str,
+    limit: usize,
+) -> Option<Result<Vec<UnifiedMessage>, Error>> {
+    let Some(home) = tokscale_core::paths::home_dir() else {
+        return Some(Err("no home".into()));
+    };
+    Some(match client {
+        "copilot" => copilot(&provider_root("COPILOT_HOME", home.join(".copilot")), id),
         "claude" => claude(
             &provider_root("CLAUDE_CONFIG_DIR", home.join(".claude")).join("projects"),
             id,
-            request.discovery_entry_limit.unwrap_or(0),
-            pricing,
+            limit,
         ),
         "opencode" => opencode(
             &provider_root("XDG_DATA_HOME", home.join(".local/share")).join("opencode/opencode.db"),
             id,
-            pricing,
         ),
         "antigravity-cli" => antigravity(
             &provider_root("GEMINI_CLI_HOME", home.join(".gemini"))
                 .join("antigravity-cli/conversations"),
             id,
-            pricing,
         ),
         "grok" => grok(
             &provider_root("GROK_HOME", home.join(".grok")).join("agent-host/sessions"),
             id,
-            pricing,
         ),
         "cursor" => cursor(
             &provider_root("TOKSCALE_CONFIG_DIR", home.join(".config/tokscale"))
                 .join("cursor-cache"),
             id,
-            pricing,
         ),
-        _ => Err("unsupported provider".into()),
-    };
+        _ => return None,
+    })
+}
+
+fn priced(
+    messages: Result<Vec<UnifiedMessage>, Error>,
+    pricing: &PricingService,
+) -> Result<Vec<Entry>, Error> {
+    let mut result = HashMap::new();
+    for mut m in messages? {
+        let (covered, unverified) = price_message(pricing, &mut m);
+        add_message(&mut result, &m, None, covered).price_unverified |= unverified;
+    }
+    Ok(finish(result))
+}
+
+// Keeps the first copy of a message that a session's files repeat.
+fn unique(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let mut seen = HashSet::new();
+    messages.retain(|m| {
+        m.dedup_key
+            .as_ref()
+            .is_none_or(|key| seen.insert(key.to_string()))
+    });
+    messages
+}
+
+pub(super) fn read(request: &Request, pricing: &PricingService) -> Result<Response, Error> {
+    let t = &request.targets[0];
+    let entries = messages(
+        &request.provider,
+        &t.transcript_id,
+        request.discovery_entry_limit.unwrap_or(0),
+    )
+    .unwrap_or_else(|| Err("unsupported provider".into()));
+    let entries = priced(entries, pricing);
     let (status, lifetime) = match entries {
         Ok(rows) if rows.is_empty() => (TargetStatus::Missing, vec![]),
         Ok(rows) => (TargetStatus::Ready, rows),
@@ -73,12 +104,7 @@ fn provider_root(name: &str, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
-fn claude(
-    root: &Path,
-    id: &str,
-    limit: usize,
-    pricing: &PricingService,
-) -> Result<Vec<Entry>, Error> {
+fn claude(root: &Path, id: &str, limit: usize) -> Result<Vec<UnifiedMessage>, Error> {
     let Some(uuid) = normalize_uuid(id) else {
         return Err("invalid session".into());
     };
@@ -116,7 +142,7 @@ fn claude(
         &mut 0,
         &mut files,
     )?;
-    aggregate_files(&files, id, pricing, |file| {
+    read_files(&files, id, |file| {
         tokscale_core::sessions::claudecode::parse_claude_file_with_home(file, None)
     })
 }
@@ -157,7 +183,7 @@ fn subagent_transcripts(
     Ok(())
 }
 
-fn copilot(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+fn copilot(root: &Path, id: &str) -> Result<Vec<UnifiedMessage>, Error> {
     let uuid = normalize_uuid(id).ok_or("invalid session")?;
     let state = root.join("session-state");
     let session = state.join(uuid);
@@ -174,7 +200,7 @@ fn copilot(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>
         Ok(meta) if meta.is_file() && meta.len() <= MAX_CLAIM_SPOOL_BYTES => fingerprint(&meta),
         _ => return Err("invalid session file".into()),
     };
-    aggregate_files(&[(path, before)], id, pricing, |file| {
+    read_files(&[(path, before)], id, |file| {
         tokscale_core::sessions::copilot_session_state::parse_copilot_session_state_file(file)
     })
 }
@@ -182,7 +208,7 @@ fn copilot(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>
 // Cursor keeps no local transcript. Tokscale's synced usage caches key each
 // event by conversation ID, which is the ACP session ID. `tokscale cursor sync`
 // owns the network access; this only reads what it saved.
-fn cursor(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+fn cursor(root: &Path, id: &str) -> Result<Vec<UnifiedMessage>, Error> {
     if normalize_uuid(id).is_none() {
         return Err("invalid session".into());
     }
@@ -209,38 +235,28 @@ fn cursor(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>,
         paths.push(entry.path());
     }
     paths.sort();
-    let mut result = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut result = Vec::new();
     for path in paths {
         // Sync replaces a cache atomically, so one read sees one version.
-        for m in tokscale_core::sessions::cursor::parse_cursor_file_deduped(&path) {
-            if m.session_id.as_str() == id {
-                add_priced(&mut result, &mut seen, m, pricing);
-            }
-        }
+        let mut messages = tokscale_core::sessions::cursor::parse_cursor_file_deduped(&path);
+        messages.retain(|m| m.session_id.as_str() == id);
+        result.append(&mut messages);
     }
-    Ok(finish(result))
+    Ok(unique(result))
 }
 
-fn aggregate_files(
+fn read_files(
     files: &[(PathBuf, Fingerprint)],
     id: &str,
-    pricing: &PricingService,
     parse: impl Fn(&Path) -> Vec<UnifiedMessage>,
-) -> Result<Vec<Entry>, Error> {
-    let mut result = HashMap::new();
-    let mut seen = HashSet::new();
+) -> Result<Vec<UnifiedMessage>, Error> {
+    let mut result = Vec::new();
     for (path, before) in files {
         // A subagent that has only just started has nothing to count yet.
         if complete_records(path)? == 0 {
             continue;
         }
-        for m in parse(path) {
-            if m.session_id.as_str() != id {
-                return Err("session changed".into());
-            }
-            add_priced(&mut result, &mut seen, m, pricing);
-        }
+        result.append(&mut session_messages(parse(path), id)?);
         // Running agents keep appending, so the estimate may lag. A file that
         // shrank, or was rewritten without growing, is not an append.
         let meta = fs::symlink_metadata(path)?;
@@ -249,7 +265,14 @@ fn aggregate_files(
             return Err("source changed".into());
         }
     }
-    Ok(finish(result))
+    Ok(unique(result))
+}
+
+fn session_messages(messages: Vec<UnifiedMessage>, id: &str) -> Result<Vec<UnifiedMessage>, Error> {
+    if messages.iter().any(|m| m.session_id.as_str() != id) {
+        return Err("session changed".into());
+    }
+    Ok(messages)
 }
 
 // Bounds and validates records before Tokscale parses them, so that corrupt
@@ -272,59 +295,35 @@ fn complete_records(path: &Path) -> Result<u64, Error> {
     }
 }
 
-fn add_priced(
-    result: &mut HashMap<GroupKey, Aggregate>,
-    seen: &mut HashSet<String>,
-    mut m: UnifiedMessage,
-    pricing: &PricingService,
-) {
-    if let Some(key) = &m.dedup_key {
-        if !seen.insert(key.to_string()) {
-            return;
-        }
-    }
-    let (priced, unverified) = price_message(pricing, &mut m);
-    add_message(result, &m, None, priced).price_unverified |= unverified;
-}
-
 // Reads the one file that belongs to a session, for agents whose layout names
 // it after the session ID.
 fn session_file(
     path: &Path,
     id: &str,
-    pricing: &PricingService,
     parse: impl FnOnce(&Path) -> Vec<UnifiedMessage>,
-) -> Result<Vec<Entry>, Error> {
+) -> Result<Vec<UnifiedMessage>, Error> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         Ok(meta) if meta.is_file() && meta.len() <= MAX_CLAIM_SPOOL_BYTES => {}
         _ => return Err("invalid session file".into()),
     }
-    let mut result = HashMap::new();
-    let mut seen = HashSet::new();
-    for m in parse(path) {
-        if m.session_id.as_str() != id {
-            return Err("session changed".into());
-        }
-        add_priced(&mut result, &mut seen, m, pricing);
-    }
-    Ok(finish(result))
+    Ok(unique(session_messages(parse(path), id)?))
 }
 
-fn antigravity(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+fn antigravity(root: &Path, id: &str) -> Result<Vec<UnifiedMessage>, Error> {
     let uuid = normalize_uuid(id).ok_or("invalid session")?;
-    session_file(&root.join(format!("{uuid}.db")), id, pricing, |file| {
+    session_file(&root.join(format!("{uuid}.db")), id, |file| {
         tokscale_core::sessions::antigravity_cli::parse_antigravity_cli_file(file)
     })
 }
 
-fn grok(root: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+fn grok(root: &Path, id: &str) -> Result<Vec<UnifiedMessage>, Error> {
     let uuid = normalize_uuid(id).ok_or("invalid session")?;
     let session = root.join(uuid);
     if session.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
         return Err("invalid session directory".into());
     }
-    session_file(&session.join("usage.json"), id, pricing, |file| {
+    session_file(&session.join("usage.json"), id, |file| {
         tokscale_core::sessions::grok::parse_grok_agent_host_usage_file(file)
     })
 }
@@ -337,7 +336,7 @@ const OPENCODE_QUERIES: [&str; 2] = [
     "SELECT id,data FROM message WHERE session_id=?1 AND json_extract(data,'$.role')='assistant' AND json_extract(data,'$.tokens') IS NOT NULL LIMIT 100001",
 ];
 
-fn opencode(path: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry>, Error> {
+fn opencode(path: &Path, id: &str) -> Result<Vec<UnifiedMessage>, Error> {
     if !id.starts_with("ses_")
         || id.len() > 160
         || id.len() <= 4
@@ -358,8 +357,7 @@ fn opencode(path: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
-    let mut result = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut result = Vec::new();
     let mut readable = false;
     let mut unreadable = None;
     for query in OPENCODE_QUERIES {
@@ -379,13 +377,16 @@ fn opencode(path: &Path, id: &str, pricing: &PricingService) -> Result<Vec<Entry
             if count > 100000 {
                 return Err("session exceeds limit".into());
             }
-            let message = opencode_message(id, row.get(0)?, &row.get::<_, String>(1)?)?;
-            add_priced(&mut result, &mut seen, message, pricing);
+            result.push(opencode_message(
+                id,
+                row.get(0)?,
+                &row.get::<_, String>(1)?,
+            )?);
         }
     }
     match unreadable {
         Some(error) if !readable => Err(error.into()),
-        _ => Ok(finish(result)),
+        _ => Ok(unique(result)),
     }
 }
 
@@ -455,12 +456,12 @@ mod tests {
         let file = root.join("a").join(format!("{id}.jsonl"));
         let row = serde_json::json!({"type":"assistant","sessionId":id,"timestamp":"2026-12-01T10:00:00Z","requestId":"req","message":{"role":"assistant","id":"msg1","type":"message","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}});
         fs::write(&file, format!("{row}\n{row}\n")).unwrap();
-        let result = claude(&root, id, 100, &pricing).unwrap();
+        let result = priced(claude(&root, id, 100), &pricing).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].input, Some(10));
         fs::create_dir(root.join("b")).unwrap();
         fs::copy(&file, root.join("b").join(format!("{id}.jsonl"))).unwrap();
-        assert!(claude(&root, id, 100, &pricing).is_err());
+        assert!(priced(claude(&root, id, 100), &pricing).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -475,7 +476,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        assert!(cursor(&root, id, &pricing).unwrap().is_empty());
+        assert!(priced(cursor(&root, id), &pricing).unwrap().is_empty());
         fs::create_dir_all(root.join("archive")).unwrap();
         let event = |conversation: &str, event: &str, cents: f64| serde_json::json!({"conversationId":conversation,"usageEventId":event,"model":"gpt-5","timestamp":"1798280973158","chargedCents":1.0,"tokenUsage":{"inputTokens":10,"outputTokens":5,"cacheReadTokens":2,"totalCents":cents}});
         let write = |name: &str, rows: Vec<serde_json::Value>| {
@@ -496,19 +497,19 @@ mod tests {
         );
         write("usage.backup.json", vec![event(id, "d", 900.0)]);
         write("archive/usage.json", vec![event(id, "e", 900.0)]);
-        let rows = cursor(&root, id, &pricing).unwrap();
+        let rows = priced(cursor(&root, id), &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message_count, 2);
         assert_eq!(rows[0].input, Some(20));
         assert_eq!(rows[0].client, "cursor");
         assert!((rows[0].cost - 0.75).abs() < 1e-9);
         assert!(rows[0].price_coverage_complete);
-        assert!(cursor(&root, "../", &pricing).is_err());
+        assert!(priced(cursor(&root, "../"), &pricing).is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("usage.json"), root.join("usage.link.json"))
                 .unwrap();
-            assert!(cursor(&root, id, &pricing).is_err());
+            assert!(priced(cursor(&root, id), &pricing).is_err());
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -533,17 +534,21 @@ mod tests {
             r#"CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
  INSERT INTO message VALUES ('a','ses_ok','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":10,"output":2,"cache":{"read":0,"write":0}},"cost":0.25,"time":{"created":1798486816872}}'),('b','ses_other','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":90,"output":9,"cache":{"read":0,"write":0}},"cost":9,"time":{"created":1798486816873}}');"#,
         );
-        let rows = opencode(&path, "ses_ok", &pricing).unwrap();
+        let rows = priced(opencode(&path, "ses_ok"), &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].input, Some(10));
         assert_eq!(rows[0].cost, 0.25);
         db.execute_batch(r#"INSERT INTO message VALUES ('c','ses_ok','{"role":"assistant","modelID":"m","providerID":"p","tokens":{"input":5,"output":2,"cache":{"read":0,"write":0}},"time":{"created":1798486816874}}');"#).unwrap();
-        let mixed = opencode(&path, "ses_ok", &pricing).unwrap();
+        let mixed = priced(opencode(&path, "ses_ok"), &pricing).unwrap();
         assert_eq!(mixed[0].input, Some(15));
         assert!(!mixed[0].price_coverage_complete);
         assert_eq!(mixed[0].priced_usd, Some(0.25));
-        assert!(opencode(&path, "ses_none", &pricing).unwrap().is_empty());
-        assert!(opencode(&path, "../", &pricing).is_err());
+        assert!(
+            priced(opencode(&path, "ses_none"), &pricing)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(priced(opencode(&path, "../"), &pricing).is_err());
         drop(db);
         fs::remove_file(path).unwrap();
     }
@@ -570,7 +575,7 @@ mod tests {
  ('b','ses_ok','assistant','{"model":{"id":"m","providerID":"p"},"time":{"created":1798486816873}}'),
  ('c','ses_ok','user','{"time":{"created":1798486816874}}');"#,
         );
-        let rows = opencode(&path, "ses_ok", &pricing).unwrap();
+        let rows = priced(opencode(&path, "ses_ok"), &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model, "m");
         assert_eq!(rows[0].message_count, 1);
@@ -631,11 +636,11 @@ mod tests {
             claude_row(other, "other", true),
         )
         .unwrap();
-        let rows = claude(&root, id, 100, &pricing).unwrap();
+        let rows = priced(claude(&root, id, 100), &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message_count, 3);
         assert_eq!(rows[0].input, Some(30));
-        assert!(claude(&root, id, 1, &pricing).is_err());
+        assert!(priced(claude(&root, id, 1), &pricing).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     fn varint(mut value: u64, out: &mut Vec<u8>) {
@@ -663,7 +668,7 @@ mod tests {
         let pricing = PricingService::new(HashMap::new(), HashMap::new());
         let id = "00000000-0000-7000-8000-000000000001";
         let root = temp_dir("agy");
-        assert!(antigravity(&root, id, &pricing).unwrap().is_empty());
+        assert!(priced(antigravity(&root, id), &pricing).unwrap().is_empty());
         let usage = [number(2, 100), number(3, 20), bytes(11, b"r1")].concat();
         let generation = bytes(1, &[bytes(4, &usage), bytes(19, b"gemini-test")].concat());
         let db = Connection::open(root.join(format!("{id}.db"))).unwrap();
@@ -677,11 +682,11 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let rows = antigravity(&root, id, &pricing).unwrap();
+        let rows = priced(antigravity(&root, id), &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].input, Some(100));
         assert!(!rows[0].price_coverage_complete);
-        assert!(antigravity(&root, "../", &pricing).is_err());
+        assert!(priced(antigravity(&root, "../"), &pricing).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -689,7 +694,7 @@ mod tests {
         let pricing = PricingService::new(HashMap::new(), HashMap::new());
         let id = "00000000-0000-7000-8000-000000000001";
         let root = temp_dir("grok");
-        assert!(grok(&root, id, &pricing).unwrap().is_empty());
+        assert!(priced(grok(&root, id), &pricing).unwrap().is_empty());
         let usage = serde_json::json!({"inputTokens":100,"outputTokens":20,"cachedReadTokens":40,"cacheCreationTokens":0,"reasoningTokens":5,"totalTokens":120,"modelCalls":1,"primaryModelId":"composer-test"});
         let mut turn = usage.clone();
         turn["turnNumber"] = 1.into();
@@ -702,10 +707,10 @@ mod tests {
             serde_json::json!({"sessionId":id,"updatedAt":"2026-12-28T20:27:04Z","session":turn,"turns":[turn]}).to_string(),
         )
         .unwrap();
-        let rows = grok(&root, id, &pricing).unwrap();
+        let rows = priced(grok(&root, id), &pricing).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].total, Some(120));
-        assert!(grok(&root, "../", &pricing).is_err());
+        assert!(priced(grok(&root, "../"), &pricing).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -718,7 +723,7 @@ mod tests {
                 "CREATE TABLE message(id TEXT,session_id TEXT,data TEXT); CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,data TEXT); INSERT INTO message VALUES ('a','ses_ok','{data}'); INSERT INTO session_message VALUES ('a','ses_ok','assistant','{data}');"
             ),
         );
-        let rows = opencode(&path, "ses_ok", &pricing).unwrap();
+        let rows = priced(opencode(&path, "ses_ok"), &pricing).unwrap();
         assert_eq!(rows[0].message_count, 1);
         assert_eq!(rows[0].cost, 0.5);
         drop(db);
@@ -737,10 +742,10 @@ mod tests {
         fs::write(&main, format!("{done}{{\"type\":\"assi")).unwrap();
         // A subagent that has only just started has no complete record.
         fs::write(subagents.join("agent-a1.jsonl"), "{\"type\":").unwrap();
-        let rows = claude(&root, id, 100, &pricing).unwrap();
+        let rows = priced(claude(&root, id, 100), &pricing).unwrap();
         assert_eq!(rows[0].message_count, 1);
         fs::write(&main, format!("{done}not json\n{done}")).unwrap();
-        assert!(claude(&root, id, 100, &pricing).is_err());
+        assert!(priced(claude(&root, id, 100), &pricing).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -754,15 +759,15 @@ mod tests {
         let parse = |file: &Path| {
             tokscale_core::sessions::claudecode::parse_claude_file_with_home(file, None)
         };
-        let appended = aggregate_files(&files, id, &pricing, |file| {
+        let appended = read_files(&files, id, |file| {
             let messages = parse(file);
             let mut text = fs::read_to_string(file).unwrap();
             text.push_str(&claude_row(id, "second", false));
             fs::write(file, text).unwrap();
             messages
         });
-        assert_eq!(appended.unwrap()[0].message_count, 1);
-        let truncated = aggregate_files(&files, id, &pricing, |file| {
+        assert_eq!(priced(appended, &pricing).unwrap()[0].message_count, 1);
+        let truncated = read_files(&files, id, |file| {
             let messages = parse(file);
             fs::write(file, "").unwrap();
             messages
@@ -800,11 +805,8 @@ mod tests {
                 0.0,
             )
         };
-        let price = |pricing: &PricingService| {
-            let mut result = HashMap::new();
-            add_priced(&mut result, &mut HashSet::new(), message(), pricing);
-            finish(result).remove(0)
-        };
+        let price =
+            |pricing: &PricingService| priced(Ok(vec![message()]), pricing).unwrap().remove(0);
         let resold = price(&listing("nano-gpt/google/gemini-test", Some(0.02)));
         assert!(resold.price_coverage_complete && resold.price_unverified);
         assert!((resold.cost - 0.14).abs() < 1e-9);

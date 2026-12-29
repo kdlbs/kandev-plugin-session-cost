@@ -27,6 +27,7 @@ var TRANSLATIONS = {
     canonicalPending: "Saved usage is updating. Showing the last completed selection.",
     canonicalPreparing: "Saved usage is preparing.",
     liveEstimate: "Live estimate",
+    notSaved: "Not saved",
     unverifiedPrice: "Unverified price",
     savingShort: "Saving…",
     updatingShort: "Updating…",
@@ -114,6 +115,7 @@ var TRANSLATIONS = {
     canonicalPending: "A utilização guardada está a ser atualizada. A mostrar a última seleção concluída.",
     canonicalPreparing: "A utilização guardada está a ser preparada.",
     liveEstimate: "Estimativa em direto",
+    notSaved: "Não guardado",
     unverifiedPrice: "Preço não verificado",
     savingShort: "A guardar…",
     updatingShort: "A atualizar…",
@@ -468,7 +470,11 @@ function cardFooter(h, d, t, status, locale, basisKey, extra) {
     if (notes.length) notes.push(" · ");
     notes.push(h("span", props || null, text));
   }
-  if (basisKey === "liveEstimate" || basisKey === "lastSaved") note(translate(t, basisKey));
+  if (basisKey === "liveEstimate" && !short && d.report_state === "ready") {
+    note(translate(t, "notSaved"));
+  } else if (basisKey === "liveEstimate" || basisKey === "lastSaved") {
+    note(translate(t, basisKey));
+  }
   if (short) note(short, { role: "status", "aria-live": "polite", title: status });
   note(noPriceNote(d, t));
   if (d.price_unverified) note(translate(t, "unverifiedPrice"));

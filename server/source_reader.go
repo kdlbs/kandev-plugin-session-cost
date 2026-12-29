@@ -88,6 +88,7 @@ type sourceOwnershipPriorSource struct {
 
 type sourceOwnershipReaderRequest struct {
 	MetadataOnly       bool                          `json:"metadataOnly,omitempty"`
+	Bounded            bool                          `json:"bounded,omitempty"`
 	ClaimStreamVersion int                           `json:"claimStreamVersion"`
 	NamespaceKey       []int                         `json:"namespaceKey"`
 	ClaimOutputPath    string                        `json:"claimOutputPath,omitempty"`
@@ -825,6 +826,7 @@ func streamCombinedSourceOwnershipClaims(
 		}
 		request := sourceOwnershipReaderRequest{
 			MetadataOnly:       true,
+			Bounded:            batch == nil,
 			ClaimStreamVersion: sourceOwnershipClaimVersion,
 			NamespaceKey:       sourceOwnershipByteArray(namespaceKey),
 			Targets:            targetsBatch,
@@ -1087,14 +1089,10 @@ func streamCombinedSourceOwnershipClaims(
 				operation = "preserve"
 				fingerprint = prior.SourceFingerprint
 				semantics = prior.ReaderSemanticsVersion
-				rank = prior.SourceOrderRank
 				count = sourceOwnershipClaimCounts{}
 				dailyCoverage = nil
 			} else if fingerprint == "" {
 				return result, errors.New("ready source ownership target has no fingerprint")
-			}
-			if operation == "preserve" && (source.preserveOnly || metadata.Status != sourceTargetReady) {
-				rank = prior.SourceOrderRank
 			}
 			if count.chunks > math.MaxUint32 {
 				return result, errors.New("source ownership chunk count exceeds its manifest field")
@@ -1430,11 +1428,21 @@ func assignSourceOwnershipRanks(sources []*sourceOwnershipSource) error {
 		return nil
 	}
 
-	all := append(append([]*sourceOwnershipSource(nil), readable...), reserved...)
-	priorRanks := make(map[uint64]string, len(all))
-	for _, source := range all {
+	// Without every source's order key, saved ranks stay the only proven order.
+	// New sources follow them, so a session keeps the usage it already owns.
+	saved := append([]*sourceOwnershipSource(nil), reserved...)
+	added := make([]*sourceOwnershipSource, 0, len(readable))
+	for _, source := range readable {
+		source.readable = true
 		if len(source.priorByBinding) == 0 {
-			return errors.New("source ownership order cannot be proved while preserving a hidden prior source")
+			added = append(added, source)
+			continue
+		}
+		saved = append(saved, source)
+	}
+	for _, source := range saved {
+		if len(source.priorByBinding) == 0 {
+			return errors.New("source ownership order cannot be proved for a hidden source without saved usage")
 		}
 		rank := priorRankForSource(source)
 		for _, prior := range source.priorByBinding {
@@ -1442,31 +1450,16 @@ func assignSourceOwnershipRanks(sources []*sourceOwnershipSource) error {
 				return errors.New("source ownership aliases disagree on their prior rank")
 			}
 		}
-		if rank >= uint64(len(all)) {
-			return errors.New("source ownership prior ranks are not contiguous")
-		}
-		if previous, ok := priorRanks[rank]; ok && previous != string(source.handle) {
+	}
+	sort.Slice(saved, func(i, j int) bool { return priorRankForSource(saved[i]) < priorRankForSource(saved[j]) })
+	for index := 1; index < len(saved); index++ {
+		if priorRankForSource(saved[index-1]) == priorRankForSource(saved[index]) {
 			return errors.New("source ownership prior ranks collide")
 		}
-		priorRanks[rank] = string(source.handle)
 	}
-	for rank := uint64(0); rank < uint64(len(all)); rank++ {
-		if _, ok := priorRanks[rank]; !ok {
-			return errors.New("source ownership prior ranks are not contiguous")
-		}
-	}
-	var previous uint64
-	for index, source := range readable {
-		rank := priorRankForSource(source)
-		if index > 0 && rank <= previous {
-			return errors.New("current readable order conflicts with hidden prior source ranks")
-		}
-		previous = rank
-		source.rank = rank
-		source.readable = true
-	}
-	for _, source := range reserved {
-		source.rank = priorRankForSource(source)
+	// Ranks are contiguous, so erased sources close their gap.
+	for index, source := range append(saved, added...) {
+		source.rank = uint64(index)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/kdlbs/kandev/pluginsdk"
@@ -435,6 +436,9 @@ func (p *plugin) collectOwnershipUsageOnSnapshotNow(
 			targets[i].Client = client
 		}
 	}
+	if reconstruction.Batch == nil && !reconstruction.Requested {
+		preserveUnadmittedOwnershipSources(targets)
+	}
 	if hasPending {
 		matches := pendingOwnershipMatchesTargets(pending, targets)
 		if expectedSnapshot != nil && (snapshot.SnapshotID != pending.SnapshotID || snapshot.SnapshotUpperBound != pending.SnapshotUpperBound) {
@@ -657,6 +661,26 @@ func sourceOwnershipTargetsFromSnapshot(
 		})
 	}
 	return result, nil
+}
+
+// preserveUnadmittedOwnershipSources hides transcripts that this pass does not
+// collect. Their saved claims stay in the generation without a source read, so
+// the cost of a pass follows the sessions that changed. Aliases of an admitted
+// transcript stay visible because they share its source.
+func preserveUnadmittedOwnershipSources(targets []sourceOwnershipTarget) {
+	collected := make(map[string]bool)
+	for _, target := range targets {
+		if target.Admitted {
+			collected[strings.ToLower(target.TranscriptID)] = true
+		}
+	}
+	for i := range targets {
+		target := &targets[i]
+		if target.PriorOwnershipSource != nil && len(target.OwnershipSourceHandle) == pluginsdk.UsageOwnershipDigestSizeV1 &&
+			!collected[strings.ToLower(target.TranscriptID)] {
+			target.TranscriptID = ""
+		}
+	}
 }
 
 func admittedOwnershipBindings(target *pluginsdk.UsageCollectionTargetV1) map[string]struct{} {

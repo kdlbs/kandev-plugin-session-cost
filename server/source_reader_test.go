@@ -715,7 +715,7 @@ func TestSourceOwnershipPreservesRedactedSourcesFromHostMetadata(t *testing.T) {
 }
 
 // @covers AC-COSTS-USAGE-HISTORY-004.7
-func TestSourceOwnershipDefersWhenHiddenPriorRankCannotBeProved(t *testing.T) {
+func TestSourceOwnershipKeepsHiddenRanksAndAppendsNewSource(t *testing.T) {
 	readablePrior := sourceOwnershipPriorSource{
 		SourceOrderRank:        1,
 		SourceFingerprint:      "readable-prior",
@@ -801,18 +801,24 @@ func TestSourceOwnershipDefersWhenHiddenPriorRankCannotBeProved(t *testing.T) {
 
 	newTarget := readableTarget
 	newTarget.PriorOwnershipSource = nil
-	newManifests := 0
-	newClaims := 0
+	manifests = nil
 	_, err = streamCombinedSourceOwnershipClaims(
 		context.Background(), "", runner, []sourceOwnershipTarget{newTarget, hiddenTarget}, []byte("reader"), make([]byte, 32), 8,
-		func(context.Context, sourceOwnershipClaimChunk) error { newClaims++; return nil },
-		func(context.Context, []sourceOwnershipManifestEntry) error { newManifests++; return nil },
+		func(context.Context, sourceOwnershipClaimChunk) error { return nil },
+		func(_ context.Context, page []sourceOwnershipManifestEntry) error {
+			manifests = append(manifests, page...)
+			return nil
+		},
 	)
-	if err == nil {
-		t.Fatal("new readable source with hidden prior rank did not defer the generation")
+	if err != nil {
+		t.Fatalf("append a new source after a hidden source: %v", err)
 	}
-	if newClaims != 0 || newManifests != 0 {
-		t.Fatalf("deferred generation emitted claims/manifests %d/%d", newClaims, newManifests)
+	ranks := make(map[string]uint64, len(manifests))
+	for _, manifest := range manifests {
+		ranks[manifest.SubjectBinding] = manifest.SourceOrderRank
+	}
+	if len(ranks) != 2 || ranks["binding-hidden"] != 0 || ranks["binding-readable"] != 1 {
+		t.Fatalf("source ranks = %v, want the hidden source first and the new source after it", ranks)
 	}
 }
 
