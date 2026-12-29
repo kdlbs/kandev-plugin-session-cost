@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0] - 2026-12-29
+
+### Changed
+
+- Update Tokscale to 4.29.0 (#37) (2968ed4)
+
+
 ## [0.20.0] - 2026-12-29
 
 ### Changed
