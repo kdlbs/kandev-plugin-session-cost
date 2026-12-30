@@ -179,7 +179,7 @@ The plugin checks `TZ` first. If it cannot identify the zone, it tries Node.js
 on `PATH`. Without a valid zone, the plugin cannot save dated results. Live
 estimates still work with standalone Tokscale.
 
-Tokscale 4.29.0 reads both Devin CLI storage layouts. It can read the
+Tokscale 4.30.0 reads both Devin CLI storage layouts. It can read the
 `sessions.db` SQLite database or the per-session files at
 `sessions/<id>/meta.json` and `sessions/<id>/log.jsonl`, even when no
 database is present. Check both layouts before updating the fallback pin.
@@ -232,7 +232,7 @@ Tokscale downloads from Cursor's dashboard API, and matches each event's
 `conversationId` with the ACP session ID. Log in once on the Kandev machine:
 
 ```bash
-npx tokscale@4.29.0 cursor login
+npx tokscale@4.30.0 cursor login
 ```
 
 - A hover, focus or click shows the cached cost at once. If the cache is more
@@ -387,7 +387,7 @@ do not establish retained-usage support or a minimum Kandev version. See the
 Open **Settings → Plugins → Session Cost**.
 
 - `command` sets the tokscale command or path. Empty uses `tokscale` from PATH,
-  then the pinned `npx -y tokscale@4.29.0` fallback.
+  then the pinned `npx -y tokscale@4.30.0` fallback.
 - `warn_threshold` is the USD amount at which the displayed total turns amber.
   Its default is 1.
 - `high_threshold` is the USD amount at which the displayed total turns red.
@@ -453,7 +453,7 @@ checks the 100 MiB URL download limit and installs the complete five-platform
 archive into a temporary directory using the pinned Kandev installer. This
 checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
 
-The source reader is pinned to Tokscale 4.29.0 and Rust 1.88.0. `make build`
+The source reader is pinned to Tokscale 4.30.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
 Go binary. Full packaging needs five native Rust artifacts under
 `.build/readers/`, named `source-reader-<platform>.bin`; the build and release
