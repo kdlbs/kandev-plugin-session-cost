@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0] - 2026-12-30
+
+### Changed
+
+- feat: show cost changes since the details were last opened (#40) (ee9c84d)
+
+
 ## [0.22.0] - 2026-12-30
 
 ### Changed
