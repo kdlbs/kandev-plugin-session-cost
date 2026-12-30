@@ -25,6 +25,8 @@ capabilities:
   api_read: ["sessions", "tasks", "session_usage"]
   api_write: ["session_usage"]
   state: true
+  # Remembers, per user, the cost last seen in each session.
+  user_state: true
 
 actions:
   - key: "session-usage"
@@ -69,7 +71,7 @@ config_schema:
   type: object
   x-kandev-settings:
     form_first: true
-    order: [collect_statistics, collection_interval_minutes, warn_threshold, high_threshold, command]
+    order: [collect_statistics, collection_interval_minutes, show_cost_delta, warn_threshold, high_threshold, command]
     advanced: [warn_threshold, high_threshold, command]
   properties:
     command:
@@ -93,6 +95,11 @@ config_schema:
       type: boolean
       title: "Automatically track usage"
       description: "Save new token counts and costs in the Kandev database for Stats. Import past usage separately."
+      default: false
+    show_cost_delta:
+      type: boolean
+      title: "Show cost changes"
+      description: "Show how much the session total and each model's cost grew since you last opened the details."
       default: false
     collection_interval_minutes:
       type: integer

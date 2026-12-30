@@ -31,19 +31,19 @@ func (p *plugin) liveUsageAction(ctx context.Context, verified pluginsdk.Verifie
 		response := responseForEntries(verified.SessionID, "", nil, warn, high, p.now())
 		response.GeneratedAt = ""
 		response.ReportState = reportStateReady
-		return sessionCostActionResponse(&response)
+		return sessionCostActionResponse(&response, cfg)
 	case source.Status == pluginsdk.LiveUsageSourceEligible && source.TranscriptID != "" && strings.TrimSpace(source.TranscriptID) == source.TranscriptID:
 		// Start the sync before the read: a response marked pending polls again
 		// even if the sync ends while the cached file is being read.
 		cursor := p.cursorSyncForSession(ctx, verified.TaskID, verified.SessionID, refresh)
 		response := p.readLiveToolbarUsage(ctx, verified.WorkspaceID, verified.TaskID, verified.SessionID, source.TranscriptID, refresh, warn, high)
 		applyCursorSync(response, cursor)
-		return sessionCostActionResponse(response)
+		return sessionCostActionResponse(response, cfg)
 	default:
 		p.clearUsageEstimateScope(verified.WorkspaceID, verified.TaskID, verified.SessionID)
 		response := p.canonicalReadFailure(verified.SessionID, warn, high)
 		response.ReportError = "source_ineligible"
-		return sessionCostActionResponse(response)
+		return sessionCostActionResponse(response, cfg)
 	}
 }
 

@@ -28,6 +28,7 @@ var TRANSLATIONS = {
     canonicalPreparing: "Saved usage is preparing.",
     liveEstimate: "Live estimate",
     notSaved: "Not saved",
+    sinceLastOpened: "Since last opened, {{date}}",
     unverifiedPrice: "Unverified price",
     savingShort: "Saving…",
     updatingShort: "Updating…",
@@ -116,6 +117,7 @@ var TRANSLATIONS = {
     canonicalPreparing: "A utilização guardada está a ser preparada.",
     liveEstimate: "Estimativa em direto",
     notSaved: "Não guardado",
+    sinceLastOpened: "Desde a última abertura, {{date}}",
     unverifiedPrice: "Preço não verificado",
     savingShort: "A guardar…",
     updatingShort: "A atualizar…",
@@ -261,6 +263,105 @@ function partialPrice(data) {
 
 function displayPrice(data) {
   return partialPrice(data) ? data.priced_usd : data.cost;
+}
+
+// ---- change since last opened ---------------------------------------------
+var LAST_SEEN_KEY = "last-seen-cost";
+// Reopening this soon continues the same look, so a stray hover keeps the change.
+var SAME_LOOK_MS = 60000;
+
+function knownPrice(data) {
+  return data.cost_known !== false || partialPrice(data) ? displayPrice(data) : null;
+}
+
+// costSnapshot is what the details show now. A null model cost is unknown.
+function costSnapshot(data) {
+  if (!data || !data.found || !validNumber(knownPrice(data))) return null;
+  var models = {};
+  (data.models || []).forEach(function (m) {
+    // Rows that share a name can't be told apart later.
+    models[m.model] = Object.prototype.hasOwnProperty.call(models, m.model) ? null : knownPrice(m);
+  });
+  return { cost: knownPrice(data), models: models };
+}
+
+function validSnapshot(value) {
+  return Boolean(value) && validNumber(value.cost) && Boolean(value.models) && typeof value.models === "object";
+}
+
+// lookBaseline picks what a new look compares with, or null on the first look.
+function lookBaseline(stored, now) {
+  if (!validSnapshot(stored)) return null;
+  var age = now - stored.at;
+  if (age >= 0 && age < SAME_LOOK_MS) return validSnapshot(stored.base) ? stored.base : null;
+  return { cost: stored.cost, models: stored.models, at: stored.at };
+}
+
+// withCostDelta adds the growth since baseline to the total and each model.
+function withCostDelta(data, baseline) {
+  var current = costSnapshot(data);
+  if (!current || !baseline) return data;
+  function known(name) { return Object.prototype.hasOwnProperty.call(baseline.models, name); }
+  // A missing model may have been renamed, so an unseen name isn't proof of new spend.
+  var renamed = Object.keys(baseline.models).some(function (name) {
+    return !Object.prototype.hasOwnProperty.call(current.models, name);
+  });
+  return Object.assign({}, data, {
+    cost_delta: current.cost - baseline.cost,
+    cost_delta_since: validNumber(baseline.at) ? new Date(baseline.at).toISOString() : "",
+    models: data.models.map(function (m) {
+      var before = known(m.model) ? baseline.models[m.model] : renamed ? null : 0;
+      var after = current.models[m.model];
+      return validNumber(before) && validNumber(after) ? Object.assign({}, m, { cost_delta: after - before }) : m;
+    }),
+  });
+}
+
+// deltaText shows growth only: a lower amount is a price correction.
+function deltaText(h, data, title) {
+  if (!(data.cost_delta >= 0.005)) return null;
+  return h(
+    "span",
+    { title: title, "data-cost-delta": true, style: { marginRight: "6px", fontSize: "10px", fontWeight: 600, opacity: 0.75, fontVariantNumeric: "tabular-nums" } },
+    title ? h("span", { className: "sr-only" }, title + " ") : null,
+    "+" + fmtUSD(data.cost_delta),
+  );
+}
+
+// useCostDelta compares the open details with the user's previous look, and
+// saves what they saw when the details close.
+function useCostDelta(host, session, opened, data, ready) {
+  var React = host.React;
+  var baselineState = React.useState(null);
+  var baseline = baselineState[0];
+  var setBaseline = baselineState[1];
+  var seenRef = React.useRef(null);
+  var enabled = Boolean(data && data.show_cost_delta && host.storage);
+  var snapshot = opened && enabled && ready ? costSnapshot(data) : null;
+  if (snapshot) seenRef.current = { session: session, snapshot: snapshot };
+
+  React.useEffect(function () {
+    if (!opened || !enabled || !session) return undefined;
+    var controller = new AbortController();
+    var base;
+    setBaseline(null);
+    host.storage.get("session", session, LAST_SEEN_KEY, { signal: controller.signal }).then(function (entry) {
+      if (controller.signal.aborted) return;
+      base = lookBaseline(entry && entry.value, Date.now());
+      setBaseline({ session: session, value: base });
+    }).catch(function () {
+      // Without the previous amount there is no change to show or replace.
+    });
+    return function () {
+      controller.abort();
+      var seen = seenRef.current;
+      if (base === undefined || !seen || seen.session !== session) return;
+      host.storage.set("session", session, LAST_SEEN_KEY, Object.assign({ at: Date.now(), base: base }, seen.snapshot))
+        .catch(function () { /* The next look compares with the older amount. */ });
+    };
+  }, [opened, enabled, session]);
+
+  return snapshot && baseline && baseline.session === session ? withCostDelta(data, baseline.value) : data;
 }
 
 // fmtCompact renders large token counts as 1.2K / 3.4M / 5.6B.
@@ -510,9 +611,11 @@ function costCard(h, d, t, status, refreshing, locale, action, extra) {
   var basis = basisKey ? translate(t, basisKey) : "";
   var rows = [h("div", { style: { display: "flex", alignItems: "center", gap: "8px", justifyContent: "space-between", flexWrap: "wrap" } },
     headerRow(h, t, action),
-    h("span", { title: basis, "data-cost-basis": basisKey, style: { fontSize: "16px", fontWeight: 700, color: color, fontVariantNumeric: "tabular-nums" } },
-      basis ? h("span", {className:"sr-only"}, basis) : null,
-      costText(d,d.cost,undefined,t)))];
+    h("span", { style: { whiteSpace: "nowrap" } },
+      deltaText(h, d, translate(t, "sinceLastOpened", { values: { date: formatImportTimestamp(d.cost_delta_since, locale) } })),
+      h("span", { title: basis, "data-cost-basis": basisKey, style: { fontSize: "16px", fontWeight: 700, color: color, fontVariantNumeric: "tabular-nums" } },
+        basis ? h("span", {className:"sr-only"}, basis) : null,
+        costText(d,d.cost,undefined,t))))];
   if (refreshing) {
     rows.push(h("style", null, refreshStyles));
     rows.push(h("div", { role: "status", className: "sr-only" }, translate(t, "updatingCost")));
@@ -588,7 +691,7 @@ function costCard(h, d, t, status, refreshing, locale, action, extra) {
                   m.model,
                 ),
               ),
-              h("span", { style: { fontVariantNumeric: "tabular-nums" } }, costText(m, m.cost, undefined, t)),
+              h("span", { style: { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" } }, deltaText(h, m), costText(m, m.cost, undefined, t)),
             ),
             h(
               "div",
@@ -1287,7 +1390,8 @@ function makeSessionCostAction(host) {
     var estimates = useEstimates(host, ctx.taskId, activeSession, visibleOpen, !visibleOpen && Boolean(visibleState.data), estimateRevision[0]);
     var agent = visibleState.data;
     var loaded = estimatedTotal(agent, estimates);
-    visibleState = Object.assign({}, visibleState, {data:loaded});
+    var estimatesReady = !host.api.supportsCostEstimates || !ctx.taskId || Boolean(estimates && !estimates.failed);
+    visibleState = Object.assign({}, visibleState, {data: useCostDelta(host, activeSession, visibleOpen, loaded, estimatesReady)});
     var iconColor = loaded && loaded.found && (loaded.cost_known !== false || partialPrice(loaded)) ? tierColor(displayPrice(loaded), loaded.warn_threshold, loaded.high_threshold) : undefined;
     var hasInlineCost = loaded && loaded.found && (loaded.cost_known !== false || partialPrice(loaded)) && !(loaded.tokscale && loaded.tokscale.installed === false);
 
