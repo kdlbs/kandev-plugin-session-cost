@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0] - 2026-12-30
+
+### Changed
+
+- Update Tokscale dependency to 4.30.0 (#39) (0cce632)
+
+
 ## [0.21.0] - 2026-12-29
 
 ### Changed
