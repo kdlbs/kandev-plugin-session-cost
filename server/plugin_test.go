@@ -507,6 +507,16 @@ func TestSessionUsageAction_ThresholdsFromConfig(t *testing.T) {
 	require.Equal(t, 20.0, d.HighThreshold)
 }
 
+func TestSessionUsageAction_ShowCostDeltaIsOptIn(t *testing.T) {
+	for _, config := range []map[string]any{nil, {"show_cost_delta": false}, {"show_cost_delta": true}} {
+		p := newTestPlugin(config, []pluginsdk.Session{session("kandev-sess", "abc-123")}, rejectingBroadRunner(t))
+		p.ownershipSourceRun = scopedEntriesRunner(t, modelEntries(t, []byte(sampleSessionJSON)))
+		_, d := callReadySessionUsageAction(t, p, "task_id=task-1&active=kandev-sess")
+		p.Close()
+		require.Equal(t, config["show_cost_delta"] == true, d.ShowCostDelta)
+	}
+}
+
 func TestSessionUsageAction_HighClampedBelowWarn(t *testing.T) {
 	config := map[string]any{"warn_threshold": 5.0, "high_threshold": 1.0}
 	p := newTestPlugin(config, []pluginsdk.Session{session("kandev-sess", "abc-123")}, rejectingBroadRunner(t))

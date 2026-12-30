@@ -77,6 +77,11 @@ the flat form in an earlier Kandev version.
   without a transcript do not start a report.
 - The total changes from green to amber at `warn_threshold` and to red at
   `high_threshold`.
+- With `show_cost_delta` on, the details show growth since your previous look
+  beside the total and each model's cost. Hover over the total's change to see
+  when that was. The first look, an unchanged cost and a lower cost show
+  nothing. Reopening within a minute continues the same look. The last seen
+  costs are stored in Kandev per user and session.
 - The backend maps the Kandev session ID to the agent transcript ID. The UI
   sends only Kandev task and session IDs.
 - If tokscale is unavailable, the details explain how to configure its command.
@@ -166,7 +171,8 @@ Host version. The full-scale PostgreSQL and zero-FLAKY gates remain separate.
 
 The manifest uses plugin API v1 and requests read-only access to Kandev
 sessions, tasks, and saved usage (`api_read: ["sessions", "tasks", "session_usage"]`),
-usage writes (`api_write: ["session_usage"]`), and durable state. It does not
+usage writes (`api_write: ["session_usage"]`), durable state, and
+per-user state (`user_state`) for the last seen costs. It does not
 request credentials. The plugin runs tokscale on the machine that hosts its
 backend, so tokscale must be installed there or available through the configured
 command. Tokscale also needs read access to that host's local agent history.
@@ -392,6 +398,8 @@ Open **Settings → Plugins → Session Cost**.
   Its default is 1.
 - `high_threshold` is the USD amount at which the displayed total turns red.
   Its default is 10.
+- `show_cost_delta` shows how much the total and each model's cost grew since
+  you last opened the details, for example `+$0.42`. Its default is false.
 - `collect_statistics` enables collection. Its default is false.
 - `collection_interval_minutes` sets the interval. Its default is 5 and its
   minimum is 1. Historical import requires collection to be enabled.

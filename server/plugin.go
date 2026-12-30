@@ -27,6 +27,7 @@ const (
 
 	configKeyCommand       = "command"
 	configKeyWarnThreshold = "warn_threshold"
+	configKeyShowCostDelta = "show_cost_delta"
 	configKeyHighThreshold = "high_threshold"
 	configKeyCollect       = "collect_statistics"
 	configKeyInterval      = "collection_interval_minutes"
@@ -171,6 +172,8 @@ type sessionCostResponse struct {
 	// UI uses to colour the amount (green < warn <= amber < high <= red).
 	WarnThreshold float64 `json:"warn_threshold"`
 	HighThreshold float64 `json:"high_threshold"`
+	// ShowCostDelta turns on the UI's "since last opened" amounts.
+	ShowCostDelta bool `json:"show_cost_delta,omitempty"`
 
 	// presence is kept out of the wire response. It carries the source-field
 	// presence bits needed when a cumulative tokscale row is saved. A JSON
@@ -251,7 +254,7 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		p.clearUsageEstimateScope(req.Context.WorkspaceID, req.Context.TaskID, req.Context.SessionID)
 		if errors.Is(err, errUsageHistoryUnsupported) {
 			response := p.unavailableSource(nil, req.Context.SessionID, defaultWarnThreshold, defaultHighThreshold, errUsageHistoryUnsupported)
-			return sessionCostActionResponse(response)
+			return sessionCostActionResponse(response, p.config(ctx))
 		}
 		switch status.Code(err) {
 		case codes.PermissionDenied, codes.FailedPrecondition:
@@ -272,10 +275,11 @@ func (p *plugin) HandleAction(ctx context.Context, req *pluginsdk.PluginActionRe
 		return nil, err
 	}
 	applyCursorSync(response, cursor)
-	return sessionCostActionResponse(response)
+	return sessionCostActionResponse(response, p.config(ctx))
 }
 
-func sessionCostActionResponse(response *sessionCostResponse) (*pluginsdk.PluginActionResponse, error) {
+func sessionCostActionResponse(response *sessionCostResponse, cfg map[string]any) (*pluginsdk.PluginActionResponse, error) {
+	response.ShowCostDelta, _ = cfg[configKeyShowCostDelta].(bool)
 	encoded, err := json.Marshal(response)
 	if err != nil {
 		return nil, err
