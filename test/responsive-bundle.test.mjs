@@ -1321,3 +1321,31 @@ test("switching sessions saves each session's own cost", async () => {
   assert.equal(store.get("session/session-1/last-seen-cost").cost, 2);
   assert.equal(store.has("session/session-2/last-seen-cost"), false);
 });
+
+test("pricing an unpriced model is not shown as total growth", async () => {
+  const { look, close, clock, deltas } = deltaHarness();
+  const partial = { cost_known: false, priced_usd: 1, unpriced_count: 1 };
+  await look(1, [usageModel("opus", 1), usageModel("mystery", 0, { cost_known: false })], partial);
+  await close();
+  clock.now += 3600_000;
+  await look(3.5, [usageModel("opus", 1.5), usageModel("mystery", 2)]);
+  assert.deepEqual(deltas(), ["+$0.50"], "only the model priced both times has a change");
+});
+
+test("a look without usage does not extend the previous look", async () => {
+  const { look, close, clock, store, deltas } = deltaHarness();
+  await look(1, [usageModel("opus", 1)]);
+  await close();
+  const saved = store.get("session/session-1/last-seen-cost");
+  clock.now += 3600_000;
+  // The previous amount is replaced by an empty result before the details open.
+  await look(0, [], { found: false });
+  await close();
+  clock.now += 3600_000;
+  await look(0, [], { found: false });
+  await close();
+  assert.ok(store.get("session/session-1/last-seen-cost").at <= saved.at + 3600_000);
+  clock.now += 30_000;
+  await look(1.4, [usageModel("opus", 1.4)]);
+  assert.deepEqual(deltas(), ["+$0.40", "+$0.40"]);
+});

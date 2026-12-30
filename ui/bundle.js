@@ -270,13 +270,14 @@ var LAST_SEEN_KEY = "last-seen-cost";
 // Reopening this soon continues the same look, so a stray hover keeps the change.
 var SAME_LOOK_MS = 60000;
 
+// knownPrice is null for a partial price too: pricing the rest isn't new spend.
 function knownPrice(data) {
-  return data.cost_known !== false || partialPrice(data) ? displayPrice(data) : null;
+  return data.cost_known !== false && validNumber(data.cost) ? data.cost : null;
 }
 
-// costSnapshot is what the details show now. A null model cost is unknown.
+// costSnapshot is what the details show now. A null cost is unknown.
 function costSnapshot(data) {
-  if (!data || !data.found || !validNumber(knownPrice(data))) return null;
+  if (!data || !data.found) return null;
   var models = {};
   (data.models || []).forEach(function (m) {
     // Rows that share a name can't be told apart later.
@@ -286,7 +287,7 @@ function costSnapshot(data) {
 }
 
 function validSnapshot(value) {
-  return Boolean(value) && validNumber(value.cost) && Boolean(value.models) && typeof value.models === "object";
+  return Boolean(value) && (value.cost === null || validNumber(value.cost)) && Boolean(value.models) && typeof value.models === "object";
 }
 
 // lookBaseline picks what a new look compares with, or null on the first look.
@@ -307,7 +308,7 @@ function withCostDelta(data, baseline) {
     return !Object.prototype.hasOwnProperty.call(current.models, name);
   });
   return Object.assign({}, data, {
-    cost_delta: current.cost - baseline.cost,
+    cost_delta: validNumber(current.cost) && validNumber(baseline.cost) ? current.cost - baseline.cost : undefined,
     cost_delta_since: validNumber(baseline.at) ? new Date(baseline.at).toISOString() : "",
     models: data.models.map(function (m) {
       var before = known(m.model) ? baseline.models[m.model] : renamed ? null : 0;
@@ -344,6 +345,8 @@ function useCostDelta(host, session, opened, data, ready) {
     if (!opened || !enabled || !session) return undefined;
     var controller = new AbortController();
     var base;
+    // Loading the baseline renders again, which records this look's own amount.
+    seenRef.current = null;
     setBaseline(null);
     host.storage.get("session", session, LAST_SEEN_KEY, { signal: controller.signal }).then(function (entry) {
       if (controller.signal.aborted) return;
