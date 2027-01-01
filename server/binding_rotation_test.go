@@ -32,8 +32,10 @@ func (h *bindingHistory) add(binding, transcript, started string) {
 
 func (h *bindingHistory) list(_ context.Context, query pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
 	selector := query.CurrentTarget
-	found := h.bindings[len(h.bindings)-1]
-	if selector.SubjectBinding != "" {
+	var found pluginsdk.UsageCollectionTargetV1
+	if selector.SubjectBinding == "" {
+		found = h.bindings[len(h.bindings)-1]
+	} else {
 		if h.revoked[selector.SubjectBinding] {
 			return pluginsdk.UsageCollectionTargetPageV1{}, status.Error(codes.NotFound, "revoked")
 		}
@@ -41,6 +43,9 @@ func (h *bindingHistory) list(_ context.Context, query pluginsdk.UsageCollection
 			if target.SubjectBinding == selector.SubjectBinding {
 				found = target
 			}
+		}
+		if found.SubjectBinding == "" {
+			return pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true}, nil
 		}
 	}
 	page := pointTargetPage(found)
@@ -70,12 +75,27 @@ func TestUsageTargetFollowsNewerBindingOfSameTranscript(t *testing.T) {
 	p, history := rotationPlugin(t)
 	history.add("second", rotationTranscript, "2027-01-01T10:00:00Z")
 
-	// The collector still remembers the binding from its earlier pass.
-	for _, expected := range []string{"", "first", "first"} {
-		binding, err := resolveRotation(p, rotationTranscript, expected)
-		require.NoError(t, err)
-		require.Equal(t, "second", binding)
-	}
+	// Nothing cached is newer yet, so the collector's earlier binding is proved
+	// and replaced.
+	binding, err := resolveRotation(p, rotationTranscript, "first")
+	require.NoError(t, err)
+	require.Equal(t, "second", binding)
+
+	// The cache now holds the newer binding, which outranks the remembered one
+	// even after that one is revoked.
+	history.revoked["first"] = true
+	binding, err = resolveRotation(p, rotationTranscript, "first")
+	require.NoError(t, err)
+	require.Equal(t, "second", binding)
+}
+
+func TestUsageTargetRefusesUnknownRememberedBinding(t *testing.T) {
+	history := &bindingHistory{revoked: map[string]bool{}}
+	history.add("first", rotationTranscript, "2027-01-01T10:00:00Z")
+	p, _ := historyPlugin(t, exactHistoryFixture{list: history.list})
+
+	_, err := resolveRotation(p, rotationTranscript, "never-issued")
+	require.ErrorIs(t, err, errUsageScopeChanged)
 }
 
 func TestUsageTargetSurvivesTranscriptChangeWithRememberedBinding(t *testing.T) {
