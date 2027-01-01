@@ -16,6 +16,7 @@ func zeroCostFixture(t *testing.T, change func(*pluginsdk.SessionUsageMeasuremen
 	f := newUsageEstimateFixture(t, targetPage, nil)
 	items := canonicalFixture(17)
 	items[0].Model, items[0].CostSubcents, items[0].CostBasis = "opencode-go/model", ptr(0), "reported"
+	items[0].Turns = ptr(4)
 	if change != nil {
 		change(&items[0])
 	}
@@ -36,6 +37,8 @@ func TestReportedZeroCostShowsEstimateAndKeepsSaveState(t *testing.T) {
 		require.False(t, result.Saved)
 		require.Equal(t, "estimated", result.CostBasis)
 		require.InDelta(t, 0.12, result.Cost, 1e-8)
+		require.EqualValues(t, 4, result.Turns, "the saved turn count is kept")
+		require.InDelta(t, 0.03, result.CostPerTurn, 1e-8, "cost per turn uses the estimate")
 		require.EqualValues(t, 10, result.Input, "tokens and cost come from the same read")
 		require.Equal(t, reportStateReady, result.ReportState)
 		require.False(t, result.CanonicalPending, "a completed save must not poll again")

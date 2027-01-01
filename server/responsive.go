@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,8 +66,8 @@ func (p *plugin) Close() {
 // responsiveSessionUsage reports indexed usage, and prices usage that an agent
 // recorded at zero cost.
 func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID, sessionID string, refresh bool) (*sessionCostResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, p.hostRead)
-	defer cancel()
+	// Each phase applies its own hostRead budget, so the estimate does not
+	// inherit the time the saved read has already used.
 	response, err := p.indexedOrEstimatedUsage(ctx, workspaceID, taskID, sessionID, refresh)
 	if err != nil || !reportsZeroCost(response) {
 		return response, err
@@ -85,6 +86,17 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 	estimate.CanonicalPending, estimate.ProjectionPending = response.CanonicalPending, response.ProjectionPending
 	estimate.ProjectionGeneration = response.ProjectionGeneration
 	estimate.Stale = response.Stale
+	// Turns come only from saved Kandev evidence, so keep the saved count.
+	estimate.Turns = response.Turns
+	// The JSON turn count comes from TokenAmounts, so it must match Turns.
+	turns := strconv.FormatInt(estimate.Turns, 10)
+	if estimate.TokenAmounts != nil {
+		estimate.TokenAmounts["turns"] = &turns
+	}
+	estimate.CostPerTurn = 0
+	if estimate.Turns > 0 {
+		estimate.CostPerTurn = estimate.Cost / float64(estimate.Turns)
+	}
 	return estimate, nil
 }
 
@@ -99,8 +111,9 @@ func reportsZeroCost(response *sessionCostResponse) bool {
 		if model.CostBasis != "reported" || model.ExactCost == nil || *model.ExactCost != "0" {
 			continue
 		}
-		for _, count := range model.TokenAmounts {
-			if count != nil && *count != "0" {
+		for key, count := range model.TokenAmounts {
+			// Turns are not tokens, so they do not make a zero cost chargeable.
+			if key != "turns" && count != nil && *count != "0" {
 				return true
 			}
 		}
