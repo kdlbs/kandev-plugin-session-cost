@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0] - 2027-01-01
+
+### Changed
+
+- Estimate API cost when an agent reports zero (#41) (cd08256)
+
+
 ## [0.23.0] - 2026-12-30
 
 ### Changed
