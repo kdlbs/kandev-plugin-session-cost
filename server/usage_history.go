@@ -323,10 +323,8 @@ func (p *plugin) resolveUsageTarget(ctx context.Context, workspaceID, taskID, se
 		}
 		previous = cached.SubjectBinding
 	}
-	if len(expected) > 0 && expected[0] != "" {
-		if previous != "" && previous != expected[0] {
-			return pluginsdk.UsageCollectionTargetV1{}, errUsageScopeChanged
-		}
+	// The cache is newer than a binding a caller remembered from an earlier pass.
+	if previous == "" && len(expected) > 0 {
 		previous = expected[0]
 	}
 	quarantine := func() error {
@@ -340,34 +338,60 @@ func (p *plugin) resolveUsageTarget(ctx context.Context, workspaceID, taskID, se
 		}
 		return errUsageScopeChanged
 	}
-	query := pluginsdk.UsageCollectionTargetQueryV1{WorkspaceID: workspaceID,
-		CurrentTarget: &pluginsdk.UsageCollectionCurrentTargetQueryV1{TaskID: taskID, SessionID: sessionID, ExternalSessionID: externalID, SubjectBinding: previous},
-	}
-	page, err := reader.ListTargets(ctx, query)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return pluginsdk.UsageCollectionTargetV1{}, ctxErr
-	}
-	if err != nil {
-		if previous != "" && usageScopeDenied(err) {
-			return pluginsdk.UsageCollectionTargetV1{}, quarantine()
+	lookup := func(selector pluginsdk.UsageCollectionCurrentTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
+		selector.TaskID, selector.SessionID = taskID, sessionID
+		page, err := reader.ListTargets(ctx, pluginsdk.UsageCollectionTargetQueryV1{WorkspaceID: workspaceID, CurrentTarget: &selector})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return page, ctxErr
 		}
-		return pluginsdk.UsageCollectionTargetV1{}, historyError(err)
+		if err != nil {
+			return page, historyError(err)
+		}
+		return page, validateCurrentTargetPage(page)
 	}
-	if err := validateCurrentTargetPage(page); err != nil {
+	matches := func(target pluginsdk.UsageCollectionTargetV1) bool {
+		return target.TaskID == taskID && target.SessionID != nil && *target.SessionID == sessionID && target.SubjectBinding != ""
+	}
+	// Activity creates new bindings, and the Host answers a binding ID with that
+	// exact binding however old. So ask for the current one without it.
+	page, err := lookup(pluginsdk.UsageCollectionCurrentTargetQueryV1{ExternalSessionID: externalID})
+	if err != nil && (previous == "" || !usageScopeDenied(err)) {
 		return pluginsdk.UsageCollectionTargetV1{}, err
 	}
-	if len(page.Targets) == 0 {
-		if previous != "" {
-			return pluginsdk.UsageCollectionTargetV1{}, quarantine()
+	var target pluginsdk.UsageCollectionTargetV1
+	found = err == nil && len(page.Targets) > 0
+	if found {
+		target = page.Targets[0]
+		if !matches(target) {
+			return pluginsdk.UsageCollectionTargetV1{}, status.Error(codes.FailedPrecondition, "Host current target does not match the exact subject constraints")
 		}
-		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnavailable
 	}
-	target := page.Targets[0]
-	if target.TaskID != taskID || target.SessionID == nil || *target.SessionID != sessionID || target.SubjectBinding == "" || (previous != "" && target.SubjectBinding != previous) {
-		if previous != "" {
+	// A different answer is accepted only while the remembered binding is still
+	// authorized.
+	if previous != "" && (!found || target.SubjectBinding != previous) {
+		page, err = lookup(pluginsdk.UsageCollectionCurrentTargetQueryV1{SubjectBinding: previous})
+		if usageScopeDenied(err) {
 			return pluginsdk.UsageCollectionTargetV1{}, quarantine()
 		}
-		return pluginsdk.UsageCollectionTargetV1{}, status.Error(codes.FailedPrecondition, "Host current target does not match the exact subject constraints")
+		if err != nil {
+			return pluginsdk.UsageCollectionTargetV1{}, err
+		}
+		if len(page.Targets) == 0 || !matches(page.Targets[0]) || page.Targets[0].SubjectBinding != previous {
+			return pluginsdk.UsageCollectionTargetV1{}, quarantine()
+		}
+		retained := page.Targets[0]
+		if !found {
+			// The Host has no current answer for a deleted session. A transcript
+			// that does not belong to the retained binding is refused below.
+			target, found = retained, true
+		} else if stringValue(retained.ExternalSessionID) == externalID &&
+			stringValue(retained.SessionStartedAt) != stringValue(target.SessionStartedAt) {
+			// The same cumulative transcript may not cross a session restart.
+			return pluginsdk.UsageCollectionTargetV1{}, quarantine()
+		}
+	}
+	if !found {
+		return pluginsdk.UsageCollectionTargetV1{}, errUsageSourceUnavailable
 	}
 	if !eligibleUsageSource(target) {
 		if target.SourceScopeStatus == "mixed" {

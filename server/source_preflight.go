@@ -35,11 +35,7 @@ func (p *plugin) currentSourceTarget(ctx context.Context, workspace, task, sessi
 		}
 		workspace = row.WorkspaceID
 	}
-	target, err := p.resolveCurrentUsageTarget(ctx, workspace, task, session, transcript, binding...)
-	if err == nil && len(binding) > 0 && binding[0] != "" && target.SubjectBinding != binding[0] {
-		return pluginsdk.UsageCollectionTargetV1{}, errUsageScopeChanged
-	}
-	return target, err
+	return p.resolveCurrentUsageTarget(ctx, workspace, task, session, transcript, binding...)
 }
 
 // usageSourceIneligible reports whether a source error applies to one session
