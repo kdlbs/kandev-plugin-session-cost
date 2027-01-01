@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.0] - 2027-01-01
+
+### Changed
+
+- fix: follow newer usage bindings after session activity (#42) (beb763d)
+
+
 ## [0.24.0] - 2027-01-01
 
 ### Changed
