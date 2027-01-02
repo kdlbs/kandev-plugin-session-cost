@@ -1,6 +1,6 @@
 id: "kandev-session-cost"
 api_version: 1
-min_kandev_version: "0.111.0"
+min_kandev_version: "0.113.0"
 version: "0.25.0"
 display_name: "Session Cost"
 description: "See session costs in chat and track spending by day and model in Stats."
@@ -95,7 +95,7 @@ config_schema:
       type: boolean
       title: "Automatically track usage"
       description: "Save new token counts and costs in the Kandev database for Stats. Import past usage separately."
-      default: false
+      default: true
     show_cost_delta:
       type: boolean
       title: "Show cost changes"

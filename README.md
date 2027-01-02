@@ -38,7 +38,7 @@ the flat form in an earlier Kandev version.
   output, cache reads, cache writes, and reasoning. They also show each model
   and its cost. Click or tap the action again, click outside, or press Escape
   to close the details.
-- Optional statistics collection is disabled by default. When enabled, it
+- Statistics collection is enabled by default. When enabled, it
   saves measurements every five minutes (minimum one minute). The settings
   card offers an explicit, resumable historical import using dated buckets.
 - Historical import freezes the authorized session list, inventories sources,
@@ -352,7 +352,7 @@ Receipt state retains binding/item identities, revision, digest, and acceptance 
 Generic Host state has no captured-organization erase contract. It must not hold another accounting copy.
 Unsupported RPCs or schema versions show upgrade guidance. Saved values require an authorized Host read.
 Invalid queries show an explicit error. Authorization denial clears displayed saved values.
-Collection remains disabled by default. Manual calculation still works while collection is disabled.
+Collection is enabled by default. Manual calculation still works while collection is disabled.
 Historical import status exposes only a narrow view after the Host revalidates its captured-scope snapshot.
 Revoked snapshots discard former-scope diagnostics and prevent an old run from restoring the checkpoint.
 Target and accepted-receipt reuse also require current scope validation.
@@ -400,7 +400,7 @@ Open **Settings → Plugins → Session Cost**.
   Its default is 10.
 - `show_cost_delta` shows how much the total and each model's cost grew since
   you last opened the details, for example `+$0.42`. Its default is false.
-- `collect_statistics` enables collection. Its default is false.
+- `collect_statistics` enables collection. Its default is true.
 - `collection_interval_minutes` sets the interval. Its default is 5 and its
   minimum is 1. Historical import requires collection to be enabled.
 
@@ -459,7 +459,7 @@ make verify-package
 Release builds omit Go symbols and debug information. `make verify-package`
 checks the 100 MiB URL download limit and installs the complete five-platform
 archive into a temporary directory using the pinned Kandev installer. This
-checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
+checks the 200 MiB unpacked limit on Kandev 0.113.0 before publication.
 
 The source reader is pinned to Tokscale 4.30.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
@@ -534,8 +534,8 @@ The stable v0.10.0 package declares v0.109.0 as its minimum Host.
 
 ### Stable
 
-Session Cost requires Kandev 0.111.0 or later. Use the published
-Go SDK v0.11.0 and the packaging revision in `.kandev-pack-ref`.
+Session Cost requires Kandev 0.113.0 or later. Use the published
+Go SDK v0.13.0 and the packaging revision in `.kandev-pack-ref`.
 The previous 0.11.0 preview was for development builds. Its publication
 guard blocks further previews until the next preview cycle is reviewed.
 

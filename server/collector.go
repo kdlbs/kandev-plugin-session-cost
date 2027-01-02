@@ -53,8 +53,10 @@ type collectorPending struct {
 	Skipped bool `json:"skipped,omitempty"`
 }
 
-// collectionSetting separates a failed Host config read from a real false
-// value. Import must keep retrying a transient read instead of stopping.
+// collectionSetting separates a failed Host config read from a real value.
+// Import must keep retrying a transient read instead of stopping. An unset
+// setting uses the default (enabled, per manifest.yaml); a non-boolean
+// value is treated as disabled.
 func (p *plugin) collectionSetting(ctx context.Context) (bool, bool) {
 	host := p.Host()
 	if host == nil {
@@ -65,7 +67,11 @@ func (p *plugin) collectionSetting(ctx context.Context) (bool, bool) {
 		log.Printf("reading plugin config: %v", err)
 		return false, false
 	}
-	value, ok := cfg[configKeyCollect].(bool)
+	raw, present := cfg[configKeyCollect]
+	if !present {
+		return true, true
+	}
+	value, ok := raw.(bool)
 	if !ok {
 		return false, true
 	}
