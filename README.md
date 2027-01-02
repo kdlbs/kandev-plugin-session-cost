@@ -459,7 +459,7 @@ make verify-package
 Release builds omit Go symbols and debug information. `make verify-package`
 checks the 100 MiB URL download limit and installs the complete five-platform
 archive into a temporary directory using the pinned Kandev installer. This
-checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
+checks the 200 MiB unpacked limit on Kandev 0.113.0 before publication.
 
 The source reader is pinned to Tokscale 4.30.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
@@ -534,8 +534,8 @@ The stable v0.10.0 package declares v0.109.0 as its minimum Host.
 
 ### Stable
 
-Session Cost requires Kandev 0.111.0 or later. Use the published
-Go SDK v0.11.0 and the packaging revision in `.kandev-pack-ref`.
+Session Cost requires Kandev 0.113.0 or later. Use the published
+Go SDK v0.13.0 and the packaging revision in `.kandev-pack-ref`.
 The previous 0.11.0 preview was for development builds. Its publication
 guard blocks further previews until the next preview cycle is reviewed.
 
