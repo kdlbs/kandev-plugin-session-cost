@@ -77,6 +77,11 @@ the flat form in an earlier Kandev version.
   without a transcript do not start a report.
 - The total changes from green to amber at `warn_threshold` and to red at
   `high_threshold`.
+- With `show_cost_delta` on, the details show growth since your previous look
+  beside the total and each model's cost. Hover over the total's change to see
+  when that was. The first look, an unchanged cost and a lower cost show
+  nothing. Reopening within a minute continues the same look. The last seen
+  costs are stored in Kandev per user and session.
 - The backend maps the Kandev session ID to the agent transcript ID. The UI
   sends only Kandev task and session IDs.
 - If tokscale is unavailable, the details explain how to configure its command.
@@ -166,7 +171,8 @@ Host version. The full-scale PostgreSQL and zero-FLAKY gates remain separate.
 
 The manifest uses plugin API v1 and requests read-only access to Kandev
 sessions, tasks, and saved usage (`api_read: ["sessions", "tasks", "session_usage"]`),
-usage writes (`api_write: ["session_usage"]`), and durable state. It does not
+usage writes (`api_write: ["session_usage"]`), durable state, and
+per-user state (`user_state`) for the last seen costs. It does not
 request credentials. The plugin runs tokscale on the machine that hosts its
 backend, so tokscale must be installed there or available through the configured
 command. Tokscale also needs read access to that host's local agent history.
@@ -179,7 +185,7 @@ The plugin checks `TZ` first. If it cannot identify the zone, it tries Node.js
 on `PATH`. Without a valid zone, the plugin cannot save dated results. Live
 estimates still work with standalone Tokscale.
 
-Tokscale 4.29.0 reads both Devin CLI storage layouts. It can read the
+Tokscale 4.30.0 reads both Devin CLI storage layouts. It can read the
 `sessions.db` SQLite database or the per-session files at
 `sessions/<id>/meta.json` and `sessions/<id>/log.jsonl`, even when no
 database is present. Check both layouts before updating the fallback pin.
@@ -219,7 +225,7 @@ The manifest grants `api_read: ["session_usage"]` for reads and `api_write: ["se
 The authenticated `session-usage` action receives workspace, task, and session selectors from Kandev's verified action context.
 Kandev checks the action selectors before dispatch. The action body cannot replace those selectors.
 With Usage History off, the action can receive a verified live transcript instead of a retained binding.
-Live estimates support local Codex, Claude Code, OpenCode, Copilot CLI, Cursor, Antigravity CLI and Grok sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan. Claude Code estimates include the session's subagent transcripts. OpenCode reads only the session's rows, from both the `message` and `session_message` tables, and prices replies recorded at zero cost from their token counts. When every rate is known but the only listing is not the model maker's, live and saved costs use it; the live tooltip marks the amount approximate. Antigravity reads `antigravity-cli/conversations/<session>.db`, and Grok reads `agent-host/sessions/<session>/usage.json`; other storage layouts for those agents are not read live.
+Live estimates support local Codex, Claude Code, OpenCode, Copilot CLI, Cursor, Antigravity CLI and Grok sessions. Copilot reads the matching `session-state/<uuid>/events.jsonl` through Tokscale's native parser. Each composer estimate and refresh uses one bounded, target-scoped embedded-reader request; it never invokes the configured CLI command or starts an unfiltered CLI report or full history scan. Claude Code estimates include the session's subagent transcripts. OpenCode reads only the session's rows, from both the `message` and `session_message` tables, and prices replies recorded at zero cost from their token counts. The same estimate replaces saved usage that an agent reported at zero cost, such as OpenCode Go subscription usage, so the card shows API prices. It keeps the saved amount if the estimate is unavailable or has no price. When every rate is known but the only listing is not the model maker's, live and saved costs use it; the live tooltip marks the amount approximate. Antigravity reads `antigravity-cli/conversations/<session>.db`, and Grok reads `agent-host/sessions/<session>/usage.json`; other storage layouts for those agents are not read live.
 The reader bounds directory discovery with an explicit entry limit, reads only matching rollout payloads, so decoy payloads are excluded, and fails closed with guidance when traversal is incomplete or matches are ambiguous.
 Missing or unsupported transcripts return availability guidance and never fall back to a broad CLI scan. The fresh scoped result is cached briefly with its actual observation time, and explicit refresh performs one new bounded read.
 
@@ -232,7 +238,7 @@ Tokscale downloads from Cursor's dashboard API, and matches each event's
 `conversationId` with the ACP session ID. Log in once on the Kandev machine:
 
 ```bash
-npx tokscale@4.29.0 cursor login
+npx tokscale@4.30.0 cursor login
 ```
 
 - A hover, focus or click shows the cached cost at once. If the cache is more
@@ -387,11 +393,13 @@ do not establish retained-usage support or a minimum Kandev version. See the
 Open **Settings → Plugins → Session Cost**.
 
 - `command` sets the tokscale command or path. Empty uses `tokscale` from PATH,
-  then the pinned `npx -y tokscale@4.29.0` fallback.
+  then the pinned `npx -y tokscale@4.30.0` fallback.
 - `warn_threshold` is the USD amount at which the displayed total turns amber.
   Its default is 1.
 - `high_threshold` is the USD amount at which the displayed total turns red.
   Its default is 10.
+- `show_cost_delta` shows how much the total and each model's cost grew since
+  you last opened the details, for example `+$0.42`. Its default is false.
 - `collect_statistics` enables collection. Its default is true.
 - `collection_interval_minutes` sets the interval. Its default is 5 and its
   minimum is 1. Historical import requires collection to be enabled.
@@ -403,7 +411,7 @@ Plugins → Install plugin**. You can also install the local package through the
 plugin API:
 
 ```sh
-curl -F package=@kandev-session-cost-0.21.0.tar.gz http://localhost:8080/api/plugins/install
+curl -F package=@kandev-session-cost-0.25.0.tar.gz http://localhost:8080/api/plugins/install
 ```
 
 ## Develop and verify
@@ -453,7 +461,7 @@ checks the 100 MiB URL download limit and installs the complete five-platform
 archive into a temporary directory using the pinned Kandev installer. This
 checks the 200 MiB unpacked limit on Kandev 0.111.0 before publication.
 
-The source reader is pinned to Tokscale 4.29.0 and Rust 1.88.0. `make build`
+The source reader is pinned to Tokscale 4.30.0 and Rust 1.88.0. `make build`
 and `make package-host` compile it on the current machine and embed it in the
 Go binary. Full packaging needs five native Rust artifacts under
 `.build/readers/`, named `source-reader-<platform>.bin`; the build and release
@@ -502,7 +510,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.21.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.25.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=22 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=chromium --workers=1 --retries=0)
@@ -512,7 +520,7 @@ The Host binaries, web build, and E2E fixture package must come from the same co
   GOMAXPROCS=2 GOFLAGS=-p=1 KANDEV_HOST_ROOT="$HOST_ROOT" \
   KANDEV_SERVER_HOST=127.0.0.1 \
   CAPTURE_PR_ASSETS=1 \
-  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.21.0.tar.gz" \
+  SESSION_COST_PACKAGE_PATH="$PLUGIN_ROOT/kandev-session-cost-0.25.0.tar.gz" \
   SESSION_COST_EXPECT_ACTION=1 SESSION_COST_EXPECT_LIVE_SOURCE=1 E2E_PORT_OFFSET=23 \
   pnpm exec playwright test --config "$PLUGIN_ROOT/test/host-action-smoke.playwright.config.mjs" \
     --project=mobile-chrome --workers=1 --retries=0)

@@ -579,7 +579,11 @@ func TestUsageHistoryRetainedBindingSurvivesLiveSessionDeletion(t *testing.T) {
 	host.reader = retainedProtocolFixture{list: func(_ context.Context, q pluginsdk.UsageCollectionTargetQueryV1) (pluginsdk.UsageCollectionTargetPageV1, error) {
 		require.Empty(t, q.SnapshotID, "deletion corrections use the bounded retained-binding lookup")
 		require.Empty(t, q.Cursor)
-		require.Equal(t, &pluginsdk.UsageCollectionCurrentTargetQueryV1{TaskID: "task-1", SessionID: "session-1", ExternalSessionID: "00000000-0000-7000-8000-000000000001", SubjectBinding: target.SubjectBinding}, q.CurrentTarget)
+		if q.CurrentTarget.SubjectBinding == "" {
+			// The Host has no current target for a deleted session.
+			return pluginsdk.UsageCollectionTargetPageV1{CurrentTarget: true}, nil
+		}
+		require.Equal(t, &pluginsdk.UsageCollectionCurrentTargetQueryV1{TaskID: "task-1", SessionID: "session-1", SubjectBinding: target.SubjectBinding}, q.CurrentTarget)
 		return pointTargetPage(target), nil
 	}, report: func(_ context.Context, b pluginsdk.UsageObservationBatchV1) (pluginsdk.UsageObservationBatchResultV1, error) {
 		return acceptedBatch(b), nil

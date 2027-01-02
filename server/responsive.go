@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,9 +63,67 @@ func (p *plugin) Close() {
 	p.estimateMu.Unlock()
 }
 
+// responsiveSessionUsage reports indexed usage, and prices usage that an agent
+// recorded at zero cost.
+func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID, sessionID string, refresh bool) (*sessionCostResponse, error) {
+	// Each phase applies its own hostRead budget, so the estimate does not
+	// inherit the time the saved read has already used.
+	response, err := p.indexedOrEstimatedUsage(ctx, workspaceID, taskID, sessionID, refresh)
+	if err != nil || !reportsZeroCost(response) {
+		return response, err
+	}
+	estimate, err := p.usageEstimateForPendingUsage(ctx, workspaceID, taskID, sessionID, response, refresh, false, response.WarnThreshold, response.HighThreshold)
+	if err != nil {
+		return nil, err
+	}
+	if !estimate.LiveEstimate || !estimate.CostKnown {
+		return response, nil
+	}
+	// The estimate replaces only the amounts. Saving continues as before, so
+	// keep its state.
+	estimate.ReportState, estimate.ReportError, estimate.Error = response.ReportState, response.ReportError, response.Error
+	estimate.Compatibility = response.Compatibility
+	estimate.CanonicalPending, estimate.ProjectionPending = response.CanonicalPending, response.ProjectionPending
+	estimate.ProjectionGeneration = response.ProjectionGeneration
+	estimate.Stale = response.Stale
+	// Turns come only from saved Kandev evidence, so keep the saved count.
+	estimate.Turns = response.Turns
+	// The JSON turn count comes from TokenAmounts, so it must match Turns.
+	turns := strconv.FormatInt(estimate.Turns, 10)
+	if estimate.TokenAmounts != nil {
+		estimate.TokenAmounts["turns"] = &turns
+	}
+	estimate.CostPerTurn = 0
+	if estimate.Turns > 0 {
+		estimate.CostPerTurn = estimate.Cost / float64(estimate.Turns)
+	}
+	return estimate, nil
+}
+
+// reportsZeroCost finds saved tokens that an agent reported as free. Agents
+// such as OpenCode report zero for models covered by a subscription, and the
+// card shows API prices. The Host also treats a reported zero as no price.
+func reportsZeroCost(response *sessionCostResponse) bool {
+	if response == nil || !response.Saved || !response.Found {
+		return false
+	}
+	for _, model := range response.Models {
+		if model.CostBasis != "reported" || model.ExactCost == nil || *model.ExactCost != "0" {
+			continue
+		}
+		for key, count := range model.TokenAmounts {
+			// Turns are not tokens, so they do not make a zero cost chargeable.
+			if key != "turns" && count != nil && *count != "0" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Host calls have one short budget. Reports retain the upstream process-owned
 // pending/ready/failed contract and share the collector's serialized runner.
-func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID, sessionID string, refresh bool) (*sessionCostResponse, error) {
+func (p *plugin) indexedOrEstimatedUsage(ctx context.Context, workspaceID, taskID, sessionID string, refresh bool) (*sessionCostResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.hostRead)
 	defer cancel()
 	host := p.Host()
@@ -88,7 +147,7 @@ func (p *plugin) responsiveSessionUsage(ctx context.Context, workspaceID, taskID
 		}
 		return estimate, nil
 	}
-	if hasSaved && (saved.Found || savedUsageReadOnly(saved)) {
+	if hasSaved && (saved.Found || savedUsageReadOnly(saved)) && !reportsZeroCost(saved) {
 		p.clearUsageEstimateScope(workspaceID, taskID, sessionID)
 	}
 	if hasSaved && savedUsageReadOnly(saved) {

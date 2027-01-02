@@ -330,9 +330,7 @@ func (p *plugin) collectEnabledOnce(ctx context.Context) error {
 			checkpoint.Pending[session.ID] = pending
 			continue
 		}
-		if pending.SubjectBinding == "" {
-			pending.SubjectBinding = target.SubjectBinding
-		}
+		pending.SubjectBinding = target.SubjectBinding
 		pending.Skipped = false
 		checkpoint.Pending[session.ID] = pending
 		eligible = append(eligible, session)

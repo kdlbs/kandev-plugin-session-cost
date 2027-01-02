@@ -257,6 +257,7 @@ function createActionHarness(options = {}) {
     performance: { now: timers.now },
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
+    ...(options.sandbox || {}),
   };
   vm.runInNewContext(bundleSource(), sandbox);
 
@@ -264,6 +265,7 @@ function createActionHarness(options = {}) {
     React: react.React,
     jsx: element,
     ui,
+    ...(options.storage ? { storage: options.storage } : {}),
     ...(options.locale
       ? {
           i18n: {
@@ -1194,4 +1196,156 @@ test("failed publication keeps the live amount and offers retry until a saved am
   await flushPromises();
   assert.match(view.text(), /\$0\.15/);
   assert.doesNotMatch(view.text(), /Live estimate|Save failed/);
+});
+
+const LOOK_START = Date.parse("2026-12-30T10:00:00Z");
+
+function deltaHarness(initial, options = {}) {
+  const store = new Map(Object.entries(initial || {}));
+  const clock = { now: LOOK_START };
+  class FakeDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [clock.now]));
+    }
+    static now() {
+      return clock.now;
+    }
+  }
+  const calls = { get: 0, set: 0 };
+  const storage = {
+    async get(scope, id, key) {
+      calls.get += 1;
+      if (options.failGet) throw new Error("offline");
+      const value = store.get(`${scope}/${id}/${key}`);
+      return value && { key, value, updatedAt: "" };
+    },
+    async set(scope, id, key, value) {
+      calls.set += 1;
+      store.set(`${scope}/${id}/${key}`, JSON.parse(JSON.stringify(value)));
+      return { updatedAt: "" };
+    },
+  };
+  const view = createActionHarness({ storage, sandbox: { Date: FakeDate } });
+  async function look(cost, models, overrides = {}) {
+    view.trigger().props.onClick();
+    await flushPromises();
+    view.requests.at(-1).resolve(costResponse({ cost, models, show_cost_delta: true, ...overrides }));
+    await flushPromises();
+    await flushPromises();
+  }
+  async function close() {
+    view.trigger().props.onClick();
+    await flushPromises();
+  }
+  function deltas() {
+    const found = [];
+    (function walk(node) {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== "object") return undefined;
+      if (node.props["data-cost-delta"]) found.push(renderedText(node.children.at(-1)));
+      return walk(node.children);
+    })(view.tooltipContent());
+    return found;
+  }
+  return { view, store, clock, calls, look, close, deltas };
+}
+
+function usageModel(model, cost, overrides = {}) {
+  return { model, cost, input: 1, output: 1, cache_read: 0, ...overrides };
+}
+
+test("cost changes stay off, and unstored, unless the setting is on", async () => {
+  const { look, close, clock, calls, deltas } = deltaHarness();
+  await look(1, [usageModel("opus", 1)], { show_cost_delta: undefined });
+  await close();
+  clock.now += 3600_000;
+  await look(2, [usageModel("opus", 2)], { show_cost_delta: undefined });
+  assert.deepEqual(deltas(), []);
+  assert.deepEqual(calls, { get: 0, set: 0 });
+});
+
+test("cost changes show growth since the last look for the total and each model", async () => {
+  const { view, look, close, clock, deltas } = deltaHarness();
+  await look(7.75, [usageModel("opus", 7.3), usageModel("haiku", 0.45)]);
+  assert.deepEqual(deltas(), [], "the first look has nothing to compare with");
+  await close();
+  clock.now += 2 * 3600_000;
+  await look(8.27, [usageModel("opus", 7.65), usageModel("haiku", 0.45), usageModel("sonnet", 0.17)]);
+  assert.deepEqual(deltas(), ["+$0.52", "+$0.35", "+$0.17"]);
+  assert.match(view.text(), /Since last opened, Dec 30, 2026/);
+  await close();
+  clock.now += 3600_000;
+  await look(8.27, [usageModel("opus", 7.65), usageModel("haiku", 0.45), usageModel("sonnet", 0.17)]);
+  assert.deepEqual(deltas(), [], "an unchanged cost shows nothing");
+});
+
+test("reopening within a minute keeps the cost change", async () => {
+  const { look, close, clock, deltas } = deltaHarness();
+  await look(1, [usageModel("opus", 1)]);
+  await close();
+  clock.now += 3600_000;
+  await look(1.5, [usageModel("opus", 1.5)]);
+  await close();
+  clock.now += 30_000;
+  await look(1.6, [usageModel("opus", 1.6)]);
+  assert.deepEqual(deltas(), ["+$0.60", "+$0.60"]);
+  await close();
+  clock.now += 61_000;
+  await look(1.7, [usageModel("opus", 1.7)]);
+  assert.deepEqual(deltas(), ["+$0.10", "+$0.10"]);
+});
+
+test("cost changes hide lower, unknown and renamed amounts", async () => {
+  const { look, close, clock, deltas } = deltaHarness();
+  await look(3, [usageModel("opus", 2), usageModel("mystery", 0, { cost_known: false }), usageModel("old-name", 1)]);
+  await close();
+  clock.now += 3600_000;
+  await look(3.5, [usageModel("opus", 1.5), usageModel("mystery", 1), usageModel("new-name", 1)]);
+  assert.deepEqual(deltas(), ["+$0.50"]);
+});
+
+test("a failed read leaves the stored cost alone", async () => {
+  const { view, look, close, calls, deltas } = deltaHarness({}, { failGet: true });
+  await look(2, [usageModel("opus", 2)]);
+  assert.deepEqual(deltas(), []);
+  assert.match(view.text(), /\$2\.00/);
+  await close();
+  assert.equal(calls.set, 0);
+});
+
+test("switching sessions saves each session's own cost", async () => {
+  const { view, look, store } = deltaHarness();
+  await look(2, [usageModel("opus", 2)]);
+  view.rerender({ taskId: "task-1", activeSessionId: "session-2", sessionIds: ["session-1", "session-2"] });
+  await flushPromises();
+  assert.equal(store.get("session/session-1/last-seen-cost").cost, 2);
+  assert.equal(store.has("session/session-2/last-seen-cost"), false);
+});
+
+test("pricing an unpriced model is not shown as total growth", async () => {
+  const { look, close, clock, deltas } = deltaHarness();
+  const partial = { cost_known: false, priced_usd: 1, unpriced_count: 1 };
+  await look(1, [usageModel("opus", 1), usageModel("mystery", 0, { cost_known: false })], partial);
+  await close();
+  clock.now += 3600_000;
+  await look(3.5, [usageModel("opus", 1.5), usageModel("mystery", 2)]);
+  assert.deepEqual(deltas(), ["+$0.50"], "only the model priced both times has a change");
+});
+
+test("a look without usage does not extend the previous look", async () => {
+  const { look, close, clock, store, deltas } = deltaHarness();
+  await look(1, [usageModel("opus", 1)]);
+  await close();
+  const saved = store.get("session/session-1/last-seen-cost");
+  clock.now += 3600_000;
+  // The previous amount is replaced by an empty result before the details open.
+  await look(0, [], { found: false });
+  await close();
+  clock.now += 3600_000;
+  await look(0, [], { found: false });
+  await close();
+  assert.ok(store.get("session/session-1/last-seen-cost").at <= saved.at + 3600_000);
+  clock.now += 30_000;
+  await look(1.4, [usageModel("opus", 1.4)]);
+  assert.deepEqual(deltas(), ["+$0.40", "+$0.40"]);
 });

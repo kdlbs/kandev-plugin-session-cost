@@ -73,7 +73,7 @@ func TestReviewPointLookupNeverEnumeratesYearsOfTargets(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, queries, 3, "one bounded lookup per request, independent of archive size and restart")
-	for i, query := range queries {
+	for _, query := range queries {
 		require.Equal(t, "ws", query.WorkspaceID)
 		require.Empty(t, query.SnapshotID)
 		require.Empty(t, query.Cursor)
@@ -81,11 +81,7 @@ func TestReviewPointLookupNeverEnumeratesYearsOfTargets(t *testing.T) {
 		require.Equal(t, "task-1", query.CurrentTarget.TaskID)
 		require.Equal(t, "session-1", query.CurrentTarget.SessionID)
 		require.Equal(t, "00000000-0000-7000-8000-000000000001", query.CurrentTarget.ExternalSessionID)
-		if i == 0 {
-			require.Empty(t, query.CurrentTarget.SubjectBinding)
-		} else {
-			require.Equal(t, eligibleTestTarget().SubjectBinding, query.CurrentTarget.SubjectBinding)
-		}
+		require.Empty(t, query.CurrentTarget.SubjectBinding, "a remembered binding must not pin the current lookup")
 	}
 }
 
@@ -147,8 +143,12 @@ func TestReviewPointLookupRejectsOldHostUnknownDeniedAndWrongIdentity(t *testing
 				if mode == "wrong-binding" {
 					require.ErrorIs(t, err, errUsageScopeChanged)
 				}
-				require.Equal(t, int32(1), calls.Load(), "every refusal stops without retrying archive enumeration")
-				require.Equal(t, int32(1), pointCalls.Load())
+				expectedCalls := int32(1)
+				if mode == "wrong-binding" {
+					expectedCalls = 2 // the current lookup, then proof of the remembered binding
+				}
+				require.Equal(t, expectedCalls, calls.Load(), "every refusal stops without retrying archive enumeration")
+				require.Equal(t, expectedCalls, pointCalls.Load())
 			})
 		}
 	}
@@ -202,11 +202,12 @@ func TestReviewPointLookupRevokedBindingQuarantinesIDReuseAcrossRestart(t *testi
 	require.True(t, cached.Quarantined, "a replacement binding for a reused task/session ID stays quarantined across restart")
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, queries, 4, "a revoked binding is rechecked and cannot start another ownership generation")
+	require.Len(t, queries, 5, "a revoked binding is rechecked and cannot start another ownership generation")
 	require.NotNil(t, queries[0].CurrentTarget)
 	require.Nil(t, queries[1].CurrentTarget, "a retained write snapshots the complete current roster")
 	require.NotNil(t, queries[2].CurrentTarget, "publication revalidates the target grant")
-	require.Equal(t, eligibleTestTarget().SubjectBinding, queries[3].CurrentTarget.SubjectBinding)
+	require.Empty(t, queries[3].CurrentTarget.SubjectBinding)
+	require.Equal(t, eligibleTestTarget().SubjectBinding, queries[4].CurrentTarget.SubjectBinding)
 }
 
 func TestReviewPointLookupCorrectsPrunedTargetFromOwnershipSnapshotWithoutLiveSessionReads(t *testing.T) {
@@ -331,7 +332,8 @@ func TestReviewPointLookupRawPreAndPostChecksNeverEnumerate(t *testing.T) {
 	require.False(t, response.Found)
 	require.False(t, response.CostKnown)
 	require.Empty(t, response.Models)
-	require.Len(t, queries, 2)
+	require.Len(t, queries, 3)
 	require.Empty(t, queries[0].CurrentTarget.SubjectBinding)
-	require.Equal(t, eligibleTestTarget().SubjectBinding, queries[1].CurrentTarget.SubjectBinding)
+	require.Empty(t, queries[1].CurrentTarget.SubjectBinding)
+	require.Equal(t, eligibleTestTarget().SubjectBinding, queries[2].CurrentTarget.SubjectBinding)
 }

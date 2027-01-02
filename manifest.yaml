@@ -1,7 +1,7 @@
 id: "kandev-session-cost"
 api_version: 1
 min_kandev_version: "0.111.0"
-version: "0.21.0"
+version: "0.25.0"
 display_name: "Session Cost"
 description: "See session costs in chat and track spending by day and model in Stats."
 author: "kandev"
@@ -25,6 +25,8 @@ capabilities:
   api_read: ["sessions", "tasks", "session_usage"]
   api_write: ["session_usage"]
   state: true
+  # Remembers, per user, the cost last seen in each session.
+  user_state: true
 
 actions:
   - key: "session-usage"
@@ -69,7 +71,7 @@ config_schema:
   type: object
   x-kandev-settings:
     form_first: true
-    order: [collect_statistics, collection_interval_minutes, warn_threshold, high_threshold, command]
+    order: [collect_statistics, collection_interval_minutes, show_cost_delta, warn_threshold, high_threshold, command]
     advanced: [warn_threshold, high_threshold, command]
   properties:
     command:
@@ -77,7 +79,7 @@ config_schema:
       title: "tokscale command"
       description: >-
         Command to run the tokscale CLI, e.g. "/usr/local/bin/tokscale" or
-        "npx -y tokscale@4.29.0". Empty = auto-detect ("tokscale" on PATH,
+        "npx -y tokscale@4.30.0". Empty = auto-detect ("tokscale" on PATH,
         otherwise a pinned npx fallback).
     warn_threshold:
       type: number
@@ -94,6 +96,11 @@ config_schema:
       title: "Automatically track usage"
       description: "Save new token counts and costs in the Kandev database for Stats. Import past usage separately."
       default: true
+    show_cost_delta:
+      type: boolean
+      title: "Show cost changes"
+      description: "Show how much the session total and each model's cost grew since you last opened the details."
+      default: false
     collection_interval_minutes:
       type: integer
       minimum: 1

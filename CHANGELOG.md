@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.25.0] - 2027-01-01
+
+### Changed
+
+- fix: follow newer usage bindings after session activity (#42) (beb763d)
+
+
+## [0.24.0] - 2027-01-01
+
+### Changed
+
+- Estimate API cost when an agent reports zero (#41) (cd08256)
+
+
+## [0.23.0] - 2026-12-30
+
+### Changed
+
+- feat: show cost changes since the details were last opened (#40) (ee9c84d)
+
+
+## [0.22.0] - 2026-12-30
+
+### Changed
+
+- Update Tokscale dependency to 4.30.0 (#39) (0cce632)
+
+
 ## [0.21.0] - 2026-12-29
 
 ### Changed
